@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use tensornet_core::{
     ChatMessage, DeviceProfile, GenerateRequest, ModelProfile, NodeId, RECEIPT_SCHEMA_V1,
-    ReceiptBody, RequestId, validate_messages,
+    ReceiptBody, RequestId, validate_messages, validate_model_id,
 };
 use tensornet_crypto::{Identity, SignedReceipt, digest, messages_digest, sign_receipt};
 use tensornet_engine::Engine;
@@ -130,9 +130,11 @@ impl Worker {
     ///
     /// # Errors
     ///
-    /// Returns [`NetError::Handler`] when the model is not offered, the
-    /// engine rejects the request, the OS RNG or clock fails, or signing fails.
+    /// Returns [`NetError::Handler`] when the model id is malformed or the
+    /// model is not offered, the engine rejects the request, the OS RNG or
+    /// clock fails, or signing fails.
     pub async fn handle_infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+        validate_model_id(&request.model).map_err(|err| NetError::Handler(err.to_string()))?;
         let models = self.engine.models();
         let model = models
             .iter()
@@ -321,6 +323,8 @@ impl Coordinator {
     /// receipt verification.
     pub async fn chat(&self, request: ChatRequest) -> Result<ChatOutcome, NodeError> {
         validate_messages(&request.messages)
+            .map_err(|err| NodeError::InvalidRequest(err.to_string()))?;
+        validate_model_id(&request.model)
             .map_err(|err| NodeError::InvalidRequest(err.to_string()))?;
         if request.max_tokens == 0 {
             return Err(NodeError::InvalidRequest(
@@ -670,6 +674,14 @@ mod tests {
         ));
         assert!(matches!(
             swarm.coordinator.chat(request(0)).await,
+            Err(NodeError::InvalidRequest(_))
+        ));
+        let bad_model = ChatRequest {
+            model: "bad id".to_owned(),
+            ..request(8)
+        };
+        assert!(matches!(
+            swarm.coordinator.chat(bad_model).await,
             Err(NodeError::InvalidRequest(_))
         ));
         let missing = ChatRequest {
@@ -1313,6 +1325,18 @@ mod tests {
                 .await
                 .expect_err("must reject");
             assert!(matches!(error, NetError::Handler(message) if message.contains("missing")));
+
+            let error = worker
+                .handle_infer(InferRequest {
+                    request_id: RequestId::parse("req-y").expect("valid id"),
+                    model: "bad id".to_owned(),
+                    messages: vec![ChatMessage::new("user", "hi")],
+                    max_tokens: 4,
+                    context_tokens: 4,
+                })
+                .await
+                .expect_err("must reject malformed model id");
+            assert!(matches!(error, NetError::Handler(message) if message.contains("model id")));
         });
     }
 }

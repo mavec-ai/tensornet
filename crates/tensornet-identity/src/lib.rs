@@ -597,6 +597,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn debug_and_error_messages_do_not_leak_seed() {
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+
+        let dir = TempDir::new();
+        let seed = [0xABu8; 32];
+        let path = dir.path.join("identity.key");
+        write_raw(&path, &encode_seed(&seed));
+        let identity = load(&path).expect("load");
+        let seed_hex = hex(&seed);
+        let debug = format!("{identity:?}");
+        assert!(debug.contains(&identity.node_id().to_string()));
+        assert!(
+            !debug.contains(&seed_hex),
+            "Debug must not contain seed bytes: {debug}"
+        );
+
+        // Even a malformed file that carries the seed bytes must not surface
+        // the seed through Display or Debug of the error.
+        let mut wrong_version = encode_seed(&seed);
+        wrong_version[4..6].copy_from_slice(&2u16.to_be_bytes());
+        let bad = dir.path.join("bad.key");
+        write_raw(&bad, &wrong_version);
+        let error = load(&bad).expect_err("wrong version must fail");
+        let rendered = format!("{error} {error:?}");
+        assert!(
+            !rendered.contains(&seed_hex),
+            "error must not contain seed bytes: {rendered}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_symlinks_and_directories() {

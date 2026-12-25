@@ -28,7 +28,7 @@ use axum::{Json, Router};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tensornet_core::{ChatMessage, validate_messages};
+use tensornet_core::{ChatMessage, validate_messages, validate_model_id};
 use tensornet_node::{ChatOutcome, ChatRequest, Coordinator, NodeError};
 
 /// Output token cap used when the request omits `max_tokens`.
@@ -218,6 +218,7 @@ async fn chat_completions_inner(
         payload.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
     validate_messages(&request.messages)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    validate_model_id(&request.model).map_err(|error| ApiError::bad_request(error.to_string()))?;
     let max_tokens = request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
     if max_tokens == 0 || max_tokens > GATEWAY_MAX_TOKENS {
         return Err(ApiError::bad_request(format!(
@@ -551,6 +552,11 @@ mod tests {
                 json!({"model": "nope", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}),
                 StatusCode::NOT_FOUND,
                 "model_not_found",
+            ),
+            (
+                json!({"model": "bad id", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
             ),
         ];
         for (body, expected_status, expected_type) in cases {

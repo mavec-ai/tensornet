@@ -199,10 +199,17 @@ pub async fn build_swarm_with_identities(
     starter_credit: u64,
     audit_bps: u16,
 ) -> Result<LocalSwarm, NodeError> {
-    let models = engine.models();
-    let model = models.first().cloned().ok_or(NodeError::NoModelsOffered)?;
+    if engine.models().is_empty() {
+        return Err(NodeError::NoModelsOffered);
+    }
     let worker = Arc::new(Worker::new(Arc::clone(&worker_identity), engine, device));
     let manifest = worker.signed_manifest().map_err(NodeError::Transport)?;
+    let model = manifest
+        .manifest
+        .models
+        .first()
+        .cloned()
+        .ok_or(NodeError::NoModelsOffered)?;
     let network = Arc::new(LocalNetwork::new());
     let worker_weak = Arc::downgrade(&worker);
     network
