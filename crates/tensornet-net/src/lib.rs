@@ -8,6 +8,7 @@
 
 pub mod directory;
 pub mod manifest;
+pub mod mesh;
 pub mod revocation;
 pub mod wire;
 
@@ -29,6 +30,14 @@ pub use manifest::{
     DEFAULT_MANIFEST_TTL_MS, MANIFEST_SCHEMA_V1, MANIFEST_SIGNING_DOMAIN,
     MAX_MANIFEST_CLOCK_SKEW_MS, MAX_MANIFEST_TTL_MS, ManifestError, NodeManifest,
     SignedNodeManifest, unix_ms_now,
+};
+pub use mesh::{
+    MAX_MESH_CLOCK_SKEW_MS, MAX_MESH_INVITE_TTL_MS, MAX_MESH_MEMBERS,
+    MAX_MESH_REVOCATION_TOMBSTONES, MAX_MESH_REVOCATIONS, MESH_DELEGATION_SIGNING_DOMAIN,
+    MESH_INVITE_SIGNING_DOMAIN, MESH_REVOCATION_SIGNING_DOMAIN, MESH_SCHEMA_V1, MeshDelegation,
+    MeshDirectoryCache, MeshDirectoryView, MeshError, MeshId, MeshInvite, MeshMember,
+    MeshMergeOutcome, MeshRevocation, MeshRevocationSubject, SignedMeshInvite,
+    SignedMeshRevocation, canonicalize_mesh_revocations,
 };
 pub use revocation::{
     MAX_REVOCATION_CLOCK_SKEW_MS, REVOCATION_SCHEMA_V1, REVOCATION_SIGNING_DOMAIN, Revocation,
@@ -123,6 +132,8 @@ pub enum NetError {
     InvalidManifest(#[from] ManifestError),
     #[error("invalid revocation: {0}")]
     InvalidRevocation(#[from] RevocationError),
+    #[error("invalid mesh record: {0}")]
+    InvalidMesh(#[from] MeshError),
     #[error("wire error: {0}")]
     Wire(#[from] WireError),
     #[error("remote error: {0}")]
