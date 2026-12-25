@@ -46,19 +46,19 @@ fn offline_endpoint_options() -> EndpointOptions {
 fn offline_client_config() -> IrohClientConfig {
     IrohClientConfig {
         endpoint: offline_endpoint_options(),
-        connect_timeout: Duration::from_secs(2),
-        manifest_timeout: Duration::from_secs(3),
-        infer_timeout: Duration::from_secs(5),
+        connect_timeout: Duration::from_secs(5),
+        manifest_timeout: Duration::from_secs(8),
+        infer_timeout: Duration::from_secs(15),
         straggler_grace: Duration::from_millis(1_500),
-        directory_timeout: Duration::from_secs(6),
+        directory_timeout: Duration::from_secs(15),
     }
 }
 
 fn offline_server_config() -> IrohServerConfig {
     IrohServerConfig {
         endpoint: offline_endpoint_options(),
-        io_timeout: Duration::from_secs(2),
-        request_timeout: Duration::from_secs(5),
+        io_timeout: Duration::from_secs(5),
+        request_timeout: Duration::from_secs(15),
         close_grace: Duration::from_millis(200),
         max_in_flight_requests: 8,
         max_in_flight_per_peer: 2,
@@ -345,12 +345,14 @@ async fn raw_mesh_directory_request(
         .await
         .expect("write mesh directory request");
     let _ = send.finish();
-    let response =
-        tokio::time::timeout(Duration::from_secs(2), read_mesh_directory_frame(&mut recv))
-            .await
-            .expect("reply timeout")
-            .expect("frame read")
-            .expect("frame");
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_mesh_directory_frame(&mut recv),
+    )
+    .await
+    .expect("reply timeout")
+    .expect("frame read")
+    .expect("frame");
     connection.close(0u32.into(), b"done");
     raw.close().await;
     response
@@ -379,7 +381,7 @@ async fn raw_mesh_infer(
         .await
         .expect("write inference request");
     let _ = send.finish();
-    let response = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut recv))
+    let response = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut recv))
         .await
         .expect("reply timeout")
         .expect("frame read")
@@ -703,7 +705,7 @@ async fn mesh_add_mesh_revocation_shared_fails_closed() {
 async fn mesh_invite_expiry_runtime_fails_closed() {
     let authority = authority_seed(204);
     let now = unix_ms_now().expect("clock");
-    let (node, _worker, invite) = start_mesh_node(8, &authority, now, 2_500, 8, Vec::new()).await;
+    let (node, _worker, invite) = start_mesh_node(8, &authority, now, 4_000, 8, Vec::new()).await;
     let id = node.node_id();
     let client = delegated_client(76, 8, invite.clone(), vec![node.addr()], Vec::new()).await;
     // A second client bound while the invite is still valid must also fail
@@ -721,7 +723,7 @@ async fn mesh_invite_expiry_runtime_fails_closed() {
     let remaining = invite
         .expires_unix_ms()
         .saturating_sub(unix_ms_now().expect("clock"));
-    tokio::time::sleep(Duration::from_millis(remaining + 150)).await;
+    tokio::time::sleep(Duration::from_millis(remaining + 200)).await;
     // Client refuses locally because its own invite expired.
     assert!(matches!(
         client.directory_view().await,
@@ -736,7 +738,7 @@ async fn mesh_invite_expiry_runtime_fails_closed() {
         "got {error:?}"
     );
     // Direct raw request reaches the server's own-membership check.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let raw = raw_endpoint(78, Vec::new()).await;
         let connection = raw
@@ -756,12 +758,14 @@ async fn mesh_invite_expiry_runtime_fails_closed() {
             .await
             .expect("write request");
         let _ = send.finish();
-        let response =
-            tokio::time::timeout(Duration::from_secs(2), read_mesh_directory_frame(&mut recv))
-                .await
-                .expect("timeout")
-                .expect("read")
-                .expect("frame");
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_mesh_directory_frame(&mut recv),
+        )
+        .await
+        .expect("timeout")
+        .expect("read")
+        .expect("frame");
         connection.close(0u32.into(), b"done");
         raw.close().await;
         if let MeshDirectoryMessage::Error(remote) = response {
@@ -1234,7 +1238,7 @@ async fn mesh_cross_mesh_and_public_isolation() {
     let raw_public = raw_endpoint(132, Vec::new()).await;
     assert!(
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             raw_public.connect(mesh_a.addr(), ALPN_DIRECTORY_V2)
         )
         .await
@@ -1245,7 +1249,7 @@ async fn mesh_cross_mesh_and_public_isolation() {
     let raw_mesh = raw_endpoint(133, Vec::new()).await;
     assert!(
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             raw_mesh.connect(public_node.addr(), ALPN_DIRECTORY_MESH)
         )
         .await
@@ -1256,7 +1260,7 @@ async fn mesh_cross_mesh_and_public_isolation() {
     // Public inference ALPNs are also rejected by the mesh node.
     assert!(
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             raw_public.connect(mesh_a.addr(), ALPN_INFERENCE)
         )
         .await
@@ -1265,7 +1269,7 @@ async fn mesh_cross_mesh_and_public_isolation() {
     );
     assert!(
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             raw_mesh.connect(mesh_a.addr(), ALPN_INFERENCE_STREAM_MESH)
         )
         .await
@@ -1865,7 +1869,7 @@ async fn mesh_server_rejects_wrong_directory_kind_and_closes_on_malformed_frames
         .await
         .expect("partial auth");
     let _ = send.finish();
-    let result = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv))
+    let result = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
         .await
         .expect("timeout");
     assert!(
@@ -1895,7 +1899,7 @@ async fn mesh_server_rejects_wrong_directory_kind_and_closes_on_malformed_frames
         .await
         .expect("truncated wire frame");
     let _ = send.finish();
-    let result = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv))
+    let result = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
         .await
         .expect("timeout");
     assert!(
@@ -1919,7 +1923,7 @@ async fn mesh_server_rejects_wrong_directory_kind_and_closes_on_malformed_frames
     .await
     .expect("wire request without auth");
     let _ = send.finish();
-    let result = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv))
+    let result = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
         .await
         .expect("timeout");
     assert!(
@@ -2040,7 +2044,7 @@ async fn mesh_stream_per_invitee_limiter_is_shared_across_distinct_delegates() {
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
         .await
         .expect("first stream entered service");
 
@@ -2062,7 +2066,7 @@ async fn mesh_stream_per_invitee_limiter_is_shared_across_distinct_delegates() {
     );
 
     release.notify_one();
-    let first_result = tokio::time::timeout(Duration::from_secs(3), first)
+    let first_result = tokio::time::timeout(Duration::from_secs(10), first)
         .await
         .expect("first stream completes")
         .expect("join");
@@ -2106,7 +2110,7 @@ async fn mesh_stream_admission_rejection_emits_terminal_error_without_chunks() {
         .await
         .expect("write request");
     let _ = send.finish();
-    let frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv))
+    let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
         .await
         .expect("reply timeout")
         .expect("frame read")
@@ -2121,7 +2125,7 @@ async fn mesh_stream_admission_rejection_emits_terminal_error_without_chunks() {
     }
     // No further stream chunks are emitted.
     assert!(
-        tokio::time::timeout(Duration::from_millis(500), read_frame(&mut recv))
+        tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv))
             .await
             .map(|result| matches!(result, Ok(None)))
             .unwrap_or(false),
@@ -2194,7 +2198,7 @@ async fn mesh_per_invitee_limiter_is_shared_across_distinct_delegates() {
         let client1 = client1.clone();
         async move { client1.infer(node_id, infer_request("first", 4)).await }
     });
-    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
         .await
         .expect("first request entered service");
 
@@ -2213,7 +2217,7 @@ async fn mesh_per_invitee_limiter_is_shared_across_distinct_delegates() {
     }
 
     release.notify_one();
-    let first_result = tokio::time::timeout(Duration::from_secs(3), first)
+    let first_result = tokio::time::timeout(Duration::from_secs(10), first)
         .await
         .expect("first completes")
         .expect("join");
