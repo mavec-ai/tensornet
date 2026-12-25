@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tensornet_core::{DeviceProfile, Digest, ModelProfile, NodeId, RequestId, codec};
+use tensornet_core::{ChatMessage, DeviceProfile, Digest, ModelProfile, NodeId, RequestId, codec};
 use tensornet_crypto::SignedReceipt;
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -30,7 +30,7 @@ pub struct NodeManifest {
 pub struct InferRequest {
     pub request_id: RequestId,
     pub model: String,
-    pub prompt: String,
+    pub messages: Vec<ChatMessage>,
     pub max_tokens: u32,
     pub context_tokens: u32,
 }
@@ -191,10 +191,20 @@ mod tests {
     #[async_trait]
     impl NodeService for EchoService {
         async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
-            if request.prompt == "fail" {
+            if request
+                .messages
+                .iter()
+                .any(|message| message.content == "fail")
+            {
                 return Err(NetError::Handler("synthetic failure".to_owned()));
             }
-            let output = format!("echo:{}", request.prompt);
+            let joined = request
+                .messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .join("+");
+            let output = format!("echo:{joined}");
             let receipt = sign_receipt(
                 &self.identity,
                 ReceiptBody {
@@ -267,7 +277,7 @@ mod tests {
         InferRequest {
             request_id: RequestId::parse("req-net").expect("valid id"),
             model: "echo".to_owned(),
-            prompt: prompt.to_owned(),
+            messages: vec![ChatMessage::new("user", prompt)],
             max_tokens: 8,
             context_tokens: 4,
         }

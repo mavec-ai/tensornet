@@ -5,12 +5,14 @@ use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use tensornet_core::{Digest, NodeId, ReceiptBody, codec};
+use tensornet_core::{ChatMessage, Digest, NodeId, ReceiptBody, codec};
 
 /// Domain separator for receipt signatures.
 pub const RECEIPT_SIGNING_DOMAIN: &[u8] = b"tensornet.receipt.v1";
 /// Domain separator for every BLAKE3 digest we produce.
 pub const DIGEST_DOMAIN: &[u8] = b"tensornet.digest.v1";
+/// Domain separator for canonical chat-message digests.
+pub const MESSAGES_DOMAIN: &[u8] = b"tensornet.messages.v1";
 
 /// Errors from signing, verification, and hashing.
 #[derive(Debug, thiserror::Error)]
@@ -118,6 +120,16 @@ pub fn digest_domain(domain: &[u8], data: &[u8]) -> Digest {
 
 fn len_prefix(len: usize) -> [u8; 8] {
     u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes()
+}
+
+/// Canonical digest of a chat-message list (roles and contents, in order).
+///
+/// # Errors
+///
+/// Returns [`CryptoError::Encode`] if the canonical encoding fails.
+pub fn messages_digest(messages: &[ChatMessage]) -> Result<Digest, CryptoError> {
+    let encoded = codec::encode(&messages).map_err(|err| CryptoError::Encode(err.to_string()))?;
+    Ok(digest_domain(MESSAGES_DOMAIN, &encoded))
 }
 
 /// Receipt body plus the signer identity and Ed25519 signature.
@@ -245,6 +257,38 @@ mod tests {
     fn digest_domains_are_separated() {
         assert_ne!(digest_domain(b"a", b"same"), digest_domain(b"b", b"same"));
         assert_eq!(digest(b"x"), digest(b"x"));
+    }
+
+    #[test]
+    fn messages_digest_binds_role_content_and_order() {
+        let first = vec![ChatMessage::new("user", "hello")];
+        let same = vec![ChatMessage::new("user", "hello")];
+        let other_role = vec![ChatMessage::new("system", "hello")];
+        let other_content = vec![ChatMessage::new("user", "hello!")];
+        let reordered = vec![
+            ChatMessage::new("user", "hello"),
+            ChatMessage::new("assistant", "hi"),
+        ];
+        let reversed = vec![
+            ChatMessage::new("assistant", "hi"),
+            ChatMessage::new("user", "hello"),
+        ];
+        assert_eq!(
+            messages_digest(&first).expect("digest"),
+            messages_digest(&same).expect("digest")
+        );
+        assert_ne!(
+            messages_digest(&first).expect("digest"),
+            messages_digest(&other_role).expect("digest")
+        );
+        assert_ne!(
+            messages_digest(&first).expect("digest"),
+            messages_digest(&other_content).expect("digest")
+        );
+        assert_ne!(
+            messages_digest(&reordered).expect("digest"),
+            messages_digest(&reversed).expect("digest")
+        );
     }
 
     #[test]

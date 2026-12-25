@@ -1062,6 +1062,7 @@ dependencies = [
  "clap",
  "miette",
  "serde_json",
+ "tensornet-core",
  "tensornet-gateway",
  "tensornet-node",
  "thiserror",

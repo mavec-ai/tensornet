@@ -6,8 +6,8 @@
 //! 2. it finds a node that hosts the model and fits it (whole-model, best fit);
 //! 3. it pre-authorizes the maximum cost against the client's credits;
 //! 4. it calls the worker, retrying the next fitting node on transport errors;
-//! 5. it verifies the receipt chain and binds the receipt to this exact
-//!    prompt, output, model digest, engine digest, and token count;
+//! 5. it verifies the receipt chain and binds the receipt to these exact
+//!    messages, output, model digest, engine digest, and token count;
 //! 6. it settles credits atomically and runs the audit lottery.
 
 use std::collections::BTreeMap;
@@ -16,9 +16,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tensornet_core::{
-    DeviceProfile, GenerateRequest, ModelProfile, NodeId, RECEIPT_SCHEMA_V1, ReceiptBody, RequestId,
+    ChatMessage, DeviceProfile, GenerateRequest, ModelProfile, NodeId, RECEIPT_SCHEMA_V1,
+    ReceiptBody, RequestId, validate_messages,
 };
-use tensornet_crypto::{Identity, SignedReceipt, digest, sign_receipt};
+use tensornet_crypto::{Identity, SignedReceipt, digest, messages_digest, sign_receipt};
 use tensornet_engine::Engine;
 use tensornet_ledger::{Account, Ledger, LedgerError};
 use tensornet_net::{
@@ -101,12 +102,15 @@ impl Worker {
             .iter()
             .find(|model| model.id == request.model)
             .ok_or_else(|| NetError::Handler(format!("model not offered: {}", request.model)))?;
+        validate_messages(&request.messages).map_err(|err| NetError::Handler(err.to_string()))?;
+        let input_digest = messages_digest(&request.messages)
+            .map_err(|err| NetError::Handler(format!("input digest failed: {err}")))?;
         let generation = self
             .engine
             .generate(&GenerateRequest {
                 request_id: request.request_id.clone(),
                 model: request.model.clone(),
-                prompt: request.prompt.clone(),
+                messages: request.messages.clone(),
                 max_tokens: request.max_tokens,
                 context_tokens: request.context_tokens,
             })
@@ -130,7 +134,7 @@ impl Worker {
             layer_hi: model.layers,
             model_digest: model.digest,
             engine_digest: self.engine.engine_digest(),
-            input_digest: digest(request.prompt.as_bytes()),
+            input_digest,
             output_digest: digest(generation.text.as_bytes()),
             accepted_tokens: generation.completion_tokens,
             nonce,
@@ -159,8 +163,8 @@ impl NodeService for Worker {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatRequest {
     pub model: String,
-    pub prompt: String,
-    /// Coordinator's estimate of KV-cache tokens needed for the prompt.
+    pub messages: Vec<ChatMessage>,
+    /// Coordinator's estimate of KV-cache tokens needed for the messages.
     pub context_tokens: u32,
     pub max_tokens: u32,
 }
@@ -278,11 +282,8 @@ impl Coordinator {
     /// placement, insufficient credits, exhausted node attempts, or failed
     /// receipt verification.
     pub async fn chat(&self, request: ChatRequest) -> Result<ChatOutcome, NodeError> {
-        if request.prompt.is_empty() {
-            return Err(NodeError::InvalidRequest(
-                "prompt must not be empty".to_owned(),
-            ));
-        }
+        validate_messages(&request.messages)
+            .map_err(|err| NodeError::InvalidRequest(err.to_string()))?;
         if request.max_tokens == 0 {
             return Err(NodeError::InvalidRequest(
                 "max_tokens must be at least 1".to_owned(),
@@ -333,7 +334,7 @@ impl Coordinator {
             let infer_request = InferRequest {
                 request_id: request_id.clone(),
                 model: model.id.clone(),
-                prompt: request.prompt.clone(),
+                messages: request.messages.clone(),
                 max_tokens: request.max_tokens,
                 context_tokens: request.context_tokens,
             };
@@ -396,7 +397,9 @@ impl Coordinator {
         if body.engine_digest != manifest.engine_digest {
             return Err(NodeError::ReceiptMismatch("engine digest mismatch"));
         }
-        if body.input_digest != digest(request.prompt.as_bytes()) {
+        let expected_input =
+            messages_digest(&request.messages).map_err(|err| NodeError::Crypto(err.to_string()))?;
+        if body.input_digest != expected_input {
             return Err(NodeError::ReceiptMismatch("input digest mismatch"));
         }
         if body.output_digest != digest(response.output.as_bytes()) {
@@ -474,7 +477,7 @@ mod tests {
     fn request(max_tokens: u32) -> ChatRequest {
         ChatRequest {
             model: "mock-tiny".to_owned(),
-            prompt: "hello tensornet".to_owned(),
+            messages: vec![ChatMessage::new("user", "hello tensornet")],
             context_tokens: 32,
             max_tokens,
         }
@@ -560,10 +563,18 @@ mod tests {
     #[tokio::test]
     async fn invalid_requests_are_rejected() {
         let swarm = build_local_swarm(100_000, 0).await.expect("build swarm");
-        let mut empty_prompt = request(8);
-        empty_prompt.prompt.clear();
+        let mut empty_messages = request(8);
+        empty_messages.messages.clear();
         assert!(matches!(
-            swarm.coordinator.chat(empty_prompt).await,
+            swarm.coordinator.chat(empty_messages).await,
+            Err(NodeError::InvalidRequest(_))
+        ));
+        let blank_content = ChatRequest {
+            messages: vec![ChatMessage::new("user", "   ")],
+            ..request(8)
+        };
+        assert!(matches!(
+            swarm.coordinator.chat(blank_content).await,
             Err(NodeError::InvalidRequest(_))
         ));
         assert!(matches!(
@@ -790,7 +801,7 @@ mod tests {
                     layer_hi: self.model.layers,
                     model_digest: self.model.digest,
                     engine_digest: self.engine_digest,
-                    input_digest: digest(request.prompt.as_bytes()),
+                    input_digest: messages_digest(&request.messages).expect("digest"),
                     output_digest: digest(output.as_bytes()),
                     accepted_tokens: completion_tokens,
                     nonce: [7u8; 16],
@@ -888,7 +899,7 @@ mod tests {
                     layer_hi: self.model.layers,
                     model_digest: self.model.digest,
                     engine_digest: self.engine_digest,
-                    input_digest: digest(request.prompt.as_bytes()),
+                    input_digest: messages_digest(&request.messages).expect("digest"),
                     output_digest: digest(output.as_bytes()),
                     accepted_tokens: 0,
                     nonce: [8u8; 16],
@@ -1097,7 +1108,7 @@ mod tests {
                 .handle_infer(InferRequest {
                     request_id: RequestId::parse("req-x").expect("valid id"),
                     model: "missing".to_owned(),
-                    prompt: "hi".to_owned(),
+                    messages: vec![ChatMessage::new("user", "hi")],
                     max_tokens: 4,
                     context_tokens: 4,
                 })

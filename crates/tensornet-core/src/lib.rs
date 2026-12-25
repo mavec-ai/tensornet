@@ -16,7 +16,7 @@ pub mod tier;
 pub use error::CoreError;
 pub use ids::{Digest, NodeId, RequestId};
 pub use model::{DeviceKind, DeviceProfile, ModelProfile};
-pub use protocol::GenerateRequest;
+pub use protocol::{ChatMessage, GenerateRequest, validate_messages};
 pub use receipt::{RECEIPT_SCHEMA_V1, ReceiptBody};
 pub use tier::Tier;
 
@@ -106,6 +106,25 @@ mod tests {
             reserve_mb: 4096,
         };
         assert_eq!(cramped.usable_memory_mb(), 0);
+    }
+
+    #[test]
+    fn message_validation_covers_edge_cases() {
+        assert!(validate_messages(&[ChatMessage::new("user", "hi")]).is_ok());
+        assert!(validate_messages(&[]).is_err());
+        assert!(validate_messages(&[ChatMessage::new("", "hi")]).is_err());
+        assert!(validate_messages(&[ChatMessage::new("user", "  ")]).is_err());
+        assert!(validate_messages(&[ChatMessage::new("üser", "hi")]).is_err());
+        assert!(validate_messages(&[ChatMessage::new("x".repeat(65), "hi")]).is_err());
+        match validate_messages(&[
+            ChatMessage::new("user", "ok"),
+            ChatMessage::new("assistant", " "),
+        ]) {
+            Err(CoreError::InvalidMessages(message)) => {
+                assert!(message.contains("messages[1].content"));
+            }
+            other => panic!("expected invalid messages, got {other:?}"),
+        }
     }
 
     #[test]

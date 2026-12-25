@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 
 use clap::{Parser, Subcommand};
 use miette::Diagnostic;
+use tensornet_core::ChatMessage;
 use tensornet_node::local::build_local_swarm;
 use tensornet_node::{ChatOutcome, ChatRequest, NodeError};
 use thiserror::Error;
@@ -115,7 +116,7 @@ async fn run_demo(prompt: &str, max_tokens: u32, as_json: bool) -> Result<(), Cl
         .coordinator
         .chat(ChatRequest {
             model: swarm.model.id.clone(),
-            prompt: prompt.to_owned(),
+            messages: vec![ChatMessage::new("user", prompt)],
             context_tokens,
             max_tokens,
         })

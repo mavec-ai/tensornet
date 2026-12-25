@@ -25,6 +25,7 @@ use axum::{Json, Router};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tensornet_core::{ChatMessage, validate_messages};
 use tensornet_node::{ChatOutcome, ChatRequest, Coordinator, NodeError};
 
 /// Output token cap used when the request omits `max_tokens`.
@@ -40,12 +41,6 @@ struct ChatCompletionRequest {
     stream: bool,
     #[serde(default)]
     max_tokens: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatMessage {
-    role: String,
-    content: String,
 }
 
 #[derive(Debug)]
@@ -213,18 +208,19 @@ async fn chat_completions_inner(
 ) -> Result<Response, ApiError> {
     let Json(request) =
         payload.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
-    let prompt = build_prompt(&request.messages)?;
+    validate_messages(&request.messages)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let max_tokens = request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
     if max_tokens == 0 || max_tokens > GATEWAY_MAX_TOKENS {
         return Err(ApiError::bad_request(format!(
             "max_tokens must be 1..={GATEWAY_MAX_TOKENS}, got {max_tokens}"
         )));
     }
-    let context_tokens = estimate_context_tokens(&prompt);
+    let context_tokens = estimate_context_tokens(&request.messages);
     let outcome = coordinator
         .chat(ChatRequest {
             model: request.model.clone(),
-            prompt,
+            messages: request.messages.clone(),
             context_tokens,
             max_tokens,
         })
@@ -265,31 +261,11 @@ async fn chat_completions_inner(
     Ok(Json(body).into_response())
 }
 
-fn build_prompt(messages: &[ChatMessage]) -> Result<String, ApiError> {
-    if messages.is_empty() {
-        return Err(ApiError::bad_request("messages must not be empty"));
-    }
-    let mut lines = Vec::with_capacity(messages.len());
-    for (index, message) in messages.iter().enumerate() {
-        let role = message.role.trim();
-        if role.is_empty() {
-            return Err(ApiError::bad_request(format!(
-                "messages[{index}].role must not be empty"
-            )));
-        }
-        let content = message.content.trim();
-        if content.is_empty() {
-            return Err(ApiError::bad_request(format!(
-                "messages[{index}].content must not be empty"
-            )));
-        }
-        lines.push(format!("{role}: {content}"));
-    }
-    Ok(lines.join("\n"))
-}
-
-fn estimate_context_tokens(prompt: &str) -> u32 {
-    let chars = prompt.chars().count();
+fn estimate_context_tokens(messages: &[ChatMessage]) -> u32 {
+    let chars: usize = messages
+        .iter()
+        .map(|message| message.content.chars().count())
+        .sum();
     let tokens = u32::try_from(chars.div_ceil(4)).unwrap_or(u32::MAX);
     tokens.max(1)
 }
@@ -457,10 +433,9 @@ mod tests {
         assert_eq!(content.split_whitespace().count(), 24);
         assert_eq!(value["choices"][0]["finish_reason"], "stop");
         assert_eq!(value["usage"]["completion_tokens"], 24);
-        // The gateway builds "user: hello tensornet" (3 words) and the mock
-        // engine counts prompt tokens by whitespace.
-        assert_eq!(value["usage"]["prompt_tokens"], 3);
-        assert_eq!(value["usage"]["total_tokens"], 27);
+        // The mock engine counts prompt tokens as content words.
+        assert_eq!(value["usage"]["prompt_tokens"], 2);
+        assert_eq!(value["usage"]["total_tokens"], 26);
         assert_eq!(value["x_tensornet"]["verified"], true);
         assert_eq!(value["x_tensornet"]["cost"], 288);
         assert_eq!(value["x_tensornet"]["audit_selected"], false);
@@ -550,6 +525,11 @@ mod tests {
                 "invalid_request_error",
             ),
             (
+                json!({"model": "mock-tiny", "messages": [{"role": "user", "content": "   "}], "max_tokens": 8}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            ),
+            (
                 json!({"model": "mock-tiny", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 0}),
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
@@ -618,24 +598,18 @@ mod tests {
     }
 
     #[test]
-    fn prompt_building_and_delta_splitting() {
+    fn request_helpers_and_delta_splitting() {
         let messages = vec![
-            ChatMessage {
-                role: "system".to_owned(),
-                content: "be brief".to_owned(),
-            },
-            ChatMessage {
-                role: "user".to_owned(),
-                content: "hello".to_owned(),
-            },
+            ChatMessage::new("system", "be brief"),
+            ChatMessage::new("user", "hello"),
         ];
-        assert_eq!(
-            build_prompt(&messages).expect("prompt"),
-            "system: be brief\nuser: hello"
-        );
+        assert!(validate_messages(&messages).is_ok());
         assert_eq!(split_deltas("a b c"), vec!["a", " b", " c"]);
         assert!(split_deltas("").is_empty());
-        assert_eq!(estimate_context_tokens(""), 1);
-        assert_eq!(estimate_context_tokens("hello tensornet"), 4);
+        assert_eq!(estimate_context_tokens(&[]), 1);
+        assert_eq!(
+            estimate_context_tokens(&[ChatMessage::new("user", "hello tensornet")]),
+            4
+        );
     }
 }

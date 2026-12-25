@@ -18,6 +18,7 @@ path = "src/main.rs"
 clap.workspace = true
 miette.workspace = true
 serde_json.workspace = true
+tensornet-core = { path = "../tensornet-core" }
 tensornet-gateway = { path = "../tensornet-gateway" }
 tensornet-node = { path = "../tensornet-node" }
 thiserror.workspace = true

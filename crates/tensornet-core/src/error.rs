@@ -11,4 +11,6 @@ pub enum CoreError {
     TrailingBytes(usize),
     #[error("request id must be 1..=128 ASCII bytes")]
     InvalidRequestId,
+    #[error("invalid messages: {0}")]
+    InvalidMessages(String),
 }

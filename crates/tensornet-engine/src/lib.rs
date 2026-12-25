@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 //! Inference engine abstraction.
 //!
-//! The real llama.cpp worker arrives in a later milestone behind this same
+//! The real llama.cpp worker lives in `tensornet-llama` behind this same
 //! [`Engine`] trait. M2 ships [`MockEngine`]: deterministic, dependency-free,
 //! and honest about its limits (24 output words max, no real weights).
 
 use async_trait::async_trait;
-use tensornet_core::{Digest, GenerateRequest, ModelProfile};
+use tensornet_core::{Digest, GenerateRequest, ModelProfile, validate_messages};
 use tensornet_crypto::digest_domain;
 use thiserror::Error;
 
@@ -22,6 +22,8 @@ pub enum EngineError {
     ModelNotOffered(String),
     #[error("max_tokens must be 1..={max}, got {got}")]
     InvalidMaxTokens { max: u32, got: u32 },
+    #[error("invalid messages: {0}")]
+    InvalidMessages(String),
     #[error("generation failed: {0}")]
     GenerationFailed(String),
 }
@@ -120,8 +122,17 @@ impl Engine for MockEngine {
                 got: request.max_tokens,
             });
         }
-        let material = format!("{}:{}", request.model, request.prompt);
-        let seed = digest_domain(b"tensornet.mock-output.v1", material.as_bytes());
+        validate_messages(&request.messages)
+            .map_err(|err| EngineError::InvalidMessages(err.to_string()))?;
+
+        let mut material = Vec::new();
+        for message in &request.messages {
+            material.extend_from_slice(message.role.as_bytes());
+            material.push(0);
+            material.extend_from_slice(message.content.as_bytes());
+            material.push(0);
+        }
+        let seed = digest_domain(b"tensornet.mock-output.v1", &material);
         let count = request.max_tokens.min(MOCK_OUTPUT_WORDS);
         let mut words = Vec::with_capacity(count as usize);
         for index in 0..count as usize {
@@ -129,9 +140,12 @@ impl Engine for MockEngine {
             words.push(word);
         }
         let text = words.join(" ");
-        let prompt_tokens = u32::try_from(request.prompt.split_whitespace().count())
-            .unwrap_or(u32::MAX)
-            .max(1);
+        let content_words: usize = request
+            .messages
+            .iter()
+            .map(|message| message.content.split_whitespace().count())
+            .sum();
+        let prompt_tokens = u32::try_from(content_words).unwrap_or(u32::MAX).max(1);
         Ok(Generation {
             text,
             prompt_tokens,
@@ -143,13 +157,13 @@ impl Engine for MockEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tensornet_core::RequestId;
+    use tensornet_core::{ChatMessage, RequestId};
 
     fn request(model: &str, prompt: &str, max_tokens: u32) -> GenerateRequest {
         GenerateRequest {
             request_id: RequestId::parse("req-engine").expect("valid id"),
             model: model.to_owned(),
-            prompt: prompt.to_owned(),
+            messages: vec![ChatMessage::new("user", prompt)],
             max_tokens,
             context_tokens: 16,
         }
@@ -205,6 +219,18 @@ mod tests {
             .await
             .expect("generate");
         assert_ne!(first.text, second.text);
+
+        let role_changed = engine
+            .generate(&GenerateRequest {
+                request_id: RequestId::parse("req-engine").expect("valid id"),
+                model: "mock-tiny".to_owned(),
+                messages: vec![ChatMessage::new("system", "first prompt")],
+                max_tokens: 12,
+                context_tokens: 16,
+            })
+            .await
+            .expect("generate");
+        assert_ne!(first.text, role_changed.text);
     }
 
     #[tokio::test]
@@ -230,5 +256,11 @@ mod tests {
                 got: MOCK_MAX_TOKENS + 1
             })
         );
+        let mut empty = request("mock-tiny", "hi", 8);
+        empty.messages.clear();
+        assert!(matches!(
+            engine.generate(&empty).await,
+            Err(EngineError::InvalidMessages(_))
+        ));
     }
 }
