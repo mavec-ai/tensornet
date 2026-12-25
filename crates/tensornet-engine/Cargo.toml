@@ -15,6 +15,4 @@ async-trait.workspace = true
 tensornet-core = { path = "../tensornet-core" }
 tensornet-crypto = { path = "../tensornet-crypto" }
 thiserror.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true

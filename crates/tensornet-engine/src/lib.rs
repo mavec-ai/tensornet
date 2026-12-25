@@ -10,11 +10,20 @@ use async_trait::async_trait;
 use tensornet_core::{Digest, GenerateRequest, ModelProfile, validate_messages};
 use tensornet_crypto::digest_domain;
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 /// Largest `max_tokens` the mock engine accepts.
 pub const MOCK_MAX_TOKENS: u32 = 256;
 /// Mock output never exceeds this many words, regardless of `max_tokens`.
 pub const MOCK_OUTPUT_WORDS: u32 = 24;
+/// Capacity of the bounded delta channel used by streaming generation.
+pub const DELTA_CHANNEL_CAPACITY: usize = 64;
+
+/// Sender side of the bounded delta channel passed to
+/// [`Engine::generate_stream`]. Each item is a non-empty piece of generated
+/// text in emission order; concatenating all items yields the final
+/// [`Generation::text`].
+pub type DeltaSender = mpsc::Sender<String>;
 
 /// Errors raised by an engine.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -46,6 +55,29 @@ pub trait Engine: Send + Sync {
     fn models(&self) -> Vec<ModelProfile>;
     /// Generates a completion for `request`.
     async fn generate(&self, request: &GenerateRequest) -> Result<Generation, EngineError>;
+
+    /// Generates a completion for `request`, forwarding non-empty text
+    /// deltas to `deltas` as they are produced and returning the complete
+    /// final generation. While the receiver stays open, concatenating all
+    /// received deltas yields [`Generation::text`].
+    ///
+    /// The default implementation falls back to [`Self::generate`] and emits
+    /// the complete output as a single delta; because generation finishes
+    /// before the first send, it ignores a closed receiver and still returns
+    /// the completed generation. Streaming overrides should stop work and
+    /// return an error when forwarding a delta fails (a dropped receiver
+    /// cancels generation).
+    async fn generate_stream(
+        &self,
+        request: &GenerateRequest,
+        deltas: DeltaSender,
+    ) -> Result<Generation, EngineError> {
+        let generation = self.generate(request).await?;
+        if !generation.text.is_empty() {
+            let _ = deltas.send(generation.text.clone()).await;
+        }
+        Ok(generation)
+    }
 }
 
 /// The single model offered by [`MockEngine`].
@@ -103,17 +135,13 @@ impl MockEngine {
     }
 }
 
-#[async_trait]
-impl Engine for MockEngine {
-    fn engine_digest(&self) -> Digest {
-        self.engine_digest
-    }
+struct MockPlan {
+    words: Vec<&'static str>,
+    prompt_tokens: u32,
+}
 
-    fn models(&self) -> Vec<ModelProfile> {
-        self.models.clone()
-    }
-
-    async fn generate(&self, request: &GenerateRequest) -> Result<Generation, EngineError> {
+impl MockEngine {
+    fn plan(&self, request: &GenerateRequest) -> Result<MockPlan, EngineError> {
         if !self.models.iter().any(|model| model.id == request.model) {
             return Err(EngineError::ModelNotOffered(request.model.clone()));
         }
@@ -140,17 +168,64 @@ impl Engine for MockEngine {
             let word = WORDS[usize::from(seed[index % seed.len()]) % WORDS.len()];
             words.push(word);
         }
-        let text = words.join(" ");
         let content_words: usize = request
             .messages
             .iter()
             .map(|message| message.content.split_whitespace().count())
             .sum();
         let prompt_tokens = u32::try_from(content_words).unwrap_or(u32::MAX).max(1);
+        Ok(MockPlan {
+            words,
+            prompt_tokens,
+        })
+    }
+}
+
+#[async_trait]
+impl Engine for MockEngine {
+    fn engine_digest(&self) -> Digest {
+        self.engine_digest
+    }
+
+    fn models(&self) -> Vec<ModelProfile> {
+        self.models.clone()
+    }
+
+    async fn generate(&self, request: &GenerateRequest) -> Result<Generation, EngineError> {
+        let plan = self.plan(request)?;
+        let completion_tokens = u32::try_from(plan.words.len()).unwrap_or(u32::MAX);
+        Ok(Generation {
+            text: plan.words.join(" "),
+            prompt_tokens: plan.prompt_tokens,
+            completion_tokens,
+        })
+    }
+
+    async fn generate_stream(
+        &self,
+        request: &GenerateRequest,
+        deltas: DeltaSender,
+    ) -> Result<Generation, EngineError> {
+        let plan = self.plan(request)?;
+        let completion_tokens = u32::try_from(plan.words.len()).unwrap_or(u32::MAX);
+        let mut text = String::new();
+        for (index, word) in plan.words.iter().enumerate() {
+            let piece = if index == 0 {
+                (*word).to_owned()
+            } else {
+                format!(" {word}")
+            };
+            text.push_str(&piece);
+            if deltas.send(piece).await.is_err() {
+                return Err(EngineError::GenerationFailed(
+                    "stream consumer closed".to_owned(),
+                ));
+            }
+        }
         Ok(Generation {
             text,
-            prompt_tokens,
-            completion_tokens: count,
+            prompt_tokens: plan.prompt_tokens,
+            completion_tokens,
         })
     }
 }
@@ -232,6 +307,84 @@ mod tests {
             .await
             .expect("generate");
         assert_ne!(first.text, role_changed.text);
+    }
+
+    #[tokio::test]
+    async fn mock_stream_matches_generate_and_yields_multiple_deltas() {
+        let engine = MockEngine::new();
+        let request = request("mock-tiny", "hello tensornet", 6);
+        let expected = engine.generate(&request).await.expect("generate");
+        let (tx, mut rx) = mpsc::channel(DELTA_CHANNEL_CAPACITY);
+        let collect = tokio::spawn(async move {
+            let mut collected = Vec::new();
+            while let Some(delta) = rx.recv().await {
+                collected.push(delta);
+            }
+            collected
+        });
+        let streamed = engine
+            .generate_stream(&request, tx)
+            .await
+            .expect("generate_stream");
+        let deltas = collect.await.expect("collect");
+        assert!(deltas.len() > 1, "expected multiple deltas, got {deltas:?}");
+        assert_eq!(deltas.concat(), expected.text);
+        assert_eq!(streamed, expected);
+        let first_word = streamed.text.split(' ').next().unwrap_or_default();
+        assert_eq!(deltas[0], first_word);
+        assert!(!deltas[0].starts_with(' '));
+        assert!(deltas[1..].iter().all(|delta| delta.starts_with(' ')));
+    }
+
+    #[tokio::test]
+    async fn mock_stream_stops_when_consumer_closes() {
+        let engine = MockEngine::new();
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let error = engine
+            .generate_stream(&request("mock-tiny", "hello tensornet", 8), tx)
+            .await
+            .expect_err("closed consumer must fail");
+        assert_eq!(
+            error,
+            EngineError::GenerationFailed("stream consumer closed".to_owned())
+        );
+    }
+
+    struct DefaultStreamEngine;
+
+    #[async_trait]
+    impl Engine for DefaultStreamEngine {
+        fn engine_digest(&self) -> Digest {
+            [0u8; 32]
+        }
+
+        fn models(&self) -> Vec<ModelProfile> {
+            vec![mock_model()]
+        }
+
+        async fn generate(&self, request: &GenerateRequest) -> Result<Generation, EngineError> {
+            Ok(Generation {
+                text: format!("full:{}", request.max_tokens),
+                prompt_tokens: 1,
+                completion_tokens: 2,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn default_stream_impl_emits_full_output_once() {
+        let (tx, mut rx) = mpsc::channel(DELTA_CHANNEL_CAPACITY);
+        let generation = DefaultStreamEngine
+            .generate_stream(&request("mock-tiny", "hi", 5), tx)
+            .await
+            .expect("default stream");
+        let mut deltas = Vec::new();
+        while let Ok(delta) = rx.try_recv() {
+            deltas.push(delta);
+        }
+        assert_eq!(deltas, vec!["full:5".to_owned()]);
+        assert_eq!(generation.text, "full:5");
     }
 
     #[tokio::test]

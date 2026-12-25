@@ -8,7 +8,7 @@ use std::process::Command as StdCommand;
 use std::time::Duration;
 
 use tensornet_core::{ChatMessage, GenerateRequest, RequestId};
-use tensornet_engine::{Engine, EngineError};
+use tensornet_engine::{DELTA_CHANNEL_CAPACITY, Engine, EngineError};
 
 use crate::{LlamaConfig, LlamaServerEngine};
 
@@ -165,6 +165,70 @@ async fn real_llama_greedy_is_deterministic_and_matches_reference() {
         .await
         .expect("chat-template generation");
     assert!(!other.text.trim().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires a real GGUF model; set TENSORNET_TEST_GGUF"]
+async fn real_llama_streaming_matches_non_streaming_and_reference() {
+    let engine = LlamaServerEngine::start(config())
+        .await
+        .expect("start engine");
+    let expected = engine
+        .generate(&request(12))
+        .await
+        .expect("non-stream generation");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(DELTA_CHANNEL_CAPACITY);
+    let collect = tokio::spawn(async move {
+        let mut deltas = Vec::new();
+        while let Some(delta) = rx.recv().await {
+            deltas.push(delta);
+        }
+        deltas
+    });
+    let streamed = engine
+        .generate_stream(&request(12), tx)
+        .await
+        .expect("streaming generation");
+    let deltas = collect.await.expect("collect deltas");
+    assert!(
+        deltas.len() > 1,
+        "expected multiple token deltas, got {deltas:?}"
+    );
+    assert_eq!(deltas.concat(), streamed.text);
+    assert_eq!(streamed, expected, "streaming must match non-streaming");
+    assert_eq!(streamed.completion_tokens, 8);
+    eprintln!("streamed {} deltas: {deltas:?}", deltas.len());
+    if let Some(reference) = reference_completion(engine.binary_path(), 12) {
+        assert_eq!(
+            streamed.text.trim(),
+            reference,
+            "streamed greedy output must match llama-completion"
+        );
+    }
+
+    // Dropping the delta receiver mid-stream cancels generation and leaves
+    // the supervised server healthy for the next request.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(1);
+    let task = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.generate_stream(&request(12), tx).await }
+    });
+    let first = rx.recv().await.expect("first delta");
+    assert!(!first.is_empty());
+    drop(rx);
+    let error = task
+        .await
+        .expect("join")
+        .expect_err("cancelled stream must fail");
+    assert!(
+        error.to_string().contains("stream consumer closed"),
+        "got {error}"
+    );
+    let after = engine
+        .generate(&request(12))
+        .await
+        .expect("generation after cancellation");
+    assert_eq!(after, expected);
 }
 
 #[tokio::test]
