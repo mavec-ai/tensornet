@@ -2015,6 +2015,7 @@ async fn startup_rejects_bad_or_self_revocations_and_accepts_other_revocations()
 struct ShortLivedManifestSource {
     seed: u8,
     ttl_ms: u64,
+    calls: AtomicUsize,
 }
 
 #[async_trait]
@@ -2022,6 +2023,14 @@ impl tensornet_net::ManifestSource for ShortLivedManifestSource {
     async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError> {
         let identity = Identity::from_seed([self.seed; 32]);
         let now = unix_ms_now()?;
+        // Only the startup-cached manifest is short-lived so the test can
+        // deterministically create an expired cached own entry. Refreshes use
+        // the normal default TTL, avoiding timing flakes on slow CI runners.
+        let ttl_ms = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.ttl_ms
+        } else {
+            DEFAULT_MANIFEST_TTL_MS
+        };
         let manifest = SignedNodeManifest::sign(
             &identity,
             NodeManifest {
@@ -2031,7 +2040,7 @@ impl tensornet_net::ManifestSource for ShortLivedManifestSource {
                 models: vec![mock_model()],
                 engine_digest: [9u8; 32],
                 issued_unix_ms: now,
-                expires_unix_ms: now + self.ttl_ms,
+                expires_unix_ms: now + ttl_ms,
             },
         )
         .map_err(NetError::InvalidManifest)?;
@@ -2046,6 +2055,7 @@ async fn expired_own_manifest_survives_hostile_manifest_crowding_on_server() {
     let manifests: Arc<dyn tensornet_net::ManifestSource> = Arc::new(ShortLivedManifestSource {
         seed: 230,
         ttl_ms: 400,
+        calls: AtomicUsize::new(0),
     });
     let node = IrohNode::start(secret(230), offline_server_config(), service, manifests)
         .await
