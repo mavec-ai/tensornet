@@ -135,13 +135,14 @@ Deferred honestly during M3:
 
 Deferred honestly during M4-B:
 
-- Manifest gossip, sequence/freshness rules, revocation, invitations/private meshes → **M4-D**.
+- Manifest gossip, sequence/freshness rules, revocation → **M4-D-1** (delivered);
+  invitations/private meshes and mesh-authority revocation → **M4-D-2**.
 - Token-by-token streaming + `StreamChunk` transport flow → **M4-C** (delivered); connection
-  pooling/reuse → **M4-D/M6**.
+  pooling/reuse → **M4-E/M6**.
 - GGUF artifact download/provenance verification → **M6** (signed node manifests carry model
   digests, verified before use and bound into receipts).
 - Per-IP/per-key token-bucket rate limits, max connection caps, directory concurrency caps →
-  **M4-D/M6**. Relay metadata visibility and bootstrap eclipse remain open risks.
+  **M4-E/M6**. Relay metadata visibility and bootstrap eclipse remain open risks.
 
 ### M4-C — true streaming with verification at completion (done)
 
@@ -193,7 +194,7 @@ Deferred honestly during M4-B:
 
 Deferred honestly during M4-C:
 
-- Connection pooling/reuse (still one QUIC connection per RPC) → **M4-D/M6**.
+- Connection pooling/reuse (still one QUIC connection per RPC) → **M4-E/M6**.
 - No SSE `stream_options` handling for clients, no `n>1` streaming, and CLI `demo`/`bench`
   still use full responses.
 - Streaming to an M4-B peer fails that attempt (no silent downgrade); non-streaming interop
@@ -202,10 +203,93 @@ Deferred honestly during M4-C:
   or cross-node mixing (one worker per stream); audit replay/tolerances → **M5/M6**.
 - No WAN/scale streaming benchmark.
 
-### M4-D — directory freshness and private meshes (next)
+### M4-D-1 — directory freshness, revocation and bounded gossip (done)
 
-- Signed manifest gossip, sequence/freshness rules, revocation list.
-- Invitations/private meshes (signed capability invites, admission control, revocation).
+- `tensornet-net::revocation`: schema-1 self-revocation record (`tensornet.revocation.v1`,
+  reasons retired/compromised/superseded, permanent, 5 min skew, 64-byte Ed25519 signature),
+  `RevocationError`, structural/tamper/skew/codec tests.
+- `tensornet-net::directory`: `DirectoryView`, `ObserveOutcome`, bounded `DirectoryCache`
+  (64 remote manifests + 64 remote revocations plus first-wins pinned own manifest and
+  revocation slots). Signed `issued_unix_ms` is the monotonic freshness
+  sequence: stale rejection across queries, deterministic equal-issue signature tie-break,
+  expiry pruning/capacity, canonical revocation merge, revocation removes/blocks manifests,
+  revocations-before-manifests merge with same-merge capacity anti-resurrection,
+  `verified_manifests_at(now)` filtering. `Directory` gains default `directory_view()`;
+  `LocalNetwork` gains `revoke()`/`revocations()`, filters revoked manifests, rejects direct
+  inference to revoked nodes; `NetError::InvalidRevocation`.
+- `tensornet-iroh`: ALPN `tensornet.directory.v2` + versioned frame codec reused with v1,
+  `DirectoryMessageV2::{SyncRequest,SyncResponse,Error}` (64/64 caps, 256 KiB packing via
+  `pack_directory_view` with required own record first, revocations prioritized, deterministic
+  NodeId order); `tensornet-revoke-v1:` token codec (4 KiB cap); `IrohError::Revocation`.
+  `IrohNode::start_with_revocations` validates/seeds revocations and rejects own-identity
+  revocation; `NodeState` cache-backed v2 sync handler and v1 compatibility handler;
+  runtime self-revocation drops own-manifest serving (v2 requires/serves its own revocation
+  while relaying other cached non-revoked manifests; v1 errors) and rejects inference
+  (non-stream + stream) with `HandlerFailed("node identity is revoked")`.
+  `IrohClient` keeps a query-crossing `DirectoryCache`, offers packed caches in v2 sync,
+  requires responder's own valid manifest or revocation, falls back to v1 only on v2 connect
+  failure (legacy own-manifest rule preserved), `add_revocation`, and refuses known-revoked
+  targets.
+- `tensornet-node`: `Coordinator::models`/`prepare_chat` consume `directory_view()` +
+  `verified_manifests_at(now)`, excluding revoked nodes before model/conflict/placement/preauth.
+- `tensornet-cli`: `tensornet revoke --identity-key <path> [--reason
+  retired|compromised|superseded]` (existing key only, prints token/node/reason without
+  modifying key) and `serve --p2p --revocation <token>` (repeatable, requires `--p2p`,
+  decoded/verified before binding, seeded on both node and client, banner count).
+- Tests: net 53; iroh 21 unit + 31 localhost QUIC + 1 ignored real llama; node 31; CLI 10
+  unit + identity-key + revoke integration; workspace 256 passed + 6 ignored real tests (all
+  run and passing). New coverage: revocation signing/tamper/future/canonical merge; freshness,
+  deterministic tie-break, capacity/expiry, pinned own manifest/revocation slots and hostile
+  crowding; v2 codec/hostile/caps/packing; v2 sync, transitive gossip, per-record server
+  rejection, revocation propagation and runtime self-revocation fail-closed (non-stream and
+  stream); startup rejection (>64/future/tampered/self); anti-rollback across queries; hostile
+  v2 responses; client cache validation/cap; v1 fallback and new-node v1 compatibility;
+  coordinator revoked filtering; CLI token and self-revocation preflight.
+- Multi-process (four-node) CLI smoke: node C bootstrapped only to B discovered A's real
+  SmolLM2 model via B's gossip cache; a `tensornet revoke` token on node D filtered A (D
+  `/v1/models` only `mock-tiny`, chat for A's model HTTP 404 `model_not_found`); A observed
+  its own revocation (its own model disappeared from its gateway while another gossiped
+  manifest remained); all nodes exited 0 with no leftover llama-server.
+- Gates at delivery: fmt, clippy `-D warnings`, workspace tests, rustdoc `-D warnings`,
+  env-gated real tests, CLI smoke all clean.
+
+Deferred honestly during M4-D-1:
+
+- Invitations/private meshes, mesh-scoped directory filtering, admission control, and
+  mesh-authority revocation → **M4-D-2**.
+- Persisted anti-rollback floors and revocation lists (in-memory per process; restarts forget
+  until re-gossip/re-seed) → **M6 persistence**.
+- Self-revocation authority limits: a compromised key cannot be revoked by a third party
+  until mesh authority/device-bound keystore (M4-D-2/M6).
+- Bounded 64/64 caches: new remote entries at capacity are refused; valid revocations that
+  cannot be stored block same-merge resurrection but can be forgotten after the merge, and
+  self-revocation spam can crowd the remote revocation cache; `add_revocation`/startup report
+  capacity errors. A server pins its own identity so its own manifest cannot be evicted by
+  hostile manifest crowding and its own revocation is never crowded out (still packed within
+  64 manifests/revocations per wire message); no per-key/global quotas yet (M4-E/M6).
+  Expired-manifest pruning under mixed TTLs can drop a remote issue floor (see threat model).
+- Gossip carries manifests/revocations only (no dial addresses; offline direct discovery still
+  needs tickets), single request/response per configured peer per query, no recursive fan-out,
+  old v1 peers neither understand nor propagate revocations; no full eclipse/Sybil resistance.
+- Connection pooling/reuse, token-bucket/connection/directory concurrency caps, and streaming
+  abort budgets remain **M4-E/M6**.
+
+### M4-D-2 — invitations and private meshes (next)
+
+- Signed capability invites (mesh id/root, expiry, nonce/use rules), admission control at
+  `IrohNode`/directory, mesh-scoped directory filtering and membership views.
+- Mesh-authority revocation for members/invites (beyond self-revocation), revocation
+  propagation scoped to the mesh, CLI/config for private mesh operation and tests for replay/
+  expiry/revocation/cross-mesh isolation.
+- Wire/directory protocol versioning decisions for mesh records; keep public M4-D-1 interop.
+
+### M4-E — transport hardening and abuse controls (planned)
+
+- Per-IP/per-key token buckets, max connection caps, directory request concurrency caps, and
+  streaming abort/unpaid-work budgets; persisted anti-rollback and revocation state remains
+  **M6**.
+- Connection reuse/pooling and WAN/scale benchmarks; client SSE `stream_options`/`n>1` if
+  prioritized.
 
 ## M5 — layer-sharded speculative ring
 
@@ -224,4 +308,5 @@ Deferred honestly during M4-C:
   Crypto-2PC, Private; client-side sensitive-data guard.
 - Device-bound identities, global starter pool, PoW/attestation gates, abuse controls.
 - Signed model manifests with provenance, allowlists, deep model-artifact scanning.
+- Persisted directory freshness floors and revocation state (survive restarts).
 - Persistent replicated ledger, global credit economy, private meshes, real TUI, SDK.

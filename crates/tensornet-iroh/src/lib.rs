@@ -3,7 +3,7 @@
 //!
 //! TensorNet's Ed25519 node identity is also the iroh endpoint identity
 //! (`EndpointId` bytes == `NodeId` bytes), so QUIC/TLS authenticates the exact
-//! key that signs node manifests and inference receipts. Three ALPNs are used:
+//! key that signs node manifests and inference receipts. Four ALPNs are used:
 //!
 //! - [`ALPN_INFERENCE`] carries `tensornet-net::wire` v2 frames (request,
 //!   response, remote error) for one non-streaming inference RPC per

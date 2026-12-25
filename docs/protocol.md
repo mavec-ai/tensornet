@@ -1,4 +1,4 @@
-# Protocol (M4-C)
+# Protocol (M4-D-1)
 
 ## Canonical encoding
 
@@ -99,8 +99,8 @@ names):
 `ModelManifest::profile()` lowers this to `ModelProfile { id, digest, layers, weights_mb,
 kv_kb_per_token }` for placement and receipts. `verify_file` re-scans the file and rejects any
 size, digest, or metadata mismatch. Model artifact distribution over the network is M6 work
-(signed node manifests are exchanged via the M4-B directory bootstrap; node-manifest gossip
-is M4-D).
+(signed node manifests and revocations are exchanged via directory v2 snapshot sync and
+legacy v1 bootstrap in M4-D-1).
 
 ### `NodeManifest` (schema `1`) and `SignedNodeManifest`
 
@@ -129,10 +129,38 @@ validates the body first. `verify_at(now_unix_ms)` checks structure, validity wi
 `LocalNetwork::register` verifies the manifest at current time before inserting it;
 `LocalNetwork::refresh_manifest` verifies a freshly signed manifest for an already registered
 `node_id` and replaces the stored one (the local swarm renews every 12 hours, half the default
-TTL, while alive). The coordinator independently verifies every manifest returned by
-`Directory` at current time and
-**ignores invalid/tampered/expired/future-dated entries** before model selection, placement, or
-digest-conflict checks, so a malicious directory cannot inject nodes or poison conflict checks.
+TTL, while alive). The coordinator independently verifies every manifest and revocation
+returned by `Directory::directory_view` at current time and
+**ignores invalid/tampered/expired/future-dated entries and manifests for validly revoked
+nodes** before model selection, placement, or digest-conflict checks, so a malicious directory
+cannot inject nodes, resurrect revoked nodes, or poison conflict checks.
+
+### Revocations (`schema 1`) and `SignedRevocation` (M4-D-1)
+
+A self-revocation permanently retires a node identity independently of manifest TTLs:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | `u16` | `REVOCATION_SCHEMA_V1 = 1` |
+| `node_id` | `NodeId` | Ed25519 public key being revoked (also the signer) |
+| `issued_unix_ms` | `u64` | positive issue time; future-dated beyond 5 min skew is rejected |
+| `reason` | enum | `retired`, `compromised`, or `superseded` |
+
+`SignedRevocation = { revocation: Revocation, signature: Vec<u8> }`; signature =
+`Ed25519(signer = revocation.node_id, "tensornet.revocation.v1" || postcard(Revocation))`
+(64 bytes). Only self-revocations are accepted (`sign` requires `node_id ==
+identity.node_id()`); third-party/private-mesh authority revocation is **not** part of M4-D-1.
+`verify_at(now_unix_ms)` validates schema/issued, rejects `issued > now + 5 min`, and verifies
+the 64-byte signature. Revocations do not expire.
+
+Canonical directory state keeps one revocation per node, chosen as the lexicographically
+smallest `(issued_unix_ms, signature)` record, so merging is order-independent. Any valid
+revocation permanently blocks the node within a cache: its manifest is removed and later
+manifest observations return `Revoked`. A copyable token is
+`tensornet-revoke-v1:` + lowercase hex of `postcard(SignedRevocation)`, max 4 KiB; token
+decoding validates structure and signature length only, while signature/time verification
+happens at token use (`serve --revocation`, `IrohClient::add_revocation`,
+`IrohNode::start_with_revocations`, and directory/cache ingestion).
 
 ### Identity key file (`TNID`, version `1`)
 
@@ -206,7 +234,7 @@ round-trips every delta through a `WireBody::StreamChunk` frame (`encode_frame` 
 fallback streaming is legal for any output up to `MAX_OUTPUT_BYTES`. Caller disconnect maps
 to `NetError::Transport("stream consumer disconnected")`.
 
-## P2P transport (iroh/QUIC, M4-B/M4-C)
+## P2P transport (iroh/QUIC, M4-B/M4-C/M4-D-1)
 
 ### ALPNs and identity binding
 
@@ -214,7 +242,10 @@ to `NetError::Transport("stream consumer disconnected")`.
   `Error`; stream chunks are rejected as unexpected here).
 - `tensornet.infer.stream.v1` — streaming inference wire v2 frames (M4-C): one `Request`, zero
   or more `StreamChunk`s, then exactly one terminal `Response` or `Error`.
-- `tensornet.directory.v1` — directory protocol v1 frames (signed manifest exchange).
+- `tensornet.directory.v1` — legacy directory protocol v1 frames (own-manifest request/
+  response), kept for M4-B/M4-C peers.
+- `tensornet.directory.v2` — directory protocol v2 frames (M4-D-1): bounded manifest +
+  revocation snapshot sync (`DirectoryMessageV2`).
 
 The QUIC/TLS endpoint key is the node's Ed25519 identity (`EndpointId` bytes == `NodeId`).
 On the server, `IrohNode::start` requires the manifest source to return at least one currently
@@ -222,18 +253,22 @@ valid manifest whose `node_id` equals the endpoint id; mismatch fails startup. C
 need a TensorNet identity for the transport endpoint (CLI uses a fresh iroh key) because
 receipts carry their own TensorNet client identity.
 
-### Directory protocol v1
+### Directory protocols v1 (legacy) and v2 (gossip)
 
-One frame on the stream:
+Both versions use the same framing on the stream (v2 sets the version header to `2` and uses
+`DirectoryMessageV2`):
 
 ```
-[u32 frame_len, big-endian][u16 version = 1, big-endian][postcard(DirectoryMessage)]
+[u32 frame_len, big-endian][u16 version, big-endian][postcard(message)]
 ```
 
 `frame_len` counts version + body and must be in `2..=262144` bytes (256 KiB), checked before
-allocation. `read_directory_frame` returns `Ok(None)` on clean EOF, rejects zero/oversized
-lengths before allocating, returns `UnexpectedEof` on partial prefix/body, and rejects
-trailing bytes/unsupported versions using the shared `WireError` shape.
+allocation. Read helpers return `Ok(None)` on clean EOF, reject zero/oversized lengths before
+allocating, return `UnexpectedEof` on partial prefix/body, and reject trailing
+bytes/unsupported versions using the shared `WireError` shape. A v1 decoder rejects v2 frames
+and vice versa (`UnsupportedVersion`).
+
+#### Directory protocol v1 (legacy)
 
 Messages:
 
@@ -243,31 +278,113 @@ Messages:
   (`verify_at(now)`) are done by the handlers.
 - `Error(RemoteError)` — same sanitized/truncated remote error as wire v2.
 
-Client rules (`IrohClient::manifests`):
+Client rules (`IrohClient::manifests`/`directory_view`):
 
 - query every registered peer (`bootstraps` + `add_peer`) concurrently, one connection and one
-  `DirectoryMessage::ManifestRequest` / response per peer;
+  request/response per peer; try `tensornet.directory.v2` first and fall back to v1 only when
+  the v2 connect fails (e.g. an old peer rejects the ALPN), never on a v2 protocol/remote
+  error;
 - per query: `connect_timeout` for connect, `manifest_timeout` for the stream exchange;
 - once at least one bootstrap has answered, wait at most `straggler_grace` (default 1.5 s,
   WAN-safe for a local fast self-bootstrap followed by a remote peer) for stragglers before
   returning; every directory query is additionally bounded by `directory_timeout` (default
   6 s);
-- drop manifests failing `verify_at(now)`; require at least one valid manifest whose
-  `node_id` equals the bootstrap endpoint id, otherwise fail that bootstrap;
-- merge successful results by `node_id`, keeping the greatest `issued_unix_ms`;
+- v1 fallback requires at least one valid own manifest from the bootstrap (else that bootstrap
+  fails), fails that bootstrap if its identity is already locally revoked, ignores invalid
+  extras, and merges accepted manifests into the persistent client cache;
+- v2 responses must contain the responder's own valid manifest **or** own valid revocation
+  (else that bootstrap fails); every record is verified individually and merged into the
+  cache (revocations before manifests); invalid/stale/revoked/capacity-limited records are
+  ignored;
 - if no bootstrap succeeds return `NetError::Transport` summarizing the failures; an
-  unreachable/failing bootstrap is skipped when another succeeds.
+  unreachable/failing bootstrap is skipped when another succeeds; on success the client
+  returns its cache's valid, non-revoked manifests (plus revocations for `directory_view`).
 
-Server rules (`IrohNode` directory handler): one stream per connection under `io_timeout`; only
-`ManifestRequest`; fetch manifests under `io_timeout`; validate count, `verify_at(now)`, and
-own-manifest presence before sending `ManifestResponse`; failures become `Error(Internal)`;
-other frame kinds get `Error(InvalidRequest)`.
+Server rules (`IrohNode` directory handlers): one stream per connection under `io_timeout`;
+decode/IO failures close that connection; wrong message kinds get `Error(InvalidRequest)`
+(`"expected a manifest request"` for v1, `"expected a directory sync request"` for v2). The v1
+handler refreshes own manifests from `ManifestSource`, updates the cache, returns a
+frame-bounded `ManifestResponse` of cached non-revoked manifests including its own manifest,
+and returns `Error(Internal, "node identity is revoked")` once its own identity is revoked.
+The v2 handler is described below.
 
-### Peer tickets
+#### Directory protocol v2 (`tensornet.directory.v2`, M4-D-1)
 
-A ticket is `tensornet-peer-v1:` followed by lowercase hex of `postcard(EndpointAddr)`
+Messages (`DirectoryMessageV2`):
+
+- `SyncRequest(DirectoryView)` — requester's offered cached view
+  `{ manifests: Vec<SignedNodeManifest>, revocations: Vec<SignedRevocation> }`;
+- `SyncResponse(DirectoryView)` — responder's snapshot, which must include its own valid
+  manifest or its own valid revocation;
+- `Error(RemoteError)` — same sanitized/truncated remote error as wire v2.
+
+Validation on encode and decode (both view payloads): manifests `<= 64`, revocations `<= 64`,
+every manifest/revocation passes structural validation and carries a 64-byte signature, error
+messages obey `RemoteError` rules. Signature and validity-time checks run in the handlers at
+`now`. Frame cap remains 256 KiB; before sending, `pack_directory_view` builds a message that
+fits: when a required own node is supplied, its manifest and/or revocation are inserted first
+and must fit; remaining revocations are considered before remaining manifests; any optional
+record that would overflow is skipped. `DirectoryCache` snapshots are sorted by `NodeId`
+ascending, so the packed output is deterministic.
+
+Cache/freshness rules (`DirectoryCache` in `tensornet-net::directory`):
+
+- manifests: verify at `now`; a revoked node yields `Revoked`; identical record `Unchanged`;
+  lower `issued_unix_ms` `Stale`; higher `issued_unix_ms` replaces (`Updated`); equal
+  `issued_unix_ms` with different signature keeps the lexicographically smaller signature so
+  both insertion orders converge; a new remote node is `Accepted` up to 64 remote entries,
+  pruning expired remote manifests (`expires_unix_ms < now`) before returning
+  `CapacityReached`;
+- revocations: verify at `now`; keep one canonical record per node (smallest
+  `(issued_unix_ms, signature)`); accepting/updating removes the node's cached manifest; a
+  new remote subject at 64 entries returns `CapacityReached` (existing records preserved; a
+  cached manifest for the subject is still removed) and is not stored;
+- pinning: a cache may pin one local node id (`pin_node`; first pin wins; `IrohNode` pins its
+  own id) whose own valid manifest and revocation are always retained outside the 64-remote
+  caps, so a full remote cache can neither evict a refreshed own manifest nor defeat runtime
+  self-revocation; `pack_directory_view` still limits every wire view to 64 manifests and 64
+  revocations with the required own record first;
+- `merge_records(view, now)` applies revocations before manifests and remembers valid
+  revocations that were not stored because of capacity so a manifest in the same view cannot
+  resurrect that node in the same merge (long-term resurrection after the merge is a
+  documented bounded-cache residual);
+- `manifests_at(now)` returns valid, non-revoked manifests sorted by `NodeId`; `revocations()`
+  returns cached revocations sorted by `NodeId`;
+  `DirectoryView::verified_manifests_at(now)` independently verifies revocations then
+  manifests and drops manifests whose node is validly revoked.
+
+Server v2 flow: decode/read `SyncRequest(offers)` under `io_timeout`; lock the node's
+`DirectoryCache` briefly and merge offers (revocations before manifests); refresh own
+manifests from `ManifestSource` under `io_timeout` (source errors → `Error(Internal)`),
+observe them (ignored if own revoked/stale), snapshot the cache, require own manifest when
+not revoked or own revocation when revoked, pack under the frame cap with own node required,
+and write `SyncResponse` under `io_timeout`. A valid owner-signed self-revocation for the
+running node (seed at startup is rejected, so this arrives through offers) immediately removes
+its own manifest: v2 requires and serves its own revocation (no own manifest, while other
+cached non-revoked records may still be relayed), v1 returns an error, and inference handlers
+reject requests with terminal
+`Error(HandlerFailed, "node identity is revoked")` (no streaming chunks) without invoking the
+service. Startup (`IrohNode::start_with_revocations`) rejects invalid/future revocations,
+more than 64, or any revocation of the node's own identity; `start` delegates with an empty
+list. `LocalNetwork::revoke` mirrors the revocation state for loopback directories and rejects
+direct `infer`/`infer_stream` to revoked nodes; `IrohClient::add_revocation` verifies/seeds
+the client cache (capacity/invalid → `IrohError::Revocation`) and `infer`/`infer_stream`
+refuse locally known-revoked targets with `Transport("node identity is revoked")`.
+
+The coordinator consumes `Directory::directory_view()` and filters through
+`DirectoryView::verified_manifests_at(now)`, so revoked nodes never reach model selection,
+conflict detection, or placement (`ModelNotHosted` if no valid host remains). Old v1 peers
+neither serve nor understand revocations; new clients still enforce locally known revocations
+against v1 manifests.
+
+### Peer and revocation tokens
+
+A peer ticket is `tensornet-peer-v1:` followed by lowercase hex of `postcard(EndpointAddr)`
 (endpoint id + direct IP/relay addresses), max 8 KiB. Decoders validate prefix, hex length,
-postcard decoding (trailing bytes rejected) and Ed25519 endpoint id validity.
+postcard decoding (trailing bytes rejected) and Ed25519 endpoint id validity. A revocation
+token is `tensornet-revoke-v1:` followed by lowercase hex of
+`postcard(SignedRevocation)`, max 4 KiB; decoders validate prefix/hex/payload structure and
+signature length, and callers verify signature/time at current time.
 
 ### Inference RPC, timeouts, and limits
 
@@ -377,6 +494,12 @@ M3/M4-A use a one-receipt chain for the whole model (`chunk = 0`, `0..layers`). 
 chains are already verified and tested; sharded execution produces them in M5.
 
 ## Coordinator checks before settlement (`tensornet-node`)
+
+Before any settlement the coordinator fetches `Directory::directory_view()` and filters
+validly revoked nodes via `DirectoryView::verified_manifests_at(now)`; invalid/tampered/
+expired/future manifests are ignored and valid revocations remove their node before model
+selection. Revocations are self-signed in M4-D-1 (a stolen key cannot be revoked by a third
+party until private-mesh authority revocation lands in M4-D-2).
 
 After receiving `InferResponse` from the selected `node` (selected from manifests whose
 signature and validity window verified at current time):
@@ -497,13 +620,14 @@ connection mid-stream, the delta receiver drops, generation is cancelled, and th
 not settled. The gateway always emits usage and `x_tensornet` on the finish chunk; client
 `stream_options` fields and `n>1` remain unsupported/ignored.
 
-## Open protocol items (M4-D+)
+## Open protocol items (M4-D-2+)
 
-- Connection reuse/pooling (still one QUIC connection per RPC; M4-C streaming uses the same
-  rule); client SSE `stream_options` handling and `n>1` streaming.
-- Signed manifest gossip, freshness/sequence numbers, revocation lists, invitations/private
-  meshes (M4-D); directory protocol versioning for gossip.
-- Per-IP/per-key token-bucket rate limits, connection caps.
+- Connection reuse/pooling (still one QUIC connection per RPC); client SSE `stream_options`
+  handling and `n>1` streaming (M4-E/M6).
+- Invitations/private meshes, mesh-scoped directory filtering, mesh-authority revocation
+  (M4-D-2); gossip transport addresses (not signed/carried in M4-D-1).
+- Per-IP/per-key token-bucket rate limits, connection caps, directory request concurrency
+  caps, streaming abort budgets (M4-E/M6).
 - Activation-level digests + full-activation audit replay with calibrated tolerances.
 - Multi-stage receipt chains from sharded rings; canary probes.
 - Public randomness beacon for audits and ring assignment; VRF-based selection.
