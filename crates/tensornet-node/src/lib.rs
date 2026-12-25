@@ -386,8 +386,8 @@ impl Coordinator {
     /// Returns transport errors or [`NodeError::ConflictingModelDigest`].
     pub async fn models(&self) -> Result<Vec<ModelProfile>, NodeError> {
         let now = manifest_check_time()?;
-        let signed = self.directory.manifests().await?;
-        let manifests = verified_manifests_at(signed, now);
+        let view = self.directory.directory_view().await?;
+        let manifests = view.verified_manifests_at(now);
         let mut unique: BTreeMap<String, ModelProfile> = BTreeMap::new();
         for manifest in manifests {
             for model in manifest.models {
@@ -425,8 +425,8 @@ impl Coordinator {
         }
 
         let now = manifest_check_time()?;
-        let signed = self.directory.manifests().await?;
-        let verified = verified_manifests_at(signed, now);
+        let view = self.directory.directory_view().await?;
+        let verified = view.verified_manifests_at(now);
         let Some(model) = find_unique_model(&verified, &request.model)? else {
             return Err(NodeError::ModelNotHosted(request.model.clone()));
         };
@@ -802,16 +802,6 @@ fn manifest_check_time() -> Result<u64, NodeError> {
     unix_ms_now().map_err(|err| NodeError::Transport(NetError::InvalidManifest(err)))
 }
 
-/// Keeps only signed manifests whose structure, validity window, and
-/// signature verify at `now_unix_ms`. Invalid entries from a directory are
-/// ignored so they cannot poison placement or produce bogus digest conflicts.
-fn verified_manifests_at(signed: Vec<SignedNodeManifest>, now_unix_ms: u64) -> Vec<NodeManifest> {
-    signed
-        .into_iter()
-        .filter_map(|signed| signed.verify_at(now_unix_ms).ok().map(|()| signed.manifest))
-        .collect()
-}
-
 fn find_unique_model(
     manifests: &[NodeManifest],
     model_id: &str,
@@ -842,8 +832,9 @@ mod tests {
     use tensornet_core::{DeviceKind, Digest, RequestId};
     use tensornet_engine::{DELTA_CHANNEL_CAPACITY, MOCK_MAX_TOKENS, MockEngine};
     use tensornet_net::{
-        DeltaSender, InferRequest, LocalNetwork, NetError, NodeService, NodeTransport,
-        STREAM_CHANNEL_CAPACITY,
+        DeltaSender, DirectoryView, InferRequest, LocalNetwork, NetError, NodeService,
+        NodeTransport, REVOCATION_SCHEMA_V1, Revocation, RevocationReason, STREAM_CHANNEL_CAPACITY,
+        SignedRevocation,
     };
     use tensornet_trust::verify_chain;
     use tokio::sync::{Notify, mpsc};
@@ -1591,16 +1582,17 @@ mod tests {
             future_issued + 60_000,
         );
 
-        // Pure filtering helper keeps only the valid entry.
-        let kept = verified_manifests_at(
-            vec![
+        // View verification keeps only the valid entry.
+        let kept = DirectoryView {
+            manifests: vec![
                 valid.clone(),
                 tampered.clone(),
                 expired.clone(),
                 future.clone(),
             ],
-            now,
-        );
+            revocations: vec![],
+        }
+        .verified_manifests_at(now);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].node_id, good_id.node_id());
 
@@ -2472,5 +2464,179 @@ mod tests {
             assert_eq!(manifest.issued_unix_ms, now);
             assert_eq!(manifest.device.memory_mb, 8_192);
         }
+    }
+
+    fn self_revocation(
+        identity: &Identity,
+        issued_unix_ms: u64,
+        reason: RevocationReason,
+    ) -> SignedRevocation {
+        SignedRevocation::sign(
+            identity,
+            Revocation {
+                schema: REVOCATION_SCHEMA_V1,
+                node_id: identity.node_id(),
+                issued_unix_ms,
+                reason,
+            },
+        )
+        .expect("sign revocation")
+    }
+
+    #[tokio::test]
+    async fn revoked_local_node_is_excluded_from_models_and_chat() {
+        let network = Arc::new(LocalNetwork::new());
+        let worker_identity = Arc::new(Identity::from_seed([181u8; 32]));
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let worker = Arc::new(Worker::new(
+            Arc::clone(&worker_identity),
+            engine,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 4_096,
+                reserve_mb: 1_024,
+            },
+        ));
+        network
+            .register(worker.signed_manifest().expect("manifest"), worker)
+            .await
+            .expect("register");
+        let client = Arc::new(Identity::from_seed([182u8; 32]));
+        let coordinator = Coordinator::new(
+            Arc::clone(&client),
+            network.clone(),
+            network.clone(),
+            Ledger::new(),
+            AuditSelector::new(0).expect("selector"),
+            100_000,
+        )
+        .expect("coordinator");
+        assert_eq!(coordinator.models().await.expect("models").len(), 1);
+
+        let now = unix_ms_now().expect("clock");
+        network
+            .revoke(self_revocation(
+                &worker_identity,
+                now,
+                RevocationReason::Compromised,
+            ))
+            .await
+            .expect("revoke");
+        assert!(coordinator.models().await.expect("models").is_empty());
+        let error = coordinator
+            .chat(request(8))
+            .await
+            .expect_err("revoked host must not be chosen");
+        assert!(matches!(
+            error,
+            NodeError::ModelNotHosted(ref model) if model == "mock-tiny"
+        ));
+        assert_eq!(
+            coordinator
+                .balance(client.node_id())
+                .expect("balance")
+                .available(),
+            100_000
+        );
+        assert_eq!(
+            coordinator
+                .balance(worker_identity.node_id())
+                .expect("balance")
+                .earned,
+            0
+        );
+        // Direct loopback inference is also rejected.
+        let direct = network
+            .infer(
+                worker_identity.node_id(),
+                InferRequest {
+                    request_id: RequestId::new_random(),
+                    model: "mock-tiny".to_owned(),
+                    messages: vec![ChatMessage::new("user", "hi")],
+                    max_tokens: 4,
+                    context_tokens: 32,
+                },
+            )
+            .await
+            .expect_err("revoked node must reject direct inference");
+        assert!(
+            matches!(direct, NetError::Handler(ref message) if message.contains("revoked")),
+            "got {direct:?}"
+        );
+    }
+
+    struct ViewDirectory {
+        view: DirectoryView,
+    }
+
+    #[async_trait]
+    impl Directory for ViewDirectory {
+        async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError> {
+            Ok(self.view.manifests.clone())
+        }
+
+        async fn directory_view(&self) -> Result<DirectoryView, NetError> {
+            Ok(self.view.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_view_revocation_excludes_manifest_and_ignores_invalid_revocation() {
+        let engine = MockEngine::new();
+        let model = engine.models()[0].clone();
+        let engine_digest = engine.engine_digest();
+        let device = DeviceProfile {
+            kind: DeviceKind::Cpu,
+            memory_mb: 4_096,
+            reserve_mb: 1_024,
+        };
+        let now = unix_ms_now().expect("clock");
+        let revoked_identity = Identity::from_seed([183u8; 32]);
+        let good_identity = Identity::from_seed([184u8; 32]);
+        let revoked_manifest = signed_now(
+            &revoked_identity,
+            device.clone(),
+            model.clone(),
+            engine_digest,
+        );
+        let good_manifest = signed_now(&good_identity, device, model, engine_digest);
+        let mut tampered_revocation =
+            self_revocation(&good_identity, now, RevocationReason::Retired);
+        tampered_revocation.signature[0] ^= 0xff;
+        let view = DirectoryView {
+            manifests: vec![revoked_manifest, good_manifest],
+            revocations: vec![
+                self_revocation(&revoked_identity, now, RevocationReason::Retired),
+                tampered_revocation,
+            ],
+        };
+        let directory = Arc::new(ViewDirectory { view: view.clone() });
+        let client = Arc::new(Identity::from_seed([185u8; 32]));
+        let coordinator = Coordinator::new(
+            Arc::clone(&client),
+            directory,
+            Arc::new(PanickingTransport),
+            Ledger::new(),
+            AuditSelector::new(0).expect("selector"),
+            100_000,
+        )
+        .expect("coordinator");
+        assert_eq!(coordinator.models().await.expect("models").len(), 1);
+        let prepared = coordinator
+            .prepare_chat(request(8))
+            .await
+            .expect("prepare with good node");
+        assert_eq!(prepared.ranking, vec![good_identity.node_id()]);
+        assert!(!prepared.manifests.contains_key(&revoked_identity.node_id()));
+        assert_eq!(
+            coordinator
+                .balance(client.node_id())
+                .expect("balance")
+                .available(),
+            100_000
+        );
+        // The revoked manifest remains hidden even if a directory still lists
+        // it alongside the revocation.
+        assert_eq!(view.verified_manifests_at(now).len(), 1);
     }
 }
