@@ -6,7 +6,9 @@
 //! exercised without opening sockets. The iroh/QUIC transport implements the
 //! same [`Directory`] + [`NodeTransport`] traits in M4.
 
+pub mod directory;
 pub mod manifest;
+pub mod revocation;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -19,10 +21,18 @@ use tensornet_crypto::SignedReceipt;
 use thiserror::Error;
 use tokio::sync::{RwLock, mpsc};
 
+pub use directory::{
+    DirectoryCache, DirectoryView, MAX_DIRECTORY_MANIFESTS, MAX_DIRECTORY_REVOCATIONS,
+    ObserveOutcome,
+};
 pub use manifest::{
     DEFAULT_MANIFEST_TTL_MS, MANIFEST_SCHEMA_V1, MANIFEST_SIGNING_DOMAIN,
     MAX_MANIFEST_CLOCK_SKEW_MS, MAX_MANIFEST_TTL_MS, ManifestError, NodeManifest,
     SignedNodeManifest, unix_ms_now,
+};
+pub use revocation::{
+    MAX_REVOCATION_CLOCK_SKEW_MS, REVOCATION_SCHEMA_V1, REVOCATION_SIGNING_DOMAIN, Revocation,
+    RevocationError, RevocationReason, SignedRevocation,
 };
 pub use wire::{
     MAX_CHUNK_BYTES, MAX_CONTEXT_TOKENS, MAX_FRAME_BYTES, MAX_OUTPUT_BYTES, MAX_REMOTE_ERROR_BYTES,
@@ -111,6 +121,8 @@ pub enum NetError {
     Decode(String),
     #[error("invalid node manifest: {0}")]
     InvalidManifest(#[from] ManifestError),
+    #[error("invalid revocation: {0}")]
+    InvalidRevocation(#[from] RevocationError),
     #[error("wire error: {0}")]
     Wire(#[from] WireError),
     #[error("remote error: {0}")]
@@ -122,6 +134,17 @@ pub enum NetError {
 pub trait Directory: Send + Sync {
     /// Lists all online signed node manifests.
     async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError>;
+
+    /// Signed manifests plus revocations known to this directory.
+    ///
+    /// Directories that do not track revocations keep the default
+    /// implementation (manifests only).
+    async fn directory_view(&self) -> Result<DirectoryView, NetError> {
+        Ok(DirectoryView {
+            manifests: self.manifests().await?,
+            revocations: Vec::new(),
+        })
+    }
 }
 
 /// Sends inference requests to specific nodes.
@@ -192,6 +215,7 @@ struct RegisteredNode {
 #[derive(Default)]
 pub struct LocalNetwork {
     nodes: RwLock<BTreeMap<NodeId, RegisteredNode>>,
+    revocations: RwLock<BTreeMap<NodeId, SignedRevocation>>,
 }
 
 impl LocalNetwork {
@@ -240,6 +264,56 @@ impl LocalNetwork {
             .collect()
     }
 
+    /// Records a signed self-revocation at the current time.
+    ///
+    /// Revoked nodes are excluded from [`Directory::manifests`],
+    /// [`Directory::directory_view`], and `infer`/`infer_stream`. Multiple
+    /// valid revocations for one node keep the canonical smallest
+    /// `(issued_unix_ms, signature)` record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::InvalidRevocation`] if the revocation is invalid,
+    /// future-dated, or has a bad signature, or a manifest/clock error.
+    pub async fn revoke(&self, revocation: SignedRevocation) -> Result<(), NetError> {
+        let now = unix_ms_now()
+            .map_err(|err| NetError::InvalidRevocation(RevocationError::Clock(err.to_string())))?;
+        revocation.verify_at(now)?;
+        let node_id = revocation.revocation.node_id;
+        let mut revocations = self.revocations.write().await;
+        match revocations.get(&node_id) {
+            Some(existing) => {
+                let existing_key = (
+                    existing.revocation.issued_unix_ms,
+                    existing.signature.as_slice(),
+                );
+                let incoming_key = (
+                    revocation.revocation.issued_unix_ms,
+                    revocation.signature.as_slice(),
+                );
+                if incoming_key < existing_key {
+                    revocations.insert(node_id, revocation);
+                }
+            }
+            None => {
+                revocations.insert(node_id, revocation);
+            }
+        }
+        Ok(())
+    }
+
+    /// Signed revocations known to the loopback directory, sorted by node id.
+    pub async fn revocations(&self) -> Vec<SignedRevocation> {
+        self.revocations.read().await.values().cloned().collect()
+    }
+
+    async fn reject_if_revoked(&self, node: NodeId) -> Result<(), NetError> {
+        if self.revocations.read().await.contains_key(&node) {
+            return Err(NetError::Handler("node identity is revoked".to_owned()));
+        }
+        Ok(())
+    }
+
     /// Replaces the registered manifest for an existing node with a freshly
     /// signed, currently valid manifest for the same node id.
     ///
@@ -284,6 +358,7 @@ impl LocalNetwork {
                 .map(|registered| Arc::clone(&registered.service))
                 .ok_or(NetError::UnknownNode(node))?
         };
+        self.reject_if_revoked(node).await?;
         let request_frame = WireFrame::new(WireBody::Request(request));
         let request_bytes = encode_frame(&request_frame).map_err(NetError::Wire)?;
         let decoded = decode_frame(&request_bytes).map_err(NetError::Wire)?;
@@ -334,6 +409,7 @@ impl LocalNetwork {
                 .map(|registered| Arc::clone(&registered.service))
                 .ok_or(NetError::UnknownNode(node))?
         };
+        self.reject_if_revoked(node).await?;
         let request_frame = WireFrame::new(WireBody::Request(request));
         let request_bytes = encode_frame(&request_frame).map_err(NetError::Wire)?;
         let decoded = decode_frame(&request_bytes).map_err(NetError::Wire)?;
@@ -453,7 +529,33 @@ impl LocalNetwork {
 #[async_trait]
 impl Directory for LocalNetwork {
     async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError> {
-        Ok(self.list_manifests().await)
+        let revocations = self.revocations.read().await;
+        Ok(self
+            .nodes
+            .read()
+            .await
+            .values()
+            .filter(|registered| !revocations.contains_key(&registered.manifest.manifest.node_id))
+            .map(|registered| registered.manifest.clone())
+            .collect())
+    }
+
+    async fn directory_view(&self) -> Result<DirectoryView, NetError> {
+        let revocations_map = self.revocations.read().await;
+        let manifests = self
+            .nodes
+            .read()
+            .await
+            .values()
+            .filter(|registered| {
+                !revocations_map.contains_key(&registered.manifest.manifest.node_id)
+            })
+            .map(|registered| registered.manifest.clone())
+            .collect();
+        Ok(DirectoryView {
+            manifests,
+            revocations: revocations_map.values().cloned().collect(),
+        })
     }
 }
 
@@ -1196,5 +1298,255 @@ mod tests {
             matches!(error, NetError::Transport(ref message) if message.contains("streamed chunks do not match final output")),
             "got {error:?}"
         );
+    }
+
+    fn self_revocation(identity: &Identity, issued_unix_ms: u64) -> SignedRevocation {
+        SignedRevocation::sign(
+            identity,
+            Revocation {
+                schema: REVOCATION_SCHEMA_V1,
+                node_id: identity.node_id(),
+                issued_unix_ms,
+                reason: RevocationReason::Retired,
+            },
+        )
+        .expect("sign revocation")
+    }
+
+    #[tokio::test]
+    async fn revoke_filters_directory_views_and_rejects_inferred_requests() {
+        let (network, node_id, identity) = setup().await;
+        let now = unix_ms_now().expect("clock");
+        let revocation = self_revocation(&identity, now);
+
+        network
+            .revoke(revocation.clone())
+            .await
+            .expect("revoke local node");
+        assert!(network.revocations().await == vec![revocation.clone()]);
+        assert!(
+            Directory::manifests(network.as_ref())
+                .await
+                .expect("manifests")
+                .is_empty()
+        );
+        let view = Directory::directory_view(network.as_ref())
+            .await
+            .expect("view");
+        assert!(view.manifests.is_empty());
+        assert_eq!(view.revocations, vec![revocation]);
+        // The raw registration still exists for bookkeeping, but directory
+        // views hide it.
+        assert_eq!(network.list_manifests().await.len(), 1);
+
+        let error = NodeTransport::infer(network.as_ref(), node_id, request("hi"))
+            .await
+            .expect_err("revoked node must not serve inference");
+        assert!(
+            matches!(error, NetError::Handler(ref message) if message.contains("revoked")),
+            "got {error:?}"
+        );
+        let (tx, mut rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+        let error = NodeTransport::infer_stream(network.as_ref(), node_id, request("hi"), tx)
+            .await
+            .expect_err("revoked node must not stream");
+        assert!(
+            matches!(error, NetError::Handler(ref message) if message.contains("revoked")),
+            "got {error:?}"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn revoke_rejects_invalid_and_future_revocations() {
+        let (network, node_id, identity) = setup().await;
+        let now = unix_ms_now().expect("clock");
+
+        let mut tampered = self_revocation(&identity, now);
+        tampered.revocation.reason = RevocationReason::Compromised;
+        let error = network
+            .revoke(tampered)
+            .await
+            .expect_err("tampered revocation must fail");
+        assert!(
+            matches!(
+                error,
+                NetError::InvalidRevocation(RevocationError::InvalidSignature)
+            ),
+            "got {error:?}"
+        );
+
+        let future = self_revocation(&identity, now + MAX_REVOCATION_CLOCK_SKEW_MS + 5_000);
+        let error = network
+            .revoke(future)
+            .await
+            .expect_err("future revocation must fail");
+        assert!(
+            matches!(
+                error,
+                NetError::InvalidRevocation(RevocationError::NotYetValid { .. })
+            ),
+            "got {error:?}"
+        );
+        assert!(network.revocations().await.is_empty());
+        assert_eq!(
+            Directory::manifests(network.as_ref())
+                .await
+                .expect("manifests")
+                .len(),
+            1
+        );
+        // Node remains usable after rejected revocations.
+        let response = NodeTransport::infer(network.as_ref(), node_id, request("hi"))
+            .await
+            .expect("infer still works");
+        assert_eq!(response.output, "echo:hi");
+    }
+
+    fn self_revocation_with_reason(
+        identity: &Identity,
+        issued_unix_ms: u64,
+        reason: RevocationReason,
+    ) -> SignedRevocation {
+        SignedRevocation::sign(
+            identity,
+            Revocation {
+                schema: REVOCATION_SCHEMA_V1,
+                node_id: identity.node_id(),
+                issued_unix_ms,
+                reason,
+            },
+        )
+        .expect("sign revocation")
+    }
+
+    #[tokio::test]
+    async fn local_network_revocations_are_canonical_and_sorted() {
+        let now = unix_ms_now().expect("clock");
+        let identity = Identity::from_seed([27u8; 32]);
+        let older = self_revocation_with_reason(
+            &identity,
+            now.saturating_sub(100).max(1),
+            RevocationReason::Retired,
+        );
+        let newer = self_revocation_with_reason(&identity, now, RevocationReason::Compromised);
+
+        let network = Arc::new(LocalNetwork::new());
+        network
+            .register(manifest(&identity), service(&identity))
+            .await
+            .expect("register");
+        network.revoke(newer.clone()).await.expect("revoke newer");
+        network.revoke(older.clone()).await.expect("revoke older");
+        assert_eq!(network.revocations().await, vec![older.clone()]);
+        let view = Directory::directory_view(network.as_ref())
+            .await
+            .expect("view");
+        assert!(view.manifests.is_empty());
+        assert_eq!(view.revocations, vec![older.clone()]);
+
+        // A second revoked node is returned in NodeId-ascending order.
+        let other_identity = Identity::from_seed([30u8; 32]);
+        let other_revocation = self_revocation(&other_identity, now);
+        network
+            .revoke(other_revocation.clone())
+            .await
+            .expect("revoke other");
+        let mut expected = vec![older.clone(), other_revocation];
+        expected.sort_by_key(|revocation| revocation.revocation.node_id);
+        assert_eq!(network.revocations().await, expected);
+
+        // Reversed insertion order converges to the same canonical record.
+        let reversed = Arc::new(LocalNetwork::new());
+        reversed
+            .register(manifest(&identity), service(&identity))
+            .await
+            .expect("register");
+        reversed.revoke(older.clone()).await.expect("revoke older");
+        reversed.revoke(newer).await.expect("revoke newer");
+        assert_eq!(reversed.revocations().await, vec![older]);
+    }
+
+    #[tokio::test]
+    async fn post_revoke_registration_and_refresh_stay_hidden_and_rejected() {
+        let (network, revoked_id, identity) = setup().await;
+        let now = unix_ms_now().expect("clock");
+        network
+            .revoke(self_revocation(&identity, now))
+            .await
+            .expect("revoke");
+
+        // A new node registered after the revocation is visible and sorted.
+        let fresh_identity = Identity::from_seed([28u8; 32]);
+        let fresh_id = fresh_identity.node_id();
+        network
+            .register(manifest(&fresh_identity), service(&fresh_identity))
+            .await
+            .expect("register fresh");
+        let manifests = Directory::manifests(network.as_ref())
+            .await
+            .expect("manifests");
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].manifest.node_id, fresh_id);
+        let view = Directory::directory_view(network.as_ref())
+            .await
+            .expect("view");
+        assert_eq!(
+            view.manifests
+                .iter()
+                .map(|m| m.manifest.node_id)
+                .collect::<Vec<_>>(),
+            vec![fresh_id]
+        );
+        assert_eq!(view.revocations.len(), 1);
+
+        // Refreshing a revoked node's signed manifest updates raw storage but
+        // never resurrects it in directory views or direct inference.
+        let refreshed = SignedNodeManifest::sign(
+            &identity,
+            manifest_body(&identity, now, now + DEFAULT_MANIFEST_TTL_MS),
+        )
+        .expect("sign refreshed");
+        network
+            .refresh_manifest(refreshed)
+            .await
+            .expect("refresh allowed");
+        assert!(
+            !Directory::manifests(network.as_ref())
+                .await
+                .expect("manifests")
+                .iter()
+                .any(|m| m.manifest.node_id == revoked_id)
+        );
+        assert_eq!(
+            network.list_manifests().await.len(),
+            2,
+            "raw registration remains, directory filters it"
+        );
+        assert!(matches!(
+            NodeTransport::infer(network.as_ref(), revoked_id, request("hi")).await,
+            Err(NetError::Handler(_))
+        ));
+    }
+
+    struct OnlyManifests(Vec<SignedNodeManifest>);
+
+    #[async_trait]
+    impl Directory for OnlyManifests {
+        async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_view_default_impl_returns_manifests_without_revocations() {
+        let identity = Identity::from_seed([29u8; 32]);
+        let signed = manifest(&identity);
+        let directory = OnlyManifests(vec![signed.clone()]);
+        let view = Directory::directory_view(&directory)
+            .await
+            .expect("default directory view");
+        assert_eq!(view.manifests, vec![signed]);
+        assert!(view.revocations.is_empty());
     }
 }
