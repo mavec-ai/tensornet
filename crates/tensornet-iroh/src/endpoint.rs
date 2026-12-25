@@ -8,6 +8,18 @@ use iroh::{Endpoint, RelayMode, SecretKey};
 
 use crate::{ALPN_DIRECTORY, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, IrohError};
 
+pub(crate) const PUBLIC_ALPNS: &[&[u8]] = &[
+    ALPN_INFERENCE,
+    ALPN_INFERENCE_STREAM,
+    ALPN_DIRECTORY,
+    ALPN_DIRECTORY_V2,
+];
+pub(crate) const MESH_ALPNS: &[&[u8]] = &[
+    crate::ALPN_DIRECTORY_MESH,
+    crate::ALPN_INFERENCE_MESH,
+    crate::ALPN_INFERENCE_STREAM_MESH,
+];
+
 /// Default timeout for a single QUIC connect attempt.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default timeout for one directory/manifest RPC.
@@ -181,6 +193,14 @@ pub(crate) async fn bind_endpoint(
     secret_key: SecretKey,
     options: &EndpointOptions,
 ) -> Result<Endpoint, IrohError> {
+    bind_endpoint_with_alpns(secret_key, options, PUBLIC_ALPNS).await
+}
+
+pub(crate) async fn bind_endpoint_with_alpns(
+    secret_key: SecretKey,
+    options: &EndpointOptions,
+    alpns: &[&[u8]],
+) -> Result<Endpoint, IrohError> {
     options.validate()?;
     let builder = if options.use_n0_discovery {
         Endpoint::builder(presets::N0)
@@ -189,12 +209,7 @@ pub(crate) async fn bind_endpoint(
     };
     let mut builder = builder
         .secret_key(secret_key)
-        .alpns(vec![
-            ALPN_INFERENCE.to_vec(),
-            ALPN_INFERENCE_STREAM.to_vec(),
-            ALPN_DIRECTORY.to_vec(),
-            ALPN_DIRECTORY_V2.to_vec(),
-        ])
+        .alpns(alpns.iter().map(|alpn| alpn.to_vec()).collect())
         .relay_mode(options.relay_mode.clone());
     if let Some(bind_addr) = options.bind_addr {
         builder = builder

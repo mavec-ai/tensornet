@@ -8,9 +8,10 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tensornet_core::{NodeId, RequestId};
 use tensornet_net::{
     DirectoryCache, DirectoryView, MAX_CHUNK_BYTES, MAX_DIRECTORY_REVOCATIONS, ManifestSource,
-    NetError, NodeService, ObserveOutcome, RemoteError, RemoteErrorCode, STREAM_CHANNEL_CAPACITY,
-    SignedNodeManifest, SignedRevocation, StreamChunk, WireBody, WireFrame, read_frame,
-    split_text_chunks, unix_ms_now, write_frame,
+    MeshDelegation, MeshDirectoryCache, MeshMember, NetError, NodeService, ObserveOutcome,
+    RemoteError, RemoteErrorCode, STREAM_CHANNEL_CAPACITY, SignedMeshInvite, SignedMeshRevocation,
+    SignedNodeManifest, SignedRevocation, StreamChunk, WireBody, WireFrame,
+    canonicalize_mesh_revocations, read_frame, split_text_chunks, unix_ms_now, write_frame,
 };
 use tokio::sync::mpsc;
 
@@ -19,18 +20,77 @@ use crate::directory::{
     encode_directory_v2_frame, pack_directory_view, read_directory_frame, read_directory_v2_frame,
     write_directory_frame, write_directory_v2_frame,
 };
-use crate::endpoint::{IrohServerConfig, bind_endpoint};
+use crate::endpoint::{IrohServerConfig, MESH_ALPNS, bind_endpoint, bind_endpoint_with_alpns};
 use crate::limiter::Limiter;
-use crate::{ALPN_DIRECTORY, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, IrohError};
+use crate::mesh::{
+    MeshAuth, MeshCacheHandle, MeshDirectoryMessage, MeshSyncRequest, encode_mesh_directory_frame,
+    pack_mesh_view, read_mesh_auth_frame, read_mesh_directory_frame, write_mesh_directory_frame,
+};
+use crate::{
+    ALPN_DIRECTORY, ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH,
+    ALPN_INFERENCE_STREAM, ALPN_INFERENCE_STREAM_MESH, IrohError,
+};
 
 const APP_CLOSE_PROTOCOL_ERROR: u32 = 1;
 const APP_CLOSE_IO_TIMEOUT: u32 = 2;
+const MESH_ADMISSION_DENIED: &str = "mesh admission denied";
+const MESH_MEMBERSHIP_INVALID: &str = "mesh membership is revoked or expired";
+
+/// Configuration for a private-mesh server node.
+#[derive(Clone, Debug)]
+pub struct MeshServerConfig {
+    pub invite: SignedMeshInvite,
+    pub initial_revocations: Vec<SignedMeshRevocation>,
+}
+
+struct MeshNodeState {
+    invite: SignedMeshInvite,
+    cache: Arc<Mutex<MeshDirectoryCache>>,
+}
+
+impl MeshNodeState {
+    fn with_cache<R>(&self, observe: impl FnOnce(&mut MeshDirectoryCache) -> R) -> R {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        observe(&mut guard)
+    }
+
+    fn own_membership_valid_at(&self, node_id: NodeId, now: u64) -> bool {
+        self.invite.verify_at(now).is_ok()
+            && !self.with_cache(|cache| cache.is_revoked(node_id, self.invite.nonce()))
+    }
+
+    fn admit_delegation(
+        &self,
+        delegation: &MeshDelegation,
+        remote_node: NodeId,
+        now: u64,
+    ) -> Result<NodeId, &'static str> {
+        if delegation.delegate != remote_node {
+            return Err(MESH_ADMISSION_DENIED);
+        }
+        if delegation.verify_at(now).is_err() {
+            return Err(MESH_ADMISSION_DENIED);
+        }
+        if delegation.invite.mesh_id() != self.invite.mesh_id() {
+            return Err(MESH_ADMISSION_DENIED);
+        }
+        let invitee = delegation.invite.invitee();
+        if self.with_cache(|cache| cache.is_revoked(invitee, delegation.invite.nonce())) {
+            return Err(MESH_ADMISSION_DENIED);
+        }
+        Ok(invitee)
+    }
+}
 
 struct NodeState {
     node_id: NodeId,
     service: Arc<dyn NodeService>,
     manifests: Arc<dyn ManifestSource>,
     directory: Mutex<DirectoryCache>,
+    mesh: Option<Arc<MeshNodeState>>,
     limiter: Arc<Limiter>,
     config: IrohServerConfig,
 }
@@ -64,6 +124,108 @@ fn validate_served_manifests(
         ));
     }
     Ok(manifests)
+}
+
+async fn load_initial_manifests(
+    manifests: &Arc<dyn ManifestSource>,
+    node_id: NodeId,
+    io_timeout: std::time::Duration,
+) -> Result<Vec<SignedNodeManifest>, IrohError> {
+    let fetched = tokio::time::timeout(io_timeout, manifests.manifests()).await;
+    let initial = match fetched {
+        Ok(Ok(manifests)) => manifests,
+        Ok(Err(err)) => return Err(IrohError::Manifest(err.to_string())),
+        Err(_) => {
+            return Err(IrohError::Config(
+                "manifest source timed out during startup".to_owned(),
+            ));
+        }
+    };
+    validate_served_manifests(initial, node_id).map_err(|err| {
+        IrohError::Config(format!(
+            "endpoint identity does not match served manifests: {err}"
+        ))
+    })
+}
+
+fn build_initial_mesh_cache(
+    mesh: &MeshServerConfig,
+    node_id: NodeId,
+    now: u64,
+) -> Result<Arc<Mutex<MeshDirectoryCache>>, IrohError> {
+    let invite = &mesh.invite;
+    if invite.invitee() != node_id {
+        return Err(IrohError::Mesh(format!(
+            "mesh invite invitee {} does not match node identity {node_id}",
+            invite.invitee()
+        )));
+    }
+    invite
+        .verify_at(now)
+        .map_err(|err| IrohError::Mesh(format!("invalid mesh invite: {err}")))?;
+    let mesh_id = invite.mesh_id();
+    let revocations = canonicalize_mesh_revocations(mesh.initial_revocations.clone(), mesh_id, now)
+        .map_err(|err| IrohError::Mesh(format!("invalid initial mesh revocation: {err}")))?;
+    let mut cache = MeshDirectoryCache::new(mesh_id);
+    cache.pin_self(node_id, invite.nonce());
+    for revocation in revocations {
+        match cache.observe_revocation(revocation, now) {
+            Ok(
+                ObserveOutcome::Accepted
+                | ObserveOutcome::Updated
+                | ObserveOutcome::Unchanged
+                | ObserveOutcome::Stale
+                | ObserveOutcome::Revoked,
+            ) => {}
+            Ok(ObserveOutcome::CapacityReached) => {
+                return Err(IrohError::Mesh("mesh revocation cache is full".to_owned()));
+            }
+            Err(err) => return Err(IrohError::Mesh(err.to_string())),
+        }
+    }
+    if cache.is_revoked(node_id, invite.nonce()) {
+        return Err(IrohError::Mesh(
+            "cannot start a node whose mesh membership is revoked".to_owned(),
+        ));
+    }
+    Ok(Arc::new(Mutex::new(cache)))
+}
+
+fn observe_own_mesh_members(
+    cache: &Arc<Mutex<MeshDirectoryCache>>,
+    invite: &SignedMeshInvite,
+    node_id: NodeId,
+    manifests: Vec<SignedNodeManifest>,
+    now: u64,
+) -> Result<(), IrohError> {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for manifest in manifests {
+        if manifest.manifest.node_id != node_id {
+            continue;
+        }
+        let member = MeshMember {
+            invite: invite.clone(),
+            manifest,
+        };
+        if let Err(err) = guard.observe_member(member, now) {
+            return Err(IrohError::Mesh(format!(
+                "own mesh member is invalid: {err}"
+            )));
+        }
+    }
+    if guard.pinned_member_active(now) {
+        Ok(())
+    } else if !guard.is_revoked(node_id, invite.nonce()) {
+        Err(IrohError::Mesh(
+            "own mesh member is unavailable or invalid".to_owned(),
+        ))
+    } else {
+        Err(IrohError::Mesh(
+            "cannot start a node whose mesh membership is revoked".to_owned(),
+        ))
+    }
 }
 
 fn build_initial_cache(
@@ -150,12 +312,274 @@ impl NodeState {
         }
     }
 
-    fn revoked_error(&self, request_id: RequestId) -> WireFrame {
+    fn denial_error(&self, request_id: RequestId, message: &'static str) -> WireFrame {
         WireFrame::new(WireBody::Error(RemoteError::new(
             Some(request_id),
             RemoteErrorCode::HandlerFailed,
-            "node identity is revoked",
+            message,
         )))
+    }
+
+    fn service_denial_message(&self) -> Option<&'static str> {
+        if let Some(mesh) = self.mesh.as_ref() {
+            let valid =
+                unix_ms_now().is_ok_and(|now| mesh.own_membership_valid_at(self.node_id, now));
+            if valid {
+                None
+            } else {
+                Some(MESH_MEMBERSHIP_INVALID)
+            }
+        } else if self.own_identity_revoked() {
+            Some("node identity is revoked")
+        } else {
+            None
+        }
+    }
+
+    fn mesh_inference_admission(
+        &self,
+        remote_node: NodeId,
+        auth: &MeshAuth,
+    ) -> Result<Option<NodeId>, &'static str> {
+        let Some(mesh) = self.mesh.as_ref() else {
+            return Ok(None);
+        };
+        let now = unix_ms_now().map_err(|_| MESH_ADMISSION_DENIED)?;
+        if !mesh.own_membership_valid_at(self.node_id, now) {
+            return Err(MESH_MEMBERSHIP_INVALID);
+        }
+        let invitee = mesh.admit_delegation(&auth.delegation, remote_node, now)?;
+        Ok(Some(invitee))
+    }
+
+    async fn mesh_directory_response(
+        &self,
+        remote_node: NodeId,
+        request: MeshSyncRequest,
+    ) -> MeshDirectoryMessage {
+        let Some(mesh) = self.mesh.clone() else {
+            return MeshDirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::Internal,
+                "mesh mode is not configured",
+            ));
+        };
+        let now = match unix_ms_now() {
+            Ok(now) => now,
+            Err(err) => {
+                return MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::Internal,
+                    format!("clock error: {err}"),
+                ));
+            }
+        };
+        if !mesh.own_membership_valid_at(self.node_id, now) {
+            return MeshDirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::HandlerFailed,
+                MESH_MEMBERSHIP_INVALID,
+            ));
+        }
+        if request.offers.mesh_id != mesh.invite.mesh_id() {
+            return MeshDirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::InvalidRequest,
+                "mesh id mismatch",
+            ));
+        }
+        let caller_invitee = match mesh.admit_delegation(&request.delegation, remote_node, now) {
+            Ok(invitee) => invitee,
+            Err(message) => {
+                return MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::HandlerFailed,
+                    message,
+                ));
+            }
+        };
+        let merge = mesh.with_cache(|cache| cache.merge_view(request.offers, now));
+        let Ok(outcome) = merge else {
+            return MeshDirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::InvalidRequest,
+                "mesh id mismatch",
+            ));
+        };
+        let caller_revoked = outcome
+            .revokes_member(caller_invitee, request.delegation.invite.nonce())
+            || mesh.with_cache(|cache| {
+                cache.is_revoked(caller_invitee, request.delegation.invite.nonce())
+            });
+        if caller_revoked {
+            return MeshDirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::HandlerFailed,
+                MESH_ADMISSION_DENIED,
+            ));
+        }
+        let now = match unix_ms_now() {
+            Ok(now) => now,
+            Err(err) => {
+                return MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::Internal,
+                    format!("clock error: {err}"),
+                ));
+            }
+        };
+        if outcome.revokes_member(self.node_id, mesh.invite.nonce())
+            || !mesh.own_membership_valid_at(self.node_id, now)
+        {
+            return MeshDirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::HandlerFailed,
+                MESH_MEMBERSHIP_INVALID,
+            ));
+        }
+        let manifests = match self.fresh_source_manifests().await {
+            Ok(manifests) => manifests,
+            Err(message) => {
+                return MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::Internal,
+                    message,
+                ));
+            }
+        };
+        let now = match unix_ms_now() {
+            Ok(now) => now,
+            Err(err) => {
+                return MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::Internal,
+                    format!("clock error: {err}"),
+                ));
+            }
+        };
+        if let Err(err) =
+            observe_own_mesh_members(&mesh.cache, &mesh.invite, self.node_id, manifests, now)
+        {
+            return if mesh.own_membership_valid_at(self.node_id, now) {
+                MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::Internal,
+                    format!("own mesh member unavailable: {err}"),
+                ))
+            } else {
+                MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::HandlerFailed,
+                    MESH_MEMBERSHIP_INVALID,
+                ))
+            };
+        }
+        // Re-check own membership and snapshot under one lock so a concurrent
+        // shared-cache revocation cannot make the snapshot omit the pinned own
+        // member while still reporting membership valid.
+        let (view, own_valid, own_active) = mesh.with_cache(|cache| {
+            let own_valid = mesh.invite.verify_at(now).is_ok()
+                && !cache.is_revoked(self.node_id, mesh.invite.nonce());
+            let own_active = cache.pinned_member_active(now);
+            (cache.directory_view_at(now), own_valid, own_active)
+        });
+        if !own_valid {
+            return MeshDirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::HandlerFailed,
+                MESH_MEMBERSHIP_INVALID,
+            ));
+        }
+        if !own_active {
+            return MeshDirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::Internal,
+                "own mesh member unavailable",
+            ));
+        }
+        let packed = match pack_mesh_view(view, Some(self.node_id), |candidate| {
+            encode_mesh_directory_frame(&MeshDirectoryMessage::SyncResponse(candidate.clone()))
+                .map(|_| ())
+        }) {
+            Ok(packed) => packed,
+            Err(err) => {
+                return MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::Internal,
+                    format!("mesh directory packing failed: {err}"),
+                ));
+            }
+        };
+        if !packed
+            .members
+            .iter()
+            .any(|member| member.node_id() == self.node_id)
+        {
+            return MeshDirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::Internal,
+                "own mesh member unavailable",
+            ));
+        }
+        MeshDirectoryMessage::SyncResponse(packed)
+    }
+
+    async fn handle_mesh_directory(&self, connection: Connection) {
+        let remote_node = NodeId::new(*connection.remote_id().as_bytes());
+        let (mut send, mut recv) =
+            match tokio::time::timeout(self.config.io_timeout, connection.accept_bi()).await {
+                Ok(Ok(streams)) => streams,
+                Ok(Err(_)) => {
+                    connection.close(0u32.into(), b"done");
+                    return;
+                }
+                Err(_) => {
+                    connection.close(APP_CLOSE_IO_TIMEOUT.into(), b"io timeout");
+                    return;
+                }
+            };
+        let message = match tokio::time::timeout(
+            self.config.io_timeout,
+            read_mesh_directory_frame(&mut recv),
+        )
+        .await
+        {
+            Ok(Ok(Some(message))) => message,
+            Ok(Ok(None)) | Ok(Err(_)) => {
+                connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"protocol error");
+                return;
+            }
+            Err(_) => {
+                connection.close(APP_CLOSE_IO_TIMEOUT.into(), b"io timeout");
+                return;
+            }
+        };
+        let response = match message {
+            MeshDirectoryMessage::SyncRequest(request) => {
+                self.mesh_directory_response(remote_node, request).await
+            }
+            _ => MeshDirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::InvalidRequest,
+                "expected a mesh directory sync request",
+            )),
+        };
+        if !matches!(
+            tokio::time::timeout(
+                self.config.io_timeout,
+                write_mesh_directory_frame(&mut send, &response)
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"write failed");
+            return;
+        }
+        if send.finish().is_err() {
+            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"finish failed");
+            return;
+        }
+        self.finish_connection(&connection).await;
     }
 
     async fn handle_infer(&self, connection: Connection) {
@@ -172,6 +596,23 @@ impl NodeState {
                     return;
                 }
             };
+        let mesh_auth = if self.mesh.is_some() {
+            match tokio::time::timeout(self.config.io_timeout, read_mesh_auth_frame(&mut recv))
+                .await
+            {
+                Ok(Ok(Some(auth))) => Some(auth),
+                Ok(Ok(None)) | Ok(Err(_)) => {
+                    connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"protocol error");
+                    return;
+                }
+                Err(_) => {
+                    connection.close(APP_CLOSE_IO_TIMEOUT.into(), b"io timeout");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let frame = match tokio::time::timeout(self.config.io_timeout, read_frame(&mut recv)).await
         {
             Ok(Ok(Some(frame))) => frame,
@@ -180,13 +621,23 @@ impl NodeState {
                 return;
             }
         };
+        let (limiter_key, mesh_denial) = match (self.mesh.as_ref(), mesh_auth.as_ref()) {
+            (Some(_), Some(auth)) => match self.mesh_inference_admission(remote_node, auth) {
+                Ok(Some(invitee)) => (invitee, None),
+                Ok(None) => (remote_node, None),
+                Err(message) => (remote_node, Some(message)),
+            },
+            _ => (remote_node, None),
+        };
         let response = match frame.body {
             WireBody::Request(request) => {
                 let request_id = request.request_id.clone();
-                if self.own_identity_revoked() {
-                    self.revoked_error(request_id)
+                if let Some(message) = mesh_denial {
+                    self.denial_error(request_id, message)
+                } else if let Some(message) = self.service_denial_message() {
+                    self.denial_error(request_id, message)
                 } else {
-                    match self.limiter.try_acquire(remote_node) {
+                    match self.limiter.try_acquire(limiter_key) {
                         None => WireFrame::new(WireBody::Error(RemoteError::new(
                             Some(request_id),
                             RemoteErrorCode::Overloaded,
@@ -281,6 +732,23 @@ impl NodeState {
                     return;
                 }
             };
+        let mesh_auth = if self.mesh.is_some() {
+            match tokio::time::timeout(self.config.io_timeout, read_mesh_auth_frame(&mut recv))
+                .await
+            {
+                Ok(Ok(Some(auth))) => Some(auth),
+                Ok(Ok(None)) | Ok(Err(_)) => {
+                    connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"protocol error");
+                    return;
+                }
+                Err(_) => {
+                    connection.close(APP_CLOSE_IO_TIMEOUT.into(), b"io timeout");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let frame = match tokio::time::timeout(self.config.io_timeout, read_frame(&mut recv)).await
         {
             Ok(Ok(Some(frame))) => frame,
@@ -307,8 +775,19 @@ impl NodeState {
             }
         };
         let request_id = request.request_id.clone();
-        if self.own_identity_revoked() {
-            let response = self.revoked_error(request_id);
+        let (limiter_key, mesh_denial) = match (self.mesh.as_ref(), mesh_auth.as_ref()) {
+            (Some(_), Some(auth)) => match self.mesh_inference_admission(remote_node, auth) {
+                Ok(Some(invitee)) => (invitee, None),
+                Ok(None) => (remote_node, None),
+                Err(message) => (remote_node, Some(message)),
+            },
+            _ => (remote_node, None),
+        };
+        if mesh_denial.is_some() || self.service_denial_message().is_some() {
+            let message = mesh_denial
+                .or_else(|| self.service_denial_message())
+                .unwrap_or(MESH_ADMISSION_DENIED);
+            let response = self.denial_error(request_id, message);
             if self
                 .write_stream_terminal(&connection, send, &response)
                 .await
@@ -317,7 +796,7 @@ impl NodeState {
             }
             return;
         }
-        let Some(permit) = self.limiter.try_acquire(remote_node) else {
+        let Some(permit) = self.limiter.try_acquire(limiter_key) else {
             let response = WireFrame::new(WireBody::Error(RemoteError::new(
                 Some(request_id),
                 RemoteErrorCode::Overloaded,
@@ -696,11 +1175,29 @@ impl ProtocolHandler for DirectoryV2Handler {
     }
 }
 
+struct MeshDirectoryHandler {
+    state: Arc<NodeState>,
+}
+
+impl std::fmt::Debug for MeshDirectoryHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MeshDirectoryHandler")
+    }
+}
+
+impl ProtocolHandler for MeshDirectoryHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        self.state.handle_mesh_directory(connection).await;
+        Ok(())
+    }
+}
+
 /// A running iroh server node serving signed manifests and inference.
 pub struct IrohNode {
     endpoint: Endpoint,
     router: Router,
     node_id: NodeId,
+    mesh_cache: Option<MeshCacheHandle>,
 }
 
 impl IrohNode {
@@ -788,6 +1285,7 @@ impl IrohNode {
             service,
             manifests,
             directory: Mutex::new(cache),
+            mesh: None,
             limiter,
             config,
         });
@@ -816,7 +1314,89 @@ impl IrohNode {
             endpoint,
             router,
             node_id,
+            mesh_cache: None,
         })
+    }
+
+    /// Starts a private-mesh node advertising only mesh ALPNs and enforcing
+    /// mesh admission on every directory and inference request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrohError::Config`] for invalid config, [`IrohError::Mesh`]
+    /// for invalid/expired/revoked mesh invite or revocation configuration, or
+    /// bind/manifest errors.
+    pub async fn start_mesh(
+        secret_key: SecretKey,
+        config: IrohServerConfig,
+        service: Arc<dyn NodeService>,
+        manifests: Arc<dyn ManifestSource>,
+        mesh: MeshServerConfig,
+    ) -> Result<Self, IrohError> {
+        config.validate()?;
+        let endpoint_id = secret_key.public();
+        let node_id = NodeId::new(*endpoint_id.as_bytes());
+        let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
+        let cache = build_initial_mesh_cache(&mesh, node_id, now)?;
+        let initial = load_initial_manifests(&manifests, node_id, config.io_timeout).await?;
+        let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
+        observe_own_mesh_members(&cache, &mesh.invite, node_id, initial, now)?;
+        // Bind only after mesh config, initial revocations, manifest source and
+        // own member validation have succeeded, so invalid startup has no
+        // network side effects.
+        let endpoint = bind_endpoint_with_alpns(secret_key, &config.endpoint, MESH_ALPNS).await?;
+
+        let limiter = Arc::new(Limiter::new(
+            config.max_in_flight_requests,
+            config.max_in_flight_per_peer,
+        )?);
+        let mesh_state = Arc::new(MeshNodeState {
+            invite: mesh.invite,
+            cache: cache.clone(),
+        });
+        let state = Arc::new(NodeState {
+            node_id,
+            service,
+            manifests,
+            directory: Mutex::new(DirectoryCache::new()),
+            mesh: Some(mesh_state),
+            limiter,
+            config,
+        });
+        let router = Router::builder(endpoint.clone())
+            .accept(
+                ALPN_INFERENCE_MESH,
+                InferHandler {
+                    state: Arc::clone(&state),
+                },
+            )
+            .accept(
+                ALPN_INFERENCE_STREAM_MESH,
+                StreamInferHandler {
+                    state: Arc::clone(&state),
+                },
+            )
+            .accept(
+                ALPN_DIRECTORY_MESH,
+                MeshDirectoryHandler {
+                    state: Arc::clone(&state),
+                },
+            )
+            .spawn();
+        Ok(Self {
+            endpoint,
+            router,
+            node_id,
+            mesh_cache: Some(MeshCacheHandle::from_arc(cache)),
+        })
+    }
+
+    /// Shared mesh cache handle for this node in mesh mode, or `None` for a
+    /// public node. Pass it to [`crate::IrohClient::bind_mesh_with_cache`] so
+    /// an in-process client shares membership/revocation observations.
+    #[must_use]
+    pub fn mesh_cache_handle(&self) -> Option<MeshCacheHandle> {
+        self.mesh_cache.clone()
     }
 
     /// TensorNet node id (`EndpointId` bytes as a `NodeId`).

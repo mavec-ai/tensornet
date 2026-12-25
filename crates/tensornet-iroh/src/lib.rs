@@ -3,7 +3,8 @@
 //!
 //! TensorNet's Ed25519 node identity is also the iroh endpoint identity
 //! (`EndpointId` bytes == `NodeId` bytes), so QUIC/TLS authenticates the exact
-//! key that signs node manifests and inference receipts. Four ALPNs are used:
+//! key that signs node manifests and inference receipts. Public nodes use four
+//! ALPNs:
 //!
 //! - [`ALPN_INFERENCE`] carries `tensornet-net::wire` v2 frames (request,
 //!   response, remote error) for one non-streaming inference RPC per
@@ -16,6 +17,10 @@
 //! - [`ALPN_DIRECTORY_V2`] carries [`directory::DirectoryMessageV2`] frames
 //!   exchanging bounded manifest + revocation snapshots (M4-D-1).
 //!
+//! Private-mesh nodes advertise only the three mesh ALPNs [`ALPN_DIRECTORY_MESH`],
+//! [`ALPN_INFERENCE_MESH`], and [`ALPN_INFERENCE_STREAM_MESH`], with auth
+//! delegation and mesh record messages in [`mesh`].
+//!
 //! Clients are responsible for a fresh endpoint key where they are not acting
 //! as a TensorNet node; servers must use the same secret seed as the identity
 //! whose manifest they serve (validated at [`IrohNode::start`]).
@@ -25,10 +30,11 @@ pub mod directory;
 mod endpoint;
 mod error;
 mod limiter;
+pub mod mesh;
 mod server;
 mod ticket;
 
-pub use client::IrohClient;
+pub use client::{IrohClient, MeshClientConfig};
 
 pub use endpoint::{
     DEFAULT_CLOSE_GRACE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_DIRECTORY_TIMEOUT, DEFAULT_INFER_TIMEOUT,
@@ -38,10 +44,15 @@ pub use endpoint::{
 };
 pub use error::IrohError;
 pub use iroh::{EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey};
-pub use server::IrohNode;
+pub use mesh::MeshCacheHandle;
+pub use server::{IrohNode, MeshServerConfig};
 pub use ticket::{
-    MAX_PEER_TICKET_BYTES, MAX_REVOCATION_TOKEN_BYTES, PEER_TICKET_PREFIX, REVOCATION_TOKEN_PREFIX,
-    decode_peer_ticket, decode_revocation_token, encode_peer_ticket, encode_revocation_token,
+    MAX_MESH_INVITE_TOKEN_BYTES, MAX_MESH_REVOKE_TOKEN_BYTES, MAX_PEER_TICKET_BYTES,
+    MAX_REVOCATION_TOKEN_BYTES, MESH_INVITE_TOKEN_PREFIX, MESH_REVOKE_TOKEN_PREFIX,
+    PEER_TICKET_PREFIX, REVOCATION_TOKEN_PREFIX, decode_mesh_invite_token,
+    decode_mesh_revocation_token, decode_peer_ticket, decode_revocation_token,
+    encode_mesh_invite_token, encode_mesh_revocation_token, encode_peer_ticket,
+    encode_revocation_token,
 };
 
 /// ALPN for non-streaming inference wire v2 frames.
@@ -53,3 +64,9 @@ pub const ALPN_INFERENCE_STREAM: &[u8] = b"tensornet.infer.stream.v1";
 pub const ALPN_DIRECTORY: &[u8] = b"tensornet.directory.v1";
 /// ALPN for directory v2 (bounded manifest + revocation snapshot sync) frames.
 pub const ALPN_DIRECTORY_V2: &[u8] = b"tensornet.directory.v2";
+/// ALPN for private-mesh directory sync frames.
+pub const ALPN_DIRECTORY_MESH: &[u8] = b"tensornet.directory.mesh.v1";
+/// ALPN for private-mesh non-streaming inference (auth preamble + wire v2 frames).
+pub const ALPN_INFERENCE_MESH: &[u8] = b"tensornet.infer.mesh.v1";
+/// ALPN for private-mesh streaming inference (auth preamble + wire v2 frames).
+pub const ALPN_INFERENCE_STREAM_MESH: &[u8] = b"tensornet.infer.stream.mesh.v1";

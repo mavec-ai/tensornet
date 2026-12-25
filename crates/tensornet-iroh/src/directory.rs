@@ -139,7 +139,7 @@ impl DirectoryMessageV2 {
     }
 }
 
-fn encode_versioned<T: Serialize>(
+pub(crate) fn encode_versioned<T: Serialize>(
     message: &T,
     version: u16,
     max: usize,
@@ -161,7 +161,7 @@ fn encode_versioned<T: Serialize>(
     Ok(out)
 }
 
-fn decode_versioned<T: DeserializeOwned>(
+pub(crate) fn decode_versioned<T: DeserializeOwned>(
     bytes: &[u8],
     expected_version: u16,
     max: usize,
@@ -282,8 +282,9 @@ async fn read_exact_wire<R: AsyncRead + Unpin>(
     }
 }
 
-async fn read_raw_frame<R: AsyncRead + Unpin>(
+pub(crate) async fn read_raw_frame_with_max<R: AsyncRead + Unpin>(
     reader: &mut R,
+    max_frame_bytes: usize,
 ) -> Result<Option<Vec<u8>>, WireError> {
     let mut prefix = [0u8; LENGTH_PREFIX_BYTES];
     let first = loop {
@@ -301,10 +302,10 @@ async fn read_raw_frame<R: AsyncRead + Unpin>(
     if declared == 0 {
         return Err(WireError::EmptyFrame);
     }
-    if declared > MAX_DIRECTORY_FRAME_BYTES {
+    if declared > max_frame_bytes {
         return Err(WireError::FrameTooLarge {
             len: declared,
-            max: MAX_DIRECTORY_FRAME_BYTES,
+            max: max_frame_bytes,
         });
     }
     if declared < VERSION_BYTES {
@@ -328,7 +329,7 @@ async fn read_raw_frame<R: AsyncRead + Unpin>(
 pub async fn read_directory_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<DirectoryMessage>, WireError> {
-    match read_raw_frame(reader).await? {
+    match read_raw_frame_with_max(reader, MAX_DIRECTORY_FRAME_BYTES).await? {
         Some(raw) => decode_directory_frame(&raw).map(Some),
         None => Ok(None),
     }
@@ -346,7 +347,7 @@ pub async fn read_directory_frame<R: AsyncRead + Unpin>(
 pub async fn read_directory_v2_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<DirectoryMessageV2>, WireError> {
-    match read_raw_frame(reader).await? {
+    match read_raw_frame_with_max(reader, MAX_DIRECTORY_FRAME_BYTES).await? {
         Some(raw) => decode_directory_v2_frame(&raw).map(Some),
         None => Ok(None),
     }

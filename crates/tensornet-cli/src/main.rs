@@ -300,6 +300,9 @@ impl CliError {
             IrohError::Revocation(_) => {
                 "Pass --revocation with valid tensornet-revoke-v1:... tokens from `tensornet revoke` (signed, tamper-free, not future-dated, at most 64 distinct revocations); a token for this node's own identity cannot be seeded."
             }
+            IrohError::Mesh(_) => {
+                "Check mesh tokens from `tensornet mesh invite`/`tensornet mesh revoke`, the mesh key, and the invited identity key."
+            }
         };
         Self {
             message: error.to_string(),

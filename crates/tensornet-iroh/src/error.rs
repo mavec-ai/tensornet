@@ -22,6 +22,8 @@ pub enum IrohError {
     Manifest(String),
     #[error("invalid revocation: {0}")]
     Revocation(String),
+    #[error("mesh error: {0}")]
+    Mesh(String),
     #[error("remote error: {0}")]
     Remote(RemoteError),
 }
