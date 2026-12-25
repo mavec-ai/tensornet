@@ -936,10 +936,7 @@ async fn consume_sse_stream(
                     .map_err(StreamFailure::Generation)?,
                 false,
             ),
-            None => (
-                consumer.finish().map_err(StreamFailure::Generation)?,
-                true,
-            ),
+            None => (consumer.finish().map_err(StreamFailure::Generation)?, true),
         };
         let mut done = false;
         for event in events {
@@ -1222,9 +1219,8 @@ mod tests {
             status: 400,
             message: "err".to_owned(),
         };
-        let generation = StreamAttemptError::Generation(EngineError::GenerationFailed(
-            "bad".to_owned(),
-        ));
+        let generation =
+            StreamAttemptError::Generation(EngineError::GenerationFailed("bad".to_owned()));
         assert!(should_retry_stream(0, false, &transport));
         assert!(should_retry_stream(0, false, &http_500));
         assert!(!should_retry_stream(1, false, &transport));
