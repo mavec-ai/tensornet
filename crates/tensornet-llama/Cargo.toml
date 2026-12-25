@@ -1,0 +1,24 @@
+[package]
+name = "tensornet-llama"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "llama.cpp engine worker: bounded GGUF manifests, Unix-socket supervisor, Engine implementation"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensornet-core = { path = "../tensornet-core" }
+tensornet-crypto = { path = "../tensornet-crypto" }
+tensornet-engine = { path = "../tensornet-engine" }
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
