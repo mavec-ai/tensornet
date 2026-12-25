@@ -19,12 +19,16 @@ use tensornet_engine::{Engine, EngineError, MockEngine};
 use tensornet_identity::IdentityStoreError;
 use tensornet_iroh::{
     EndpointOptions, IrohClient, IrohClientConfig, IrohError, IrohNode, IrohServerConfig,
-    RelayMode, SecretKey, decode_peer_ticket, decode_revocation_token, encode_peer_ticket,
+    MeshClientConfig, MeshServerConfig, RelayMode, SecretKey, decode_mesh_invite_token,
+    decode_mesh_revocation_token, decode_peer_ticket, decode_revocation_token,
+    encode_mesh_invite_token, encode_mesh_revocation_token, encode_peer_ticket,
     encode_revocation_token,
 };
 use tensornet_llama::{LlamaConfig, LlamaError, LlamaServerEngine};
 use tensornet_net::{
-    REVOCATION_SCHEMA_V1, Revocation, RevocationReason, SignedRevocation, unix_ms_now,
+    MAX_MESH_INVITE_TTL_MS, MAX_MESH_REVOCATIONS, MESH_SCHEMA_V1, MeshDelegation, MeshId,
+    MeshInvite, MeshRevocation, MeshRevocationSubject, REVOCATION_SCHEMA_V1, Revocation,
+    RevocationReason, SignedMeshInvite, SignedMeshRevocation, SignedRevocation, unix_ms_now,
 };
 use tensornet_node::local::{
     LocalSwarm, build_coordinator_from, build_local_swarm, build_swarm_with_engine,
@@ -102,6 +106,23 @@ enum Command {
         /// In --p2p mode, signed revocation token (tensornet-revoke-v1:...); repeatable
         #[arg(long = "revocation", requires = "p2p")]
         revocations: Vec<String>,
+        /// In --p2p mode, signed mesh invitation token (tensornet-mesh-invite-v1:...)
+        #[arg(long, requires = "p2p")]
+        mesh_invite: Option<String>,
+        /// In --p2p mesh mode, signed mesh-authority revocation token (tensornet-mesh-revoke-v1:...); repeatable, requires --mesh-invite
+        #[arg(long = "mesh-revocation", requires = "mesh_invite")]
+        mesh_revocations: Vec<String>,
+    },
+    /// Print the full node id for an identity key (load or create)
+    Id {
+        /// Identity key file (loaded or created with 0600 in a private directory)
+        #[arg(long)]
+        identity_key: PathBuf,
+    },
+    /// Private mesh authority and invitation tools
+    Mesh {
+        #[command(subcommand)]
+        command: MeshCommand,
     },
     /// Sign a self-revocation token for an existing worker identity key
     Revoke {
@@ -135,6 +156,43 @@ enum Command {
         /// Worker threads for llama-server
         #[arg(long)]
         threads: Option<u32>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MeshCommand {
+    /// Create or load a mesh authority key and print its mesh id
+    Init {
+        /// Mesh authority key file (loaded or created; 0600 in a private directory)
+        #[arg(long)]
+        mesh_key: PathBuf,
+    },
+    /// Issue an identity-bound expiring mesh invitation token
+    Invite {
+        /// Existing mesh authority key file (loaded only; never created)
+        #[arg(long)]
+        mesh_key: PathBuf,
+        /// Invited node id (64 hex characters from `tensornet id`)
+        #[arg(long)]
+        invitee: String,
+        /// Invitation lifetime in hours (1..=720, default 24)
+        #[arg(long, default_value_t = 24)]
+        ttl_hours: u64,
+    },
+    /// Sign a mesh-authority revocation token for a member or invite nonce
+    Revoke {
+        /// Existing mesh authority key file (loaded only; never created)
+        #[arg(long)]
+        mesh_key: PathBuf,
+        /// Member node id to revoke (64 hex characters)
+        #[arg(long, conflicts_with = "invite_id")]
+        member: Option<String>,
+        /// Invite nonce/id to revoke (32 hex characters)
+        #[arg(long)]
+        invite_id: Option<String>,
+        /// Reason recorded in the signed revocation
+        #[arg(long, value_enum, default_value_t = RevokeReasonArg::Retired)]
+        reason: RevokeReasonArg,
     },
 }
 
@@ -330,6 +388,8 @@ struct ServeArgs {
     p2p_bind: Option<SocketAddr>,
     peers: Vec<String>,
     revocations: Vec<String>,
+    mesh_invite: Option<String>,
+    mesh_revocations: Vec<String>,
 }
 
 #[tokio::main]
@@ -367,6 +427,8 @@ async fn main() -> miette::Result<()> {
             p2p_bind,
             peers,
             revocations,
+            mesh_invite,
+            mesh_revocations,
         } => {
             run_serve(ServeArgs {
                 addr,
@@ -379,9 +441,26 @@ async fn main() -> miette::Result<()> {
                 p2p_bind,
                 peers,
                 revocations,
+                mesh_invite,
+                mesh_revocations,
             })
             .await
         }
+        Command::Id { identity_key } => run_id(&identity_key),
+        Command::Mesh { command } => match command {
+            MeshCommand::Init { mesh_key } => run_mesh_init(&mesh_key),
+            MeshCommand::Invite {
+                mesh_key,
+                invitee,
+                ttl_hours,
+            } => run_mesh_invite(&mesh_key, &invitee, ttl_hours),
+            MeshCommand::Revoke {
+                mesh_key,
+                member,
+                invite_id,
+                reason,
+            } => run_mesh_revoke(&mesh_key, member.as_deref(), invite_id.as_deref(), reason),
+        },
         Command::Revoke {
             identity_key,
             reason,
@@ -1047,6 +1126,416 @@ fn canonicalize_revocations(revocations: Vec<SignedRevocation>) -> Vec<SignedRev
     by_node.into_values().collect()
 }
 
+fn canonicalize_mesh_revocations(
+    revocations: Vec<SignedMeshRevocation>,
+) -> Vec<SignedMeshRevocation> {
+    let mut by_subject: std::collections::BTreeMap<MeshRevocationSubject, SignedMeshRevocation> =
+        std::collections::BTreeMap::new();
+    for revocation in revocations {
+        let subject = revocation.revocation.subject;
+        match by_subject.get(&subject) {
+            Some(existing) => {
+                let existing_key = (
+                    existing.revocation.issued_unix_ms,
+                    existing.signature.as_slice(),
+                );
+                let incoming_key = (
+                    revocation.revocation.issued_unix_ms,
+                    revocation.signature.as_slice(),
+                );
+                if incoming_key < existing_key {
+                    by_subject.insert(subject, revocation);
+                }
+            }
+            None => {
+                by_subject.insert(subject, revocation);
+            }
+        }
+    }
+    by_subject.into_values().collect()
+}
+
+fn parse_node_id_hex(value: &str) -> Result<NodeId, CliError> {
+    let trimmed = value.trim();
+    let bytes = hex::decode(trimmed).map_err(|err| {
+        CliError::io(
+            format!("invalid node id {value:?}: {err}"),
+            "Pass a 64-character hex node id printed by `tensornet id --identity-key <path>`.",
+        )
+    })?;
+    NodeId::from_slice(&bytes).ok_or_else(|| {
+        CliError::io(
+            format!("invalid node id {value:?}: expected 32 bytes (64 hex characters)"),
+            "Pass a 64-character hex node id printed by `tensornet id --identity-key <path>`.",
+        )
+    })
+}
+
+fn parse_invite_id_hex(value: &str) -> Result<[u8; 16], CliError> {
+    let trimmed = value.trim();
+    let bytes = hex::decode(trimmed).map_err(|err| {
+        CliError::io(
+            format!("invalid invite id {value:?}: {err}"),
+            "Pass the non-zero 32-character hex invite id printed by `tensornet mesh invite`.",
+        )
+    })?;
+    let nonce: [u8; 16] = bytes.try_into().map_err(|_| {
+        CliError::io(
+            format!("invalid invite id {value:?}: expected 16 bytes (32 hex characters)"),
+            "Pass the non-zero 32-character hex invite id printed by `tensornet mesh invite`.",
+        )
+    })?;
+    if nonce == [0u8; 16] {
+        return Err(CliError::io(
+            "invalid invite id: all-zero invite ids are not valid".to_owned(),
+            "Pass the non-zero 32-character hex invite id printed by `tensornet mesh invite`.",
+        ));
+    }
+    Ok(nonce)
+}
+
+fn load_authority_key(path: &Path) -> Result<tensornet_identity::NodeKey, CliError> {
+    tensornet_identity::load_node_key(path).map_err(|error| {
+        if let IdentityStoreError::Io { source, .. } = &error
+            && source.kind() == std::io::ErrorKind::NotFound
+        {
+            return CliError {
+                message: error.to_string(),
+                help: "Pass --mesh-key pointing at an existing authority key; create one with `tensornet mesh init --mesh-key <path>`."
+                    .to_owned(),
+            };
+        }
+        CliError::from_identity(error)
+    })
+}
+
+fn load_existing_worker_key(path: &Path) -> Result<tensornet_identity::NodeKey, CliError> {
+    tensornet_identity::load_node_key(path).map_err(|error| {
+        if let IdentityStoreError::Io { source, .. } = &error
+            && source.kind() == std::io::ErrorKind::NotFound
+        {
+            return CliError {
+                message: error.to_string(),
+                help: "Mesh mode requires an existing --identity-key for the invited node. Create it with `tensornet id --identity-key <path>`, then obtain an invite for that node id."
+                    .to_owned(),
+            };
+        }
+        CliError::from_identity(error)
+    })
+}
+
+fn run_id(identity_key: &Path) -> Result<(), CliError> {
+    let node_key = tensornet_identity::load_or_create_node_key(identity_key)
+        .map_err(CliError::from_identity)?;
+    let color = colors_enabled();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(
+        out,
+        "  {:<16} {}",
+        paint(color, "2", "node"),
+        node_key.identity.node_id()
+    );
+    let _ = out.flush();
+    Ok(())
+}
+
+fn run_mesh_init(mesh_key: &Path) -> Result<(), CliError> {
+    let authority =
+        tensornet_identity::load_or_create_node_key(mesh_key).map_err(CliError::from_identity)?;
+    let mesh_id = MeshId::from_authority(&authority.identity);
+    let color = colors_enabled();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "  {:<16} {mesh_id}", paint(color, "2", "mesh id"));
+    let _ = writeln!(
+        out,
+        "  {:<16} {}",
+        paint(color, "2", "mesh key"),
+        mesh_key.display()
+    );
+    let _ = writeln!(
+        out,
+        "  {:<16} keep this key private; issue invites with `tensornet mesh invite --mesh-key <path> --invitee <node-id>`",
+        paint(color, "2", "usage")
+    );
+    let _ = out.flush();
+    Ok(())
+}
+
+fn random_invite_nonce() -> Result<[u8; 16], CliError> {
+    for _ in 0..8 {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|err| {
+            CliError::io(
+                format!("OS random source unavailable: {err}"),
+                "Check the OS random source and retry.",
+            )
+        })?;
+        if nonce != [0u8; 16] {
+            return Ok(nonce);
+        }
+    }
+    Err(CliError::io(
+        "OS random source returned only zero nonces".to_owned(),
+        "Check the OS random source and retry.",
+    ))
+}
+
+fn run_mesh_invite(mesh_key: &Path, invitee: &str, ttl_hours: u64) -> Result<(), CliError> {
+    let max_hours = MAX_MESH_INVITE_TTL_MS / 3_600_000;
+    if !(1..=max_hours).contains(&ttl_hours) {
+        return Err(CliError::io(
+            format!("invalid --ttl-hours {ttl_hours}: expected 1..={max_hours}"),
+            "Pass --ttl-hours between 1 and 720 (30 days).",
+        ));
+    }
+    let authority = load_authority_key(mesh_key)?;
+    let invitee = parse_node_id_hex(invitee)?;
+    let now = unix_ms_now().map_err(|err| {
+        CliError::io(
+            format!("system clock error: {err}"),
+            "Check the system clock.",
+        )
+    })?;
+    let ttl_ms = ttl_hours.checked_mul(3_600_000).ok_or_else(|| {
+        CliError::io(
+            "--ttl-hours overflowed".to_owned(),
+            "Pass --ttl-hours between 1 and 720 (30 days).",
+        )
+    })?;
+    let expires = now.checked_add(ttl_ms).ok_or_else(|| {
+        CliError::io(
+            "invite expiration overflowed".to_owned(),
+            "Check the system clock.",
+        )
+    })?;
+    let nonce = random_invite_nonce()?;
+    let mesh_id = MeshId::from_authority(&authority.identity);
+    let invite = MeshInvite {
+        schema: MESH_SCHEMA_V1,
+        mesh_id,
+        invitee,
+        issued_unix_ms: now,
+        expires_unix_ms: expires,
+        nonce,
+    };
+    let signed = SignedMeshInvite::sign(&authority.identity, invite).map_err(|err| {
+        CliError::io(
+            format!("cannot sign mesh invite: {err}"),
+            "Check the mesh authority key and system clock.",
+        )
+    })?;
+    let token = encode_mesh_invite_token(&signed).map_err(CliError::from_iroh)?;
+    let color = colors_enabled();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "  {:<16} {token}", paint(color, "2", "invite token"));
+    let _ = writeln!(out, "  {:<16} {mesh_id}", paint(color, "2", "mesh"));
+    let _ = writeln!(out, "  {:<16} {invitee}", paint(color, "2", "invitee"));
+    let _ = writeln!(
+        out,
+        "  {:<16} {}",
+        paint(color, "2", "invite id"),
+        hex::encode(nonce)
+    );
+    let _ = writeln!(
+        out,
+        "  {:<16} {expires} ({ttl_hours}h)",
+        paint(color, "2", "expires")
+    );
+    let _ = writeln!(
+        out,
+        "  {:<16} older invites remain valid until expiry or `tensornet mesh revoke --mesh-key <path> --invite-id <invite-id>`",
+        paint(color, "2", "rotation")
+    );
+    let _ = writeln!(
+        out,
+        "  {:<16} pass it to `tensornet serve --p2p --identity-key <invitee-key> --mesh-invite <token>`",
+        paint(color, "2", "publish")
+    );
+    let _ = out.flush();
+    Ok(())
+}
+
+fn run_mesh_revoke(
+    mesh_key: &Path,
+    member: Option<&str>,
+    invite_id: Option<&str>,
+    reason: RevokeReasonArg,
+) -> Result<(), CliError> {
+    let subject = match (member, invite_id) {
+        (Some(member), None) => MeshRevocationSubject::Member(parse_node_id_hex(member)?),
+        (None, Some(invite_id)) => MeshRevocationSubject::Invite(parse_invite_id_hex(invite_id)?),
+        (Some(_), Some(_)) => {
+            return Err(CliError::io(
+                "pass exactly one of --member or --invite-id, not both".to_owned(),
+                "Use --member <node-id> to revoke a member or --invite-id <32-hex> to revoke an invite.",
+            ));
+        }
+        (None, None) => {
+            return Err(CliError::io(
+                "missing revocation target: pass --member or --invite-id".to_owned(),
+                "Use --member <node-id> to revoke a member or --invite-id <32-hex> to revoke an invite.",
+            ));
+        }
+    };
+    let authority = load_authority_key(mesh_key)?;
+    let now = unix_ms_now().map_err(|err| {
+        CliError::io(
+            format!("system clock error: {err}"),
+            "Check the system clock.",
+        )
+    })?;
+    let mesh_id = MeshId::from_authority(&authority.identity);
+    let revocation = MeshRevocation {
+        schema: MESH_SCHEMA_V1,
+        mesh_id,
+        subject,
+        issued_unix_ms: now,
+        reason: reason.revocation_reason(),
+    };
+    let signed = SignedMeshRevocation::sign(&authority.identity, revocation).map_err(|err| {
+        CliError::io(
+            format!("cannot sign mesh revocation: {err}"),
+            "Check the mesh authority key and system clock.",
+        )
+    })?;
+    let token = encode_mesh_revocation_token(&signed).map_err(CliError::from_iroh)?;
+    let subject_label = match subject {
+        MeshRevocationSubject::Member(node) => node.to_string(),
+        MeshRevocationSubject::Invite(nonce) => hex::encode(nonce),
+    };
+    let color = colors_enabled();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(
+        out,
+        "  {:<16} {token}",
+        paint(color, "2", "revocation token")
+    );
+    let _ = writeln!(out, "  {:<16} {mesh_id}", paint(color, "2", "mesh"));
+    let _ = writeln!(
+        out,
+        "  {:<16} {subject_label}",
+        paint(color, "2", "subject")
+    );
+    let _ = writeln!(
+        out,
+        "  {:<16} {}",
+        paint(color, "2", "reason"),
+        reason.revocation_reason()
+    );
+    let _ = writeln!(
+        out,
+        "  {:<16} pass it to `tensornet serve --p2p --mesh-invite <token> --mesh-revocation <token>`",
+        paint(color, "2", "publish")
+    );
+    let _ = out.flush();
+    Ok(())
+}
+
+struct MeshServePreflight {
+    worker_key: tensornet_identity::NodeKey,
+    invite: SignedMeshInvite,
+    revocations: Vec<SignedMeshRevocation>,
+    mesh_id: MeshId,
+}
+
+fn preflight_mesh_serve(args: &ServeArgs, now: u64) -> Result<MeshServePreflight, CliError> {
+    if !args.revocations.is_empty() {
+        return Err(CliError::io(
+            "--revocation (public self-revocation) cannot be combined with --mesh-invite"
+                .to_owned(),
+            "Use --mesh-revocation with mesh-authority revocation tokens, or drop --mesh-invite for a public node.",
+        ));
+    }
+    let Some(identity_key) = args.identity_key.as_ref() else {
+        return Err(CliError::io(
+            "--mesh-invite requires an existing --identity-key".to_owned(),
+            "Pass --identity-key pointing at the invited worker key (create one with `tensornet id --identity-key <path>`), then issue the invite for that node id.",
+        ));
+    };
+    let Some(invite_token) = args.mesh_invite.as_ref() else {
+        return Err(CliError::io(
+            "--mesh-revocation requires --mesh-invite".to_owned(),
+            "Pass --mesh-invite with the invite token for this node.",
+        ));
+    };
+    let invite = decode_mesh_invite_token(invite_token).map_err(CliError::from_iroh)?;
+    invite.verify_at(now).map_err(|err| {
+        CliError::from_iroh(IrohError::Mesh(format!("invalid mesh invite: {err}")))
+    })?;
+    let mesh_id = invite.mesh_id();
+    let mut revocations = Vec::with_capacity(args.mesh_revocations.len());
+    for (index, token) in args.mesh_revocations.iter().enumerate() {
+        let revocation = decode_mesh_revocation_token(token).map_err(|err| {
+            CliError::from_iroh(IrohError::Mesh(format!(
+                "mesh revocation token #{}: {err}",
+                index + 1
+            )))
+        })?;
+        if revocation.mesh_id() != mesh_id {
+            return Err(CliError::from_iroh(IrohError::Mesh(format!(
+                "mesh revocation token #{} belongs to a different mesh",
+                index + 1
+            ))));
+        }
+        revocation.verify_at(now).map_err(|err| {
+            CliError::from_iroh(IrohError::Mesh(format!(
+                "mesh revocation token #{}: {err}",
+                index + 1
+            )))
+        })?;
+        revocations.push(revocation);
+    }
+    let revocations = canonicalize_mesh_revocations(revocations);
+    if revocations.len() > MAX_MESH_REVOCATIONS {
+        return Err(CliError::from_iroh(IrohError::Mesh(format!(
+            "too many distinct mesh revocations ({} max {MAX_MESH_REVOCATIONS})",
+            revocations.len()
+        ))));
+    }
+    if revocations.iter().any(|revocation| {
+        revocation.revocation.subject == MeshRevocationSubject::Member(invite.invitee())
+    }) {
+        return Err(CliError {
+            message: format!(
+                "mesh member node {} has been revoked by the mesh authority",
+                invite.invitee()
+            ),
+            help: "The mesh authority permanently revoked this member identity; create a new worker identity with `tensornet id --identity-key <new-path>` and obtain a mesh invite for the new node id."
+                .to_owned(),
+        });
+    }
+    if revocations.iter().any(|revocation| {
+        revocation.revocation.subject == MeshRevocationSubject::Invite(invite.nonce())
+    }) {
+        return Err(CliError {
+            message: format!(
+                "mesh invite {} has been revoked by the mesh authority",
+                hex::encode(invite.nonce())
+            ),
+            help: "Obtain a new mesh invite from the mesh authority; the revoked invite cannot be started."
+                .to_owned(),
+        });
+    }
+    let worker_key = load_existing_worker_key(identity_key)?;
+    if worker_key.identity.node_id() != invite.invitee() {
+        return Err(CliError {
+            message: format!(
+                "mesh invite invitee {} does not match identity node id {}",
+                invite.invitee(),
+                worker_key.identity.node_id()
+            ),
+            help: "Issue the invite for the node id printed by `tensornet id --identity-key <path>`, or pass the matching --identity-key."
+                .to_owned(),
+        });
+    }
+    Ok(MeshServePreflight {
+        worker_key,
+        invite,
+        revocations,
+        mesh_id,
+    })
+}
+
 fn check_self_revocation(
     identity: NodeId,
     revocations: &[SignedRevocation],
@@ -1064,47 +1553,61 @@ fn check_self_revocation(
 }
 
 async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliError> {
-    // Parse every peer ticket and revocation token before binding anything.
+    // Parse every peer ticket and token before binding or starting engines.
     let mut peer_addrs = Vec::with_capacity(args.peers.len());
     for ticket in &args.peers {
         peer_addrs.push(decode_peer_ticket(ticket).map_err(CliError::from_iroh)?);
     }
-    let mut revocations = Vec::with_capacity(args.revocations.len());
-    for token in &args.revocations {
-        let revocation = decode_revocation_token(token).map_err(CliError::from_iroh)?;
-        let now = unix_ms_now().map_err(|err| {
-            CliError::io(
-                format!("system clock error: {err}"),
-                "Check the system clock.",
+    let now = unix_ms_now().map_err(|err| {
+        CliError::io(
+            format!("system clock error: {err}"),
+            "Check the system clock.",
+        )
+    })?;
+    let mesh_mode = args.mesh_invite.is_some();
+    let (node_key, invite, mesh_revocations, mesh_id, public_revocations, revocation_count) =
+        if mesh_mode {
+            let preflight = preflight_mesh_serve(&args, now)?;
+            let count = preflight.revocations.len();
+            (
+                preflight.worker_key,
+                Some(preflight.invite),
+                preflight.revocations,
+                Some(preflight.mesh_id),
+                Vec::new(),
+                count,
             )
-        })?;
-        revocation
-            .verify_at(now)
-            .map_err(|err| CliError::from_iroh(IrohError::Revocation(err.to_string())))?;
-        revocations.push(revocation);
-    }
-    let revocations = canonicalize_revocations(revocations);
-    if revocations.len() > tensornet_net::MAX_DIRECTORY_REVOCATIONS {
-        return Err(CliError::from_iroh(IrohError::Revocation(format!(
-            "too many distinct revocations ({}, max {})",
-            revocations.len(),
-            tensornet_net::MAX_DIRECTORY_REVOCATIONS
-        ))));
-    }
-    let revocation_count = revocations.len();
-
-    let node_key = match &args.identity_key {
-        Some(path) => {
-            tensornet_identity::load_or_create_node_key(path).map_err(CliError::from_identity)?
-        }
-        None => tensornet_identity::generate_node_key().map_err(CliError::from_identity)?,
-    };
+        } else {
+            let mut public_revocations = Vec::with_capacity(args.revocations.len());
+            for token in &args.revocations {
+                let revocation = decode_revocation_token(token).map_err(CliError::from_iroh)?;
+                revocation
+                    .verify_at(now)
+                    .map_err(|err| CliError::from_iroh(IrohError::Revocation(err.to_string())))?;
+                public_revocations.push(revocation);
+            }
+            let public_revocations = canonicalize_revocations(public_revocations);
+            if public_revocations.len() > tensornet_net::MAX_DIRECTORY_REVOCATIONS {
+                return Err(CliError::from_iroh(IrohError::Revocation(format!(
+                    "too many distinct revocations ({}, max {})",
+                    public_revocations.len(),
+                    tensornet_net::MAX_DIRECTORY_REVOCATIONS
+                ))));
+            }
+            let count = public_revocations.len();
+            let node_key = match &args.identity_key {
+                Some(path) => tensornet_identity::load_or_create_node_key(path)
+                    .map_err(CliError::from_identity)?,
+                None => tensornet_identity::generate_node_key().map_err(CliError::from_identity)?,
+            };
+            check_self_revocation(node_key.identity.node_id(), &public_revocations)?;
+            (node_key, None, Vec::new(), None, public_revocations, count)
+        };
     let tensornet_identity::NodeKey {
         identity,
         transport_secret,
     } = node_key;
     let worker_identity = Arc::new(identity);
-    check_self_revocation(worker_identity.node_id(), &revocations)?;
 
     let listener = tokio::net::TcpListener::bind(parsed)
         .await
@@ -1149,15 +1652,30 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
         ..IrohServerConfig::default()
     };
     let secret_key = SecretKey::from_bytes(transport_secret.as_bytes());
-    let iroh_node = IrohNode::start_with_revocations(
-        secret_key,
-        server_config,
-        worker.clone(),
-        worker.clone(),
-        revocations.clone(),
-    )
-    .await
-    .map_err(CliError::from_iroh)?;
+    let iroh_node = if let Some(invite) = invite.clone() {
+        IrohNode::start_mesh(
+            secret_key,
+            server_config,
+            worker.clone(),
+            worker.clone(),
+            MeshServerConfig {
+                invite,
+                initial_revocations: mesh_revocations.clone(),
+            },
+        )
+        .await
+        .map_err(CliError::from_iroh)?
+    } else {
+        IrohNode::start_with_revocations(
+            secret_key,
+            server_config,
+            worker.clone(),
+            worker.clone(),
+            public_revocations.clone(),
+        )
+        .await
+        .map_err(CliError::from_iroh)?
+    };
 
     let setup_result: Result<
         (Arc<IrohClient>, Arc<tensornet_node::Coordinator>, String),
@@ -1169,16 +1687,49 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
             endpoint: client_endpoint,
             ..IrohClientConfig::default()
         };
-        let client = Arc::new(
-            IrohClient::bind(SecretKey::generate(), client_config, bootstraps)
+        let client = if let Some(invite) = invite.as_ref() {
+            let client_secret = SecretKey::generate();
+            let client_node_id = NodeId::new(*client_secret.public().as_bytes());
+            let delegation =
+                MeshDelegation::sign(worker_identity.as_ref(), invite.clone(), client_node_id)
+                    .map_err(|err| {
+                        CliError::from_iroh(IrohError::Mesh(format!(
+                            "cannot sign mesh delegation: {err}"
+                        )))
+                    })?;
+            let cache = iroh_node.mesh_cache_handle().ok_or_else(|| {
+                CliError::from_iroh(IrohError::Mesh(
+                    "mesh node did not expose a mesh cache handle".to_owned(),
+                ))
+            })?;
+            Arc::new(
+                IrohClient::bind_mesh_with_cache(
+                    client_secret,
+                    client_config,
+                    bootstraps,
+                    MeshClientConfig {
+                        delegation,
+                        initial_revocations: mesh_revocations.clone(),
+                    },
+                    cache,
+                )
                 .await
                 .map_err(CliError::from_iroh)?,
-        );
+            )
+        } else {
+            Arc::new(
+                IrohClient::bind(SecretKey::generate(), client_config, bootstraps)
+                    .await
+                    .map_err(CliError::from_iroh)?,
+            )
+        };
         let tail: Result<(Arc<tensornet_node::Coordinator>, String), CliError> = async {
-            for revocation in &revocations {
-                client
-                    .add_revocation(revocation.clone())
-                    .map_err(CliError::from_iroh)?;
+            if invite.is_none() {
+                for revocation in &public_revocations {
+                    client
+                        .add_revocation(revocation.clone())
+                        .map_err(CliError::from_iroh)?;
+                }
             }
             let client_identity = Arc::new(Identity::generate().map_err(|err| {
                 CliError::io(
@@ -1220,6 +1771,11 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
 
     let color = colors_enabled();
     let mut out = std::io::stdout().lock();
+    let tier_label = if mesh_id.is_some() {
+        "private mesh"
+    } else {
+        "public tier"
+    };
     let _ = writeln!(
         out,
         "{}  {}",
@@ -1228,7 +1784,7 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
     );
     let _ = writeln!(
         out,
-        "  {:<7} {} · public tier · {} · {transport_label}",
+        "  {:<7} {} · {tier_label} · {} · {transport_label}",
         paint(color, "2", "model"),
         model_id,
         engine_kind.label()
@@ -1240,6 +1796,9 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
         short_id(&iroh_node.node_id().to_string()),
         short_id(&iroh_node.endpoint_id().to_string())
     );
+    if let Some(mesh_id) = mesh_id {
+        let _ = writeln!(out, "  {:<7} {mesh_id}", paint(color, "2", "mesh"));
+    }
     let _ = writeln!(out, "  {:<7} {ticket}", paint(color, "2", "ticket"));
     let _ = writeln!(
         out,
@@ -1247,11 +1806,19 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
         paint(color, "2", "peers")
     );
     if revocation_count > 0 {
-        let _ = writeln!(
-            out,
-            "  {:<9} {revocation_count} signed revocation(s)",
-            paint(color, "2", "revocations")
-        );
+        if mesh_id.is_some() {
+            let _ = writeln!(
+                out,
+                "  {:<16} {revocation_count} mesh revocation(s)",
+                paint(color, "2", "mesh revocations")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  {:<9} {revocation_count} signed revocation(s)",
+                paint(color, "2", "revocations")
+            );
+        }
     }
     let _ = writeln!(
         out,
@@ -1428,6 +1995,7 @@ mod tests {
             (IrohError::InvalidPeer("bad".to_owned()), "--peer"),
             (IrohError::Manifest("bad".to_owned()), "manifest"),
             (IrohError::Revocation("bad".to_owned()), "--revocation"),
+            (IrohError::Mesh("bad".to_owned()), "mesh"),
         ];
         for (error, expected) in cases {
             let mapped = CliError::from_iroh(error);
@@ -1568,5 +2136,239 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn mesh_commands_and_flags_parse() {
+        let node_hex = "11".repeat(32);
+        let invite_hex = "22".repeat(16);
+        let parsed = Cli::try_parse_from([
+            "tensornet",
+            "mesh",
+            "invite",
+            "--mesh-key",
+            "/tmp/mesh.key",
+            "--invitee",
+            &node_hex,
+            "--ttl-hours",
+            "48",
+        ])
+        .expect("parse mesh invite");
+        match parsed.command {
+            Command::Mesh {
+                command:
+                    MeshCommand::Invite {
+                        mesh_key,
+                        invitee,
+                        ttl_hours,
+                    },
+            } => {
+                assert_eq!(mesh_key, PathBuf::from("/tmp/mesh.key"));
+                assert_eq!(invitee, node_hex);
+                assert_eq!(ttl_hours, 48);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from([
+            "tensornet",
+            "mesh",
+            "revoke",
+            "--mesh-key",
+            "/tmp/mesh.key",
+            "--invite-id",
+            &invite_hex,
+            "--reason",
+            "compromised",
+        ])
+        .expect("parse mesh revoke invite");
+        match parsed.command {
+            Command::Mesh {
+                command:
+                    MeshCommand::Revoke {
+                        invite_id,
+                        member,
+                        reason,
+                        ..
+                    },
+            } => {
+                assert!(member.is_none());
+                assert_eq!(invite_id.as_deref(), Some(invite_hex.as_str()));
+                assert_eq!(reason, RevokeReasonArg::Compromised);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let error = Cli::try_parse_from([
+            "tensornet",
+            "mesh",
+            "revoke",
+            "--mesh-key",
+            "/tmp/mesh.key",
+            "--member",
+            &node_hex,
+            "--invite-id",
+            &invite_hex,
+        ])
+        .expect_err("conflicting targets");
+        assert!(error.to_string().contains("cannot be used with"), "{error}");
+
+        let parsed = Cli::try_parse_from(["tensornet", "id", "--identity-key", "/tmp/worker.key"])
+            .expect("parse id");
+        assert!(matches!(parsed.command, Command::Id { .. }));
+
+        let error = Cli::try_parse_from([
+            "tensornet",
+            "serve",
+            "--mesh-invite",
+            "tensornet-mesh-invite-v1:00",
+        ])
+        .expect_err("--mesh-invite requires --p2p");
+        assert!(error.to_string().contains("--p2p"), "{error}");
+
+        let error = Cli::try_parse_from([
+            "tensornet",
+            "serve",
+            "--p2p",
+            "--mesh-revocation",
+            "tensornet-mesh-revoke-v1:00",
+        ])
+        .expect_err("--mesh-revocation requires --mesh-invite");
+        assert!(error.to_string().contains("--mesh-invite"), "{error}");
+
+        let parsed = Cli::try_parse_from([
+            "tensornet",
+            "serve",
+            "--p2p",
+            "--mesh-invite",
+            "tensornet-mesh-invite-v1:00",
+            "--mesh-revocation",
+            "tensornet-mesh-revoke-v1:00",
+        ])
+        .expect("parse mesh serve");
+        match parsed.command {
+            Command::Serve {
+                mesh_invite,
+                mesh_revocations,
+                ..
+            } => {
+                assert_eq!(mesh_invite.as_deref(), Some("tensornet-mesh-invite-v1:00"));
+                assert_eq!(
+                    mesh_revocations,
+                    vec!["tensornet-mesh-revoke-v1:00".to_owned()]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn node_and_invite_id_parsing_enforces_lengths_and_hex() {
+        let node_hex = "ab".repeat(32);
+        let node = parse_node_id_hex(&node_hex).expect("parse node");
+        assert_eq!(node.as_bytes(), &[0xab; 32]);
+        assert_eq!(
+            parse_node_id_hex(&format!("  {node_hex}\n"))
+                .expect("trimmed")
+                .as_bytes(),
+            &[0xab; 32]
+        );
+        for bad in ["", "abc", "zz", &"11".repeat(31), &"11".repeat(33)] {
+            let error = parse_node_id_hex(bad).expect_err("invalid node id");
+            assert!(error.help.contains("64-character"), "{:?}", error.help);
+        }
+
+        let invite_hex = "cd".repeat(16);
+        assert_eq!(
+            parse_invite_id_hex(&invite_hex).expect("parse invite"),
+            [0xcd; 16]
+        );
+        for bad in [
+            "",
+            "abc",
+            "zz",
+            &"11".repeat(15),
+            &"11".repeat(17),
+            &"00".repeat(16),
+        ] {
+            let error = parse_invite_id_hex(bad).expect_err("invalid invite id");
+            assert!(error.help.contains("32-character"), "{:?}", error.help);
+        }
+    }
+
+    #[test]
+    fn mesh_revocation_canonicalization_keeps_smallest_per_subject() {
+        let now = unix_ms_now().expect("clock");
+        let authority = Identity::from_seed([210u8; 32]);
+        let mesh_id = MeshId::from_authority(&authority);
+        let first_node = NodeId::new([1u8; 32]);
+        let second_node = NodeId::new([2u8; 32]);
+        let revocation = |subject: MeshRevocationSubject, issued: u64| {
+            SignedMeshRevocation::sign(
+                &authority,
+                MeshRevocation {
+                    schema: MESH_SCHEMA_V1,
+                    mesh_id,
+                    subject,
+                    issued_unix_ms: issued,
+                    reason: RevocationReason::Retired,
+                },
+            )
+            .expect("sign mesh revocation")
+        };
+        let first_old = revocation(MeshRevocationSubject::Member(first_node), now);
+        let first_new = revocation(MeshRevocationSubject::Member(first_node), now + 10);
+        let second = revocation(MeshRevocationSubject::Invite([7u8; 16]), now);
+        let canonical = canonicalize_mesh_revocations(vec![
+            first_new.clone(),
+            second.clone(),
+            first_old.clone(),
+            first_new,
+            second.clone(),
+        ]);
+        assert_eq!(canonical.len(), 2);
+        assert_eq!(canonical, vec![first_old, second]);
+        assert!(canonical[0].revocation.subject < canonical[1].revocation.subject);
+        let _ = second_node;
+    }
+
+    #[test]
+    fn mesh_preflight_rejects_missing_key_and_public_revocation_mix() {
+        let base = ServeArgs {
+            addr: "127.0.0.1:0".to_owned(),
+            model: None,
+            llama_server: None,
+            threads: None,
+            identity_key: None,
+            p2p: true,
+            p2p_offline: true,
+            p2p_bind: None,
+            peers: Vec::new(),
+            revocations: Vec::new(),
+            mesh_invite: Some("tensornet-mesh-invite-v1:00".to_owned()),
+            mesh_revocations: Vec::new(),
+        };
+        let error = match preflight_mesh_serve(&base, 1_800_000_000_000) {
+            Ok(_) => panic!("missing identity key must fail preflight"),
+            Err(error) => error,
+        };
+        assert!(
+            error.message.contains("--identity-key"),
+            "{}",
+            error.message
+        );
+        assert!(error.help.contains("tensornet id"), "{}", error.help);
+
+        let mixed = ServeArgs {
+            identity_key: Some(PathBuf::from("/tmp/worker.key")),
+            revocations: vec!["tensornet-revoke-v1:00".to_owned()],
+            ..base
+        };
+        let error = match preflight_mesh_serve(&mixed, 1_800_000_000_000) {
+            Ok(_) => panic!("public revocation mix must fail preflight"),
+            Err(error) => error,
+        };
+        assert!(error.message.contains("--revocation"), "{}", error.message);
+        assert!(error.help.contains("--mesh-revocation"), "{}", error.help);
     }
 }
