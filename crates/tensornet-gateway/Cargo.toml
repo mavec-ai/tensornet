@@ -21,5 +21,11 @@ tensornet-node = { path = "../tensornet-node" }
 tokio.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 http-body-util.workspace = true
+tensornet-crypto = { path = "../tensornet-crypto" }
+tensornet-engine = { path = "../tensornet-engine" }
+tensornet-ledger = { path = "../tensornet-ledger" }
+tensornet-net = { path = "../tensornet-net" }
+tensornet-trust = { path = "../tensornet-trust" }
 tower.workspace = true

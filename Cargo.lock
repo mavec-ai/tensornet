@@ -3118,6 +3118,7 @@ dependencies = [
 name = "tensornet-gateway"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "futures-util",
  "hex",
@@ -3125,7 +3126,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tensornet-core",
+ "tensornet-crypto",
+ "tensornet-engine",
+ "tensornet-ledger",
+ "tensornet-net",
  "tensornet-node",
+ "tensornet-trust",
  "tokio",
  "tower",
 ]

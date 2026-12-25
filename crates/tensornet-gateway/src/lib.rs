@@ -6,13 +6,18 @@
 //! - `GET  /v1/models`
 //! - `POST /v1/chat/completions` (JSON or SSE streaming)
 //!
-//! Current scope (M3): requests run on the in-process local swarm, backed by
-//! either the deterministic mock engine or a supervised llama.cpp engine.
-//! Unsupported OpenAI sampling parameters are ignored: both engines generate
-//! greedily (the mock engine is deterministic; llama.cpp uses temperature 0,
-//! `top_k` 1, seed 0). SSE chunks are word deltas emitted after the full
-//! verified generation, not token-by-token engine streaming yet. Errors always
-//! use the OpenAI-style `{"error": {"message", "type"}}` shape.
+//! Requests run on the configured coordinator (local swarm or P2P). Unsupported
+//! OpenAI sampling parameters are ignored: both engines generate greedily (the
+//! mock engine is deterministic; llama.cpp uses temperature 0, `top_k` 1,
+//! seed 0). Validation and placement run before the response format is chosen,
+//! so preflight failures keep their HTTP status codes even for `stream: true`.
+//! SSE streams content deltas as they are produced; the final chunk with
+//! `finish_reason: "stop"`, `usage`, and verified `x_tensornet` metadata is
+//! emitted only after the signed receipt verifies and credits settle, followed
+//! by `[DONE]`. A failure after streaming started emits a single SSE error
+//! event and ends without a finish chunk or `[DONE]`; content emitted before
+//! that point is tentative and unverified. Errors always use the OpenAI-style
+//! `{"error": {"message", "type"}}` shape.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -29,12 +34,16 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tensornet_core::{ChatMessage, validate_messages, validate_model_id};
-use tensornet_node::{ChatOutcome, ChatRequest, Coordinator, NodeError};
+use tensornet_node::{ChatOutcome, ChatRequest, Coordinator, NodeError, PreparedChat};
+use tokio::sync::mpsc;
 
 /// Output token cap used when the request omits `max_tokens`.
 pub const DEFAULT_MAX_TOKENS: u32 = 32;
 /// Largest output token count the gateway accepts.
 pub const GATEWAY_MAX_TOKENS: u32 = 256;
+/// Capacity of the bounded delta channel between the coordinator task and the
+/// SSE response stream.
+const STREAM_CHANNEL_CAPACITY: usize = 64;
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionRequest {
@@ -226,8 +235,8 @@ async fn chat_completions_inner(
         )));
     }
     let context_tokens = estimate_context_tokens(&request.messages);
-    let outcome = coordinator
-        .chat(ChatRequest {
+    let prepared = coordinator
+        .prepare_chat(ChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
             context_tokens,
@@ -235,15 +244,17 @@ async fn chat_completions_inner(
         })
         .await?;
     let created = unix_now_secs();
-    let completion_id = format!("chatcmpl-{}", outcome.request_id);
+    let completion_id = format!("chatcmpl-{}", prepared.request_id());
     if request.stream {
         return Ok(streaming_response(
-            &completion_id,
+            coordinator,
+            prepared,
+            completion_id,
             created,
-            &request.model,
-            &outcome,
+            request.model,
         ));
     }
+    let outcome = coordinator.chat_prepared(&prepared).await?;
     let completion_tokens = outcome.completion_tokens;
     let body = json!({
         "id": completion_id,
@@ -285,18 +296,6 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-fn split_deltas(text: &str) -> Vec<String> {
-    let mut deltas = Vec::new();
-    for (index, word) in text.split_whitespace().enumerate() {
-        if index == 0 {
-            deltas.push(word.to_owned());
-        } else {
-            deltas.push(format!(" {word}"));
-        }
-    }
-    deltas
-}
-
 fn chunk_json(
     completion_id: &str,
     created: u64,
@@ -318,49 +317,184 @@ fn chunk_json(
     .to_string()
 }
 
-fn streaming_response(
+fn finish_chunk_json(
     completion_id: &str,
     created: u64,
     model: &str,
     outcome: &ChatOutcome,
-) -> Response {
-    let mut events: Vec<Result<Event, Infallible>> = Vec::new();
-    events.push(Ok(Event::default().data(chunk_json(
-        completion_id,
-        created,
-        model,
-        json!({"role": "assistant", "content": ""}),
-        None,
-    ))));
-    for delta in split_deltas(&outcome.output) {
-        events.push(Ok(Event::default().data(chunk_json(
-            completion_id,
-            created,
-            model,
-            json!({"content": delta}),
-            None,
-        ))));
+) -> String {
+    json!({
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": outcome.prompt_tokens,
+            "completion_tokens": outcome.completion_tokens,
+            "total_tokens": outcome.prompt_tokens.saturating_add(outcome.completion_tokens),
+        },
+        "x_tensornet": {
+            "node": outcome.node.to_string(),
+            "cost": outcome.cost,
+            "verified": true,
+            "audit_selected": outcome.audit_selected,
+        }
+    })
+    .to_string()
+}
+
+fn error_event_json(error: NodeError) -> String {
+    let api = ApiError::from(error);
+    json!({
+        "error": {
+            "message": api.message,
+            "type": api.kind,
+        }
+    })
+    .to_string()
+}
+
+struct SseStreamState {
+    completion_id: String,
+    created: u64,
+    model: String,
+    delta_rx: Option<mpsc::Receiver<String>>,
+    task: Option<tokio::task::JoinHandle<Result<ChatOutcome, NodeError>>>,
+    role_sent: bool,
+    pending_done: bool,
+    finished: bool,
+}
+
+impl SseStreamState {
+    async fn next_event(&mut self) -> Option<Event> {
+        if self.finished {
+            return None;
+        }
+        if !self.role_sent {
+            self.role_sent = true;
+            return Some(Event::default().data(chunk_json(
+                &self.completion_id,
+                self.created,
+                &self.model,
+                json!({"role": "assistant", "content": ""}),
+                None,
+            )));
+        }
+        loop {
+            if self.pending_done {
+                self.pending_done = false;
+                self.finished = true;
+                return Some(Event::default().data("[DONE]"));
+            }
+            if let Some(rx) = self.delta_rx.as_mut() {
+                match rx.recv().await {
+                    Some(delta) => {
+                        if delta.is_empty() {
+                            continue;
+                        }
+                        return Some(Event::default().data(chunk_json(
+                            &self.completion_id,
+                            self.created,
+                            &self.model,
+                            json!({"content": delta}),
+                            None,
+                        )));
+                    }
+                    None => {
+                        self.delta_rx = None;
+                    }
+                }
+            }
+            if let Some(task) = self.task.take() {
+                return Some(match task.await {
+                    Ok(Ok(outcome)) => {
+                        self.pending_done = true;
+                        Event::default().data(finish_chunk_json(
+                            &self.completion_id,
+                            self.created,
+                            &self.model,
+                            &outcome,
+                        ))
+                    }
+                    Ok(Err(error)) => {
+                        self.finished = true;
+                        Event::default().data(error_event_json(error))
+                    }
+                    Err(err) => {
+                        self.finished = true;
+                        Event::default().data(
+                            json!({
+                                "error": {
+                                    "message": format!("streaming task failed: {err}"),
+                                    "type": "internal_error"
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                });
+            }
+            self.finished = true;
+            return None;
+        }
     }
-    events.push(Ok(Event::default().data(chunk_json(
+}
+
+fn streaming_response(
+    coordinator: Arc<Coordinator>,
+    prepared: PreparedChat,
+    completion_id: String,
+    created: u64,
+    model: String,
+) -> Response {
+    let (delta_tx, delta_rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+    let task =
+        tokio::spawn(async move { coordinator.chat_prepared_stream(&prepared, delta_tx).await });
+    let state = SseStreamState {
         completion_id,
         created,
         model,
-        json!({}),
-        Some("stop"),
-    ))));
-    events.push(Ok(Event::default().data("[DONE]")));
-    Sse::new(stream::iter(events)).into_response()
+        delta_rx: Some(delta_rx),
+        task: Some(task),
+        role_sent: false,
+        pending_done: false,
+        finished: false,
+    };
+    let events = stream::unfold(state, |mut state| async move {
+        let event = state.next_event().await?;
+        Some((Ok::<Event, Infallible>(event), state))
+    });
+    Sse::new(events).into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     use axum::body::Body;
     use axum::http::{Request, header};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    use tensornet_node::local::build_local_swarm;
+    use tensornet_core::{DeviceKind, DeviceProfile, GenerateRequest, ModelProfile};
+    use tensornet_crypto::Identity;
+    use tensornet_engine::{
+        DeltaSender as EngineDeltaSender, Engine, EngineError, Generation, MockEngine, mock_model,
+    };
+    use tensornet_ledger::Ledger;
+    use tensornet_net::{InferRequest, InferResponse, LocalNetwork, NetError, NodeService};
+    use tensornet_node::Worker;
+    use tensornet_node::local::{
+        build_local_swarm, build_swarm_with_engine, default_device_profile,
+    };
+    use tensornet_trust::AuditSelector;
+    use tokio::sync::Notify;
 
     async fn test_app(starter_credit: u64, audit_bps: u16) -> Router {
         let swarm = build_local_swarm(starter_credit, audit_bps)
@@ -611,19 +745,507 @@ mod tests {
         assert_eq!(value["error"]["type"], "insufficient_credits");
     }
 
+    fn parse_sse_text(text: &str) -> (Vec<Value>, Vec<String>, bool) {
+        let mut events = Vec::new();
+        let mut raw_events = Vec::new();
+        let mut saw_done = false;
+        for line in text.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            raw_events.push(data.to_owned());
+            if data == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            events.push(serde_json::from_str(data).expect("SSE data must be JSON"));
+        }
+        (events, raw_events, saw_done)
+    }
+
+    async fn collect_sse(response: Response) -> (Vec<Value>, Vec<String>, bool) {
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+        parse_sse_text(&text)
+    }
+
     #[test]
-    fn request_helpers_and_delta_splitting() {
+    fn request_helpers_estimate_context_tokens() {
         let messages = vec![
             ChatMessage::new("system", "be brief"),
             ChatMessage::new("user", "hello"),
         ];
         assert!(validate_messages(&messages).is_ok());
-        assert_eq!(split_deltas("a b c"), vec!["a", " b", " c"]);
-        assert!(split_deltas("").is_empty());
         assert_eq!(estimate_context_tokens(&[]), 1);
         assert_eq!(
             estimate_context_tokens(&[ChatMessage::new("user", "hello tensornet")]),
             4
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_final_chunk_reports_usage_and_verified_metadata() {
+        let app = test_app(100_000, 10_000).await;
+        let response = app
+            .oneshot(chat_request(json!({
+                "model": "mock-tiny",
+                "messages": [{"role": "user", "content": "hello tensornet"}],
+                "max_tokens": 8,
+                "stream": true
+            })))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let (events, raw, saw_done) = collect_sse(response).await;
+        assert!(saw_done);
+        assert_eq!(raw.last().map(String::as_str), Some("[DONE]"));
+        let finish_index = raw
+            .iter()
+            .position(|data| data.contains("\"finish_reason\":\"stop\""))
+            .expect("finish chunk");
+        assert_eq!(
+            finish_index + 2,
+            raw.len(),
+            "only [DONE] may follow the finish chunk"
+        );
+        let finish = &events[finish_index];
+        assert_eq!(finish["choices"][0]["delta"], json!({}));
+        assert_eq!(finish["usage"]["prompt_tokens"], 2);
+        assert_eq!(finish["usage"]["completion_tokens"], 8);
+        assert_eq!(finish["usage"]["total_tokens"], 10);
+        assert_eq!(finish["x_tensornet"]["cost"], 96);
+        assert_eq!(finish["x_tensornet"]["verified"], true);
+        assert_eq!(finish["x_tensornet"]["audit_selected"], true);
+        let node = finish["x_tensornet"]["node"].as_str().expect("node id");
+        assert_eq!(node.len(), 64, "node id should be 64 hex chars: {node}");
+        // No event carries finish metadata except the final finish chunk.
+        for (index, event) in events.iter().enumerate() {
+            if index != finish_index {
+                assert!(event.get("x_tensornet").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_preflight_errors_return_http_status_before_sse() {
+        let poor = test_app(10, 0).await;
+        let response = poor
+            .oneshot(chat_request(json!({
+                "model": "mock-tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 32,
+                "stream": true
+            })))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            content_type.starts_with("application/json"),
+            "preflight error must be JSON, got {content_type}"
+        );
+        let value = collect_json(response).await;
+        assert_eq!(value["error"]["type"], "insufficient_credits");
+
+        let app = test_app(100_000, 0).await;
+        let cases = [
+            (
+                json!({"model": "nope", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "stream": true}),
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+            ),
+            (
+                json!({"model": "bad id", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "stream": true}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            ),
+            (
+                json!({"model": "mock-tiny", "messages": [], "max_tokens": 8, "stream": true}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            ),
+            (
+                json!({"model": "mock-tiny", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 0, "stream": true}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            ),
+        ];
+        for (body, expected_status, expected_type) in cases {
+            let response = app
+                .clone()
+                .oneshot(chat_request(body))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), expected_status);
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                content_type.starts_with("application/json"),
+                "preflight error must be JSON, got {content_type}"
+            );
+            let value = collect_json(response).await;
+            assert_eq!(value["error"]["type"], expected_type);
+        }
+    }
+
+    struct GatedEngine {
+        release: Arc<Notify>,
+        finished: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Engine for GatedEngine {
+        fn engine_digest(&self) -> [u8; 32] {
+            MockEngine::new().engine_digest()
+        }
+
+        fn models(&self) -> Vec<ModelProfile> {
+            vec![mock_model()]
+        }
+
+        async fn generate(&self, _request: &GenerateRequest) -> Result<Generation, EngineError> {
+            Ok(Generation {
+                text: "Hello world".to_owned(),
+                prompt_tokens: 1,
+                completion_tokens: 2,
+            })
+        }
+
+        async fn generate_stream(
+            &self,
+            request: &GenerateRequest,
+            deltas: EngineDeltaSender,
+        ) -> Result<Generation, EngineError> {
+            if request.model != "mock-tiny" {
+                return Err(EngineError::ModelNotOffered(request.model.clone()));
+            }
+            if deltas.send("Hello".to_owned()).await.is_err() {
+                self.finished.notify_one();
+                return Err(EngineError::GenerationFailed(
+                    "stream consumer closed".to_owned(),
+                ));
+            }
+            self.release.notified().await;
+            let result = if deltas.send(" world".to_owned()).await.is_err() {
+                Err(EngineError::GenerationFailed(
+                    "stream consumer closed".to_owned(),
+                ))
+            } else {
+                Ok(Generation {
+                    text: "Hello world".to_owned(),
+                    prompt_tokens: 1,
+                    completion_tokens: 2,
+                })
+            };
+            self.finished.notify_one();
+            result
+        }
+    }
+
+    struct GatedSetup {
+        app: Router,
+        coordinator: Arc<Coordinator>,
+        client_id: tensornet_core::NodeId,
+        worker_id: tensornet_core::NodeId,
+        release: Arc<Notify>,
+        finished: Arc<Notify>,
+    }
+
+    async fn gated_app(starter_credit: u64) -> GatedSetup {
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        let engine: Arc<dyn Engine> = Arc::new(GatedEngine {
+            release: Arc::clone(&release),
+            finished: Arc::clone(&finished),
+        });
+        let swarm = build_swarm_with_engine(engine, default_device_profile(), starter_credit, 0)
+            .await
+            .expect("gated swarm");
+        let client_id = swarm.client_id;
+        let worker_id = swarm.worker_id;
+        let coordinator = Arc::clone(&swarm.coordinator);
+        let app = router(swarm.coordinator);
+        GatedSetup {
+            app,
+            coordinator,
+            client_id,
+            worker_id,
+            release,
+            finished,
+        }
+    }
+
+    fn gated_stream_request() -> Request<Body> {
+        chat_request(json!({
+            "model": "mock-tiny",
+            "messages": [{"role": "user", "content": "hello tensornet"}],
+            "max_tokens": 8,
+            "stream": true
+        }))
+    }
+
+    #[tokio::test]
+    async fn streaming_delivers_first_delta_before_generation_completes() {
+        let GatedSetup {
+            app,
+            coordinator,
+            client_id,
+            worker_id,
+            release,
+            finished: _finished,
+        } = gated_app(100_000).await;
+        let response = app.oneshot(gated_stream_request()).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut collected = Vec::new();
+        let mut saw_hello = false;
+        for _ in 0..32 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .expect("first delta must arrive while generation is gated")
+                .expect("body frame")
+                .expect("frame ok");
+            if let Ok(data) = frame.into_data() {
+                collected.extend_from_slice(&data);
+            }
+            if String::from_utf8_lossy(&collected).contains("\"content\":\"Hello\"") {
+                saw_hello = true;
+                break;
+            }
+        }
+        let partial = String::from_utf8_lossy(&collected).to_string();
+        assert!(saw_hello, "first content delta not delivered: {partial}");
+        assert!(
+            partial.contains("\"role\":\"assistant\""),
+            "role chunk should precede content: {partial}"
+        );
+        assert!(
+            !partial.contains("world"),
+            "second delta must stay gated: {partial}"
+        );
+        assert!(
+            !partial.contains("[DONE]"),
+            "stream must not be finished yet"
+        );
+
+        release.notify_one();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.expect("frame ok");
+            if let Ok(data) = frame.into_data() {
+                collected.extend_from_slice(&data);
+            }
+        }
+        let text = String::from_utf8(collected).expect("utf8");
+        let (events, raw, saw_done) = parse_sse_text(&text);
+        assert!(saw_done);
+        assert_eq!(raw.last().map(String::as_str), Some("[DONE]"));
+        let mut reconstructed = String::new();
+        for event in &events {
+            if let Some(piece) = event["choices"][0]["delta"]["content"].as_str() {
+                reconstructed.push_str(piece);
+            }
+        }
+        assert_eq!(reconstructed, "Hello world");
+        let finish = events
+            .iter()
+            .find(|event| event["choices"][0]["finish_reason"] == "stop")
+            .expect("finish chunk");
+        assert_eq!(finish["usage"]["completion_tokens"], 2);
+        assert_eq!(finish["x_tensornet"]["verified"], true);
+        assert_eq!(finish["x_tensornet"]["cost"], 24);
+        assert_eq!(
+            coordinator
+                .balance(client_id)
+                .expect("client balance")
+                .available(),
+            100_000 - 24
+        );
+        assert_eq!(
+            coordinator
+                .balance(worker_id)
+                .expect("worker balance")
+                .earned,
+            24
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_client_disconnect_cancels_generation_without_settlement() {
+        let GatedSetup {
+            app,
+            coordinator,
+            client_id,
+            worker_id,
+            release,
+            finished,
+        } = gated_app(100_000).await;
+        let response = app.oneshot(gated_stream_request()).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut collected = Vec::new();
+        let mut saw_hello = false;
+        for _ in 0..32 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+                .await
+                .expect("delta timeout")
+                .expect("frame")
+                .expect("frame ok");
+            if let Ok(data) = frame.into_data() {
+                collected.extend_from_slice(&data);
+            }
+            if String::from_utf8_lossy(&collected).contains("\"content\":\"Hello\"") {
+                saw_hello = true;
+                break;
+            }
+        }
+        assert!(saw_hello, "first delta must arrive before disconnect");
+        drop(body);
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), finished.notified())
+            .await
+            .expect("engine finished after release");
+        // Allow the coordinator task to observe the dropped consumer and exit.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            coordinator
+                .balance(client_id)
+                .expect("client balance")
+                .available(),
+            100_000
+        );
+        assert_eq!(
+            coordinator
+                .balance(worker_id)
+                .expect("worker balance")
+                .earned,
+            0
+        );
+    }
+
+    struct TamperingService {
+        inner: Arc<Worker>,
+    }
+
+    #[async_trait::async_trait]
+    impl NodeService for TamperingService {
+        async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+            let mut response = self.inner.handle_infer(request).await?;
+            response.output.push_str(" tampered");
+            Ok(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_verification_failure_emits_error_event_without_finish_or_done() {
+        let network = Arc::new(LocalNetwork::new());
+        let worker_identity = Arc::new(Identity::from_seed([41u8; 32]));
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let worker = Arc::new(Worker::new(
+            Arc::clone(&worker_identity),
+            engine,
+            DeviceProfile {
+                kind: DeviceKind::AppleSilicon,
+                memory_mb: 8_192,
+                reserve_mb: 2_048,
+            },
+        ));
+        network
+            .register(
+                worker.signed_manifest().expect("manifest"),
+                Arc::new(TamperingService {
+                    inner: Arc::clone(&worker),
+                }),
+            )
+            .await
+            .expect("register");
+        let client_identity = Arc::new(Identity::from_seed([42u8; 32]));
+        let coordinator = Arc::new(
+            Coordinator::new(
+                Arc::clone(&client_identity),
+                network.clone(),
+                network,
+                Ledger::new(),
+                AuditSelector::new(0).expect("audit"),
+                100_000,
+            )
+            .expect("coordinator"),
+        );
+        let app = router(Arc::clone(&coordinator));
+        let response = app
+            .oneshot(chat_request(json!({
+                "model": "mock-tiny",
+                "messages": [{"role": "user", "content": "hello tensornet"}],
+                "max_tokens": 8,
+                "stream": true
+            })))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+        assert!(
+            !text.contains("[DONE]"),
+            "failed stream must not send [DONE]: {text}"
+        );
+        assert!(!text.contains("\"finish_reason\":\"stop\""));
+        let (events, raw, saw_done) = parse_sse_text(&text);
+        assert!(!saw_done);
+        assert!(
+            raw.iter().any(|data| data.contains("tampered")),
+            "tentative content should have streamed before verification: {raw:?}"
+        );
+        let error_event = events
+            .iter()
+            .find(|event| event.get("error").is_some())
+            .expect("error event");
+        assert_eq!(error_event["error"]["type"], "verification_failed");
+        assert!(
+            error_event["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("output digest mismatch")
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event["choices"][0]["finish_reason"] != "stop")
+        );
+        assert!(
+            raw.last().expect("last event").contains("\"error\""),
+            "error event must be last: {raw:?}"
+        );
+        assert_eq!(
+            coordinator
+                .balance(client_identity.node_id())
+                .expect("client balance")
+                .available(),
+            100_000
+        );
+        assert_eq!(
+            coordinator
+                .balance(worker_identity.node_id())
+                .expect("worker balance")
+                .earned,
+            0
         );
     }
 }
