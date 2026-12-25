@@ -63,20 +63,57 @@ Deferred honestly during M3:
 - OS syscall sandbox and resource limits for llama-server (seccomp/Landlock/sandbox-exec,
   cgroups/rlimits) → **M6**. M3 has process isolation, env scrub, `0700` socket dir, timeouts,
   and watchdog only.
-- True token-by-token gateway SSE from the engine → **M4**. M3 SSE word-splits the fully
+- True token-by-token gateway SSE from the engine → **M4-C**. M3 SSE word-splits the fully
   generated, verified text.
-- Model manifest distribution/signatures and deep model scanning → **M4/M6**.
+- Model manifest distribution/signatures and deep model scanning → **M4-B/M6**.
 
-## M4 — real P2P transport (next)
+## M4 — real P2P transport
 
-- iroh/QUIC transport implementing `Directory` + `NodeTransport`; Ed25519-bound connections,
-  NAT hole-punching, relay fallback.
-- Signed node manifests and gossip; multiple bootstrap/relay operators; model manifests
-  fetched with digest verification before use.
-- Request-level receipt verification across two machines; tamper tests over the wire.
+### M4-A — identity, signed manifests, wire contract v2 (done)
+
+- `tensornet-core`: shared message limits (64 messages, 256 KiB/message, 1 MiB total),
+  shared `validate_model_id`, and validating `RequestId` deserialization + `validate`.
+- `tensornet-identity`: 38-byte `TNID` v1 key files generated in-crate with `getrandom`,
+  atomic hard-link creation, `0600` file modes, owner/private-parent checks,
+  `O_NOFOLLOW`/`O_NONBLOCK` + `dev`/`ino` TOCTOU guard, concurrent `load_or_create`
+  convergence, no seed leakage.
+- `tensornet-net::manifest`: schema-1 `NodeManifest` + `SignedNodeManifest` under
+  `tensornet.manifest.v1` with TTL (`<= 7 days`, default 24 h) and clock-skew (`5 min`)
+  validation; `LocalNetwork::register` verifies before insert; `Directory` returns signed
+  manifests; coordinator filters invalid/tampered/expired entries before selection.
+- `tensornet-net::wire`: framed version 2 contract (big-endian length prefix + version +
+  postcard body) with Request/Response/Error/StreamChunk bodies, hard limits checked before
+  allocation, strict field validation, remote-error sanitization, async `read_frame`/
+  `write_frame` over generic `AsyncRead`/`AsyncWrite`; `LocalNetwork` round-trips request,
+  response, and error frames.
+- `tensornet-node`: `Worker::signed_manifest`, `verified_manifests_at` coordinator filter,
+  `build_swarm_with_identities` / `build_swarm_with_worker_identity`.
+- `tensornet-cli`: `demo`/`serve --identity-key <path>` for a persistent worker identity
+  (client identity stays ephemeral); actionable key-file error help.
+- Tests: manifest signing/expiry/tamper/skew, hostile wire frames and allocation bounds,
+  identity permissions/symlinks/shared parents/concurrency, malicious directory filtering,
+  automated CLI `--identity-key` integration test (`demo_identity_key_is_stable_and_private`)
+  and real llama.cpp regression.
+
+### M4-B — iroh/QUIC transport (next)
+
+- Implement `Directory` + `NodeTransport` + `NodeService` over iroh/QUIC using wire v2
+  frames with per-operation timeouts and rate/concurrency limits.
+- Bind TensorNet `NodeId` to the transport endpoint identity; signed manifest exchange and
+  bootstrap; multiple bootstrap/relay operators.
+- Request-level receipt verification across two machines; tamper/timeout/disconnect tests
+  over the wire.
+- Model manifests fetched with digest verification before use.
+
+### M4-C — streaming
+
+- Streaming `Engine` handle + `WireBody::StreamChunk` flow + token-by-token gateway SSE with
+  receipt verification at completion (schedule replay first, then chunks).
+
+### M4-D — directory freshness and private meshes
+
+- Signed manifest gossip, sequence/freshness rules, revocation list.
 - Invitations/private meshes (signed capability invites, admission control, revocation).
-- Streaming `Engine` handle + token-by-token gateway SSE with receipt verification at
-  completion.
 
 ## M5 — layer-sharded speculative ring
 

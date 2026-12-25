@@ -1,4 +1,4 @@
-# Protocol (M3)
+# Protocol (M4-A)
 
 ## Canonical encoding
 
@@ -7,15 +7,35 @@ All signed or transmitted structs use `serde` + `postcard` (`tensornet_core::cod
 - struct fields are encoded in declaration order (no map ordering ambiguity);
 - every signed structure carries an explicit schema version;
 - `decode` rejects trailing bytes (`CoreError::TrailingBytes`) and truncated input;
-- `RequestId` is validated at construction: 1..=128 ASCII bytes.
+- `RequestId` is validated at construction **and on deserialization**: 1..=128 ASCII bytes. A
+  decoded id can never be empty, overlong, or non-ASCII.
+
+## Message and request limits
+
+Shared validation in `tensornet-core`:
+
+- message rules are enforced at the gateway, coordinator, worker, engine, and wire layers;
+- the model id is validated at the gateway, coordinator, worker, node/GGUF manifests, and wire;
+- request token ranges are rejected by wire v2 and engine checks and capped by the gateway
+  (`max_tokens` `1..=256`); the coordinator rejects `max_tokens == 0` and pre-authorizes
+  `max_tokens * layers` against available credits.
+
+| Rule | Limit |
+|---|---|
+| Messages per request | `1..=64` |
+| Role | `1..=64` ASCII bytes, not blank |
+| Content per message | not blank, `<= 256 KiB` |
+| Total content across messages | `<= 1 MiB` |
+| Model id | `1..=64` ASCII bytes of `[A-Za-z0-9._-]` |
+| Request `max_tokens` (wire) | `1..=1_048_576` (gateway still caps clients at 256) |
+| Request `context_tokens` (wire) | `1..=16_777_216` |
 
 ## Objects
 
 ### `ChatMessage`
 
 `{ role: String, content: String }`. The message list is validated at the gateway,
-coordinator, worker, and engine boundaries (`tensornet_core::validate_messages`): at least one
-message; every role is 1..=64 ASCII bytes and not blank; every content is not blank. Requests
+coordinator, worker, and engine boundaries (`tensornet_core::validate_messages`). Requests
 carry `messages` (not a single prompt string), so llama.cpp applies the model's chat template
 exactly as the reference CLI does.
 
@@ -29,7 +49,7 @@ exactly as the reference CLI does.
 | `layer_lo`, `layer_hi` | `u32` | half-open layer range covered by this stage |
 | `model_digest` | `[u8; 32]` | `ModelProfile.digest`: BLAKE3 of the GGUF file bytes (llama.cpp engine) or the synthetic mock domain digest |
 | `engine_digest` | `[u8; 32]` | digest of the engine binary + configuration (see below) |
-| `input_digest` | `[u8; 32]` | `messages_digest(messages)` = `BLAKE3("tensornet.messages.v1" || postcard(messages))` |
+| `input_digest` | `[u8; 32]` | `messages_digest(messages)`: BLAKE3 of domain `tensornet.messages.v1` followed by `postcard(messages)` |
 | `output_digest` | `[u8; 32]` | `BLAKE3(output_text_utf8_bytes)` |
 | `accepted_tokens` | `u32` | output tokens the worker claims were produced |
 | `nonce` | `[u8; 16]` | fresh OS randomness per receipt |
@@ -78,8 +98,97 @@ names):
 
 `ModelManifest::profile()` lowers this to `ModelProfile { id, digest, layers, weights_mb,
 kv_kb_per_token }` for placement and receipts. `verify_file` re-scans the file and rejects any
-size, digest, or metadata mismatch. In M3 manifests are local only; distribution and
-signatures are M4/M6 work. No manifest digest is transmitted on the wire yet.
+size, digest, or metadata mismatch. Model manifest distribution over the network is M4-B
+work (signed node-manifest gossip is M4-B/M4-D).
+
+### `NodeManifest` (schema `1`) and `SignedNodeManifest`
+
+What a worker advertises to the directory:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | `u16` | `MANIFEST_SCHEMA_V1 = 1` |
+| `node_id` | `NodeId` | Ed25519 public key of the advertising node (also the signer) |
+| `device` | `DeviceProfile` | memory/device class; `memory_mb > 0`, `reserve_mb < memory_mb` |
+| `models` | `Vec<ModelProfile>` | at least one; unique valid model ids; positive layers/weights/KV |
+| `engine_digest` | `[u8; 32]` | engine digest bound in receipts |
+| `issued_unix_ms` | `u64` | positive issue time |
+| `expires_unix_ms` | `u64` | must be after issue; TTL `<= MAX_MANIFEST_TTL_MS` |
+
+`SignedNodeManifest = { manifest: NodeManifest, signature: Vec<u8> }`, signature =
+`Ed25519(signer = manifest.node_id, "tensornet.manifest.v1" || postcard(NodeManifest))`.
+`SignedNodeManifest::sign` requires the signing identity to equal `manifest.node_id` and
+validates the body first. `verify_at(now_unix_ms)` checks structure, validity window, and a
+64-byte signature:
+
+- `now_unix_ms <= expires_unix_ms` (else `Expired`);
+- `issued_unix_ms <= now_unix_ms + 5 min` (else `NotYetValid`; tolerates clock skew);
+- maximum TTL 7 days; default TTL 24 hours.
+
+`LocalNetwork::register` verifies the manifest at current time before inserting it;
+`LocalNetwork::refresh_manifest` verifies a freshly signed manifest for an already registered
+`node_id` and replaces the stored one (the local swarm renews every 12 hours, half the default
+TTL, while alive). The coordinator independently verifies every manifest returned by
+`Directory` at current time and
+**ignores invalid/tampered/expired/future-dated entries** before model selection, placement, or
+digest-conflict checks, so a malicious directory cannot inject nodes or poison conflict checks.
+
+### Identity key file (`TNID`, version `1`)
+
+Local binary file for a node's Ed25519 seed (38 bytes exact):
+
+| Offset | Size | Value |
+|---|---|---|
+| 0 | 4 | magic `TNID` |
+| 4 | 2 | format version `1`, `u16` big-endian |
+| 6 | 32 | Ed25519 seed |
+
+Loading requires a regular file (no symlink; opened with `O_NOFOLLOW | O_NONBLOCK` and
+device/inode re-checked against `lstat`), owned by the effective user, with no group/other
+permission bits (`0600`), inside a parent directory owned by the effective user and not
+group/other writable. Creation writes a temp file in the same private directory with mode
+`0600`, `fsync`s it, publishes it with an atomic `hard_link` (never overwriting an existing
+file), and removes the temp name on every path. `load_or_create` converges on the winner's key
+if a concurrent creator wins the race. Seeds never appear in errors or `Debug` output.
+
+## Wire contract v2 (`tensornet_net::wire`)
+
+One frame on a byte stream (all integers big-endian):
+
+```
+[u32 frame_len][u16 version = 2][postcard(WireBody)]
+```
+
+`frame_len` counts the version header plus postcard body, must be in `2..=MAX_FRAME_BYTES`
+(4 MiB), excluding the 4-byte length prefix. Limits: output `<= 2 MiB`, stream delta
+`<= 64 KiB`, remote error message `1..=4096` bytes and free of control characters.
+
+`WireBody` variants:
+
+- `Request(InferRequest)`
+- `Response(Box<InferResponse>)` (boxed to keep the enum small)
+- `Error(RemoteError { request_id: Option<RequestId>, code, message })` with `RemoteErrorCode`
+  in `{invalid_request, model_not_offered, generation_failed, overloaded, handler_failed,
+  internal_error}`; `RemoteError::new` replaces control characters with spaces, trims, falls
+  back to the code label when empty, and truncates on a UTF-8 char boundary.
+- `StreamChunk(StreamChunk { request_id, delta })` — incremental text delta; the terminal
+  frame for a request is always `Response` or `Error`. The frame type is defined in M4-A;
+  token-by-token engine generation and gateway SSE wiring land in M4-C.
+
+Validation on both encode and decode: version == 2; every embedded `RequestId` valid; request
+model id, messages, `max_tokens`, `context_tokens` within limits; response output and chunk
+delta sizes; remote error message rules. `decode_frame` checks prefix length against the
+complete buffer and `MAX_FRAME_BYTES` before decoding; an unsupported version is rejected
+before body decode; postcard trailing bytes are rejected. `read_frame`/`write_frame` operate on
+any `AsyncRead`/`AsyncWrite`; `read_frame` returns `Ok(None)` on clean EOF before the first
+byte, rejects zero/oversized declared lengths **before allocating**, and returns
+`UnexpectedEof` for partial prefixes/bodies. Transports (M4-B) own per-operation timeouts and
+must bound every read/write.
+
+`LocalNetwork::infer` routes loopback calls through this framed contract: request frame →
+handler → response frame, or an `Error` frame for handler failures. Handler
+`NetError::Handler(message)` becomes `RemoteErrorCode::HandlerFailed`, other handler errors
+become `Internal`, and the caller receives `NetError::Remote(RemoteError)`.
 
 ## Receipt chain verification (`tensornet_trust::verify_chain`)
 
@@ -90,12 +199,13 @@ signatures are M4/M6 work. No manifest digest is transmitted on the wire yet.
    `prev.output_digest == next.input_digest` (chain of custody);
 4. when `expected_layers = Some(n)`: first `layer_lo == 0`, last `layer_hi == n`.
 
-M3 uses a one-receipt chain for the whole model (`chunk = 0`, `0..layers`). Multi-stage chains
-are already verified and tested; sharded execution produces them in M5.
+M3/M4-A use a one-receipt chain for the whole model (`chunk = 0`, `0..layers`). Multi-stage
+chains are already verified and tested; sharded execution produces them in M5.
 
 ## Coordinator checks before settlement (`tensornet-node`)
 
-After receiving `InferResponse` from the selected `node`:
+After receiving `InferResponse` from the selected `node` (selected from manifests whose
+signature and validity window verified at current time):
 
 1. `response.request_id` equals the request id created for this call;
 2. `response.receipt.signer == node`;
@@ -112,7 +222,7 @@ After receiving `InferResponse` from the selected `node`:
 
 Any mismatch returns `NodeError::ReceiptMismatch` and no credits move.
 
-## Cost model (M3)
+## Cost model
 
 `cost = completion_tokens * model.layers` credits, charged after verification. The coordinator
 pre-authorizes `max_tokens * model.layers` against `available = earned + starter - spent -
@@ -134,12 +244,12 @@ selected  = value < threshold
 
 `rate_bps = 0` is never selected; `10_000` is always selected.
 
-**M3 demo seed:** `audit_seed_for(request_id) = BLAKE3(domain || request_id)`. This lets the
+**M4-A demo seed:** `audit_seed_for(request_id) = BLAKE3(domain || request_id)`. This lets the
 local demo exercise the exact selection code without a beacon. **Production requirement:** the
 seed must be a public randomness value whose round is committed before delivery and published
 after the receipt-logging deadline, so the worker cannot predict or grind selection.
 
-## Engine sampling contract (M3)
+## Engine sampling contract
 
 Both engines are greedy:
 
@@ -163,10 +273,10 @@ Error body: `{"error": {"message": "...", "type": "..."}}`.
 
 | Status | `type` | Cause |
 |---|---|---|
-| 400 | `invalid_request_error` | malformed JSON, empty `messages`, empty role/content, `max_tokens` outside `1..=256` |
+| 400 | `invalid_request_error` | malformed JSON, invalid `model` id, empty/over-limit `messages`, blank role/content, `max_tokens` outside `1..=256`, over-limit content |
 | 402 | `insufficient_credits` | pre-authorization exceeds available credits |
-| 404 | `model_not_found` | no online node hosts the model |
-| 409 | `conflicting_model_digest` | nodes advertise different digests for the same model id |
+| 404 | `model_not_found` | no online node hosts the model (after manifest verification) |
+| 409 | `conflicting_model_digest` | verified nodes advertise different digests for the same model id |
 | 503 | `no_placement` | no node has enough usable memory for the model + KV |
 | 502 | `no_healthy_node` / `transport_error` / `verification_failed` | worker failed or receipt failed verification |
 | 500 | `ledger_error` / `internal_error` | internal failure |
@@ -174,14 +284,18 @@ Error body: `{"error": {"message": "...", "type": "..."}}`.
 Non-streaming response includes `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`)
 and `x_tensornet` (`node`, `cost`, `verified`, `audit_selected`). Streaming response emits an
 assistant role chunk, one chunk per word delta, a final `finish_reason: "stop"` chunk, then
-`[DONE]`. M3 streaming is post-hoc word splitting after verified generation, not
-token-by-token engine streaming.
+`[DONE]`. Streaming is still post-hoc word splitting after verified generation (M4-C switches
+it to engine stream chunks).
 
-## Open protocol items (M4+)
+## Open protocol items (M4-B+)
 
+- iroh/QUIC transport implementing `Directory` + `NodeTransport` over wire v2 frames with
+  peer binding, timeouts, and rate limits.
+- Signed manifest gossip, freshness/sequence numbers, revocation lists, invitations/private
+  meshes.
 - Streaming engine API with receipt verification at completion for true token-by-token SSE.
 - Activation-level digests + full-activation audit replay with calibrated tolerances.
 - Multi-stage receipt chains from sharded rings; canary probes.
 - Public randomness beacon for audits and ring assignment; VRF-based selection.
-- Signed node manifests, signed model manifests with provenance, hardware-bound identities.
+- Signed model manifests with provenance, hardware-bound identities.
 - Ledger persistence/replication and global starter pool.
