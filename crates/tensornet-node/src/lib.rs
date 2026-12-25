@@ -46,6 +46,8 @@ pub enum NodeError {
     InsufficientCredits { available: u64, needed: u64 },
     #[error("no healthy node after {attempts} attempt(s): {last}")]
     NoHealthyNode { attempts: usize, last: String },
+    #[error("engine offers no models")]
+    NoModelsOffered,
     #[error("transport error: {0}")]
     Transport(#[from] NetError),
     #[error("ledger error: {0}")]

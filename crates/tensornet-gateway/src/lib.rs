@@ -6,10 +6,13 @@
 //! - `GET  /v1/models`
 //! - `POST /v1/chat/completions` (JSON or SSE streaming)
 //!
-//! M2 scope: requests run on the in-process mock swarm. Unsupported OpenAI
-//! sampling parameters are ignored; the mock engine is deterministic and
-//! does not sample. Errors always use the OpenAI-style
-//! `{"error": {"message", "type"}}` shape.
+//! Current scope (M3): requests run on the in-process local swarm, backed by
+//! either the deterministic mock engine or a supervised llama.cpp engine.
+//! Unsupported OpenAI sampling parameters are ignored: both engines generate
+//! greedily (the mock engine is deterministic; llama.cpp uses temperature 0,
+//! `top_k` 1, seed 0). SSE chunks are word deltas emitted after the full
+//! verified generation, not token-by-token engine streaming yet. Errors always
+//! use the OpenAI-style `{"error": {"message", "type"}}` shape.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -30,7 +33,7 @@ use tensornet_node::{ChatOutcome, ChatRequest, Coordinator, NodeError};
 
 /// Output token cap used when the request omits `max_tokens`.
 pub const DEFAULT_MAX_TOKENS: u32 = 32;
-/// Largest output token count the M2 gateway accepts.
+/// Largest output token count the gateway accepts.
 pub const GATEWAY_MAX_TOKENS: u32 = 256;
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +112,11 @@ impl From<NodeError> for ApiError {
                 StatusCode::BAD_GATEWAY,
                 "no_healthy_node",
                 format!("{attempts} attempt(s) failed; last error: {last}"),
+            ),
+            NodeError::NoModelsOffered => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "engine offers no models",
             ),
             NodeError::Transport(error) => Self::new(
                 StatusCode::BAD_GATEWAY,

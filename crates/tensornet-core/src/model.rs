@@ -34,7 +34,8 @@ impl DeviceProfile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelProfile {
     pub id: String,
-    /// Digest of the weights manifest (32-byte BLAKE3).
+    /// Digest of the model artifact (32-byte BLAKE3): the GGUF file bytes for
+    /// the llama.cpp engine, or a synthetic domain digest for the mock engine.
     pub digest: Digest,
     /// Number of transformer layers; used for layer-token accounting.
     pub layers: u32,

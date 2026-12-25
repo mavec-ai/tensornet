@@ -2,8 +2,9 @@
 //! Inference engine abstraction.
 //!
 //! The real llama.cpp worker lives in `tensornet-llama` behind this same
-//! [`Engine`] trait. M2 ships [`MockEngine`]: deterministic, dependency-free,
-//! and honest about its limits (24 output words max, no real weights).
+//! [`Engine`] trait (M3). [`MockEngine`] remains the deterministic,
+//! dependency-free engine for demos and tests, and is honest about its limits
+//! (24 output words max, no real weights).
 
 use async_trait::async_trait;
 use tensornet_core::{Digest, GenerateRequest, ModelProfile, validate_messages};

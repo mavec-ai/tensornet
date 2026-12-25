@@ -16,10 +16,13 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+hex.workspace = true
 miette.workspace = true
 serde_json.workspace = true
 tensornet-core = { path = "../tensornet-core" }
+tensornet-engine = { path = "../tensornet-engine" }
 tensornet-gateway = { path = "../tensornet-gateway" }
+tensornet-llama = { path = "../tensornet-llama" }
 tensornet-node = { path = "../tensornet-node" }
 thiserror.workspace = true
 tokio.workspace = true
