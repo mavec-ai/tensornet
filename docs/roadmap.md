@@ -65,7 +65,7 @@ Deferred honestly during M3:
   and watchdog only.
 - True token-by-token gateway SSE from the engine → **M4-C**. M3 SSE word-splits the fully
   generated, verified text.
-- Model manifest distribution/signatures and deep model scanning → **M4-B/M6**.
+- Model artifact distribution/provenance and deep scanning → **M6** (signed node-manifest distribution landed in M4-B).
 
 ## M4 — real P2P transport
 
@@ -95,17 +95,54 @@ Deferred honestly during M3:
   automated CLI `--identity-key` integration test (`demo_identity_key_is_stable_and_private`)
   and real llama.cpp regression.
 
-### M4-B — iroh/QUIC transport (next)
+### M4-B — iroh/QUIC transport (done)
 
-- Implement `Directory` + `NodeTransport` + `NodeService` over iroh/QUIC using wire v2
-  frames with per-operation timeouts and rate/concurrency limits.
-- Bind TensorNet `NodeId` to the transport endpoint identity; signed manifest exchange and
-  bootstrap; multiple bootstrap/relay operators.
-- Request-level receipt verification across two machines; tamper/timeout/disconnect tests
-  over the wire.
-- Model manifests fetched with digest verification before use.
+- `tensornet-identity`: `NodeKey`/`TransportSecret` bind the same Ed25519 seed to the transport
+  endpoint; `Zeroizing` buffers + redacted Debug (`zeroize` 1.9.2, already transitive); existing
+  `load`/`create`/`load_or_create` APIs and 38-byte TNID v1 format unchanged.
+- `tensornet-net`: `ManifestSource` trait; `tensornet-node` implements it for `Worker` (fresh
+  manifest per request), exposes `LocalSwarm.worker`, and adds `build_coordinator` /
+  `build_coordinator_from`.
+- New `tensornet-iroh` crate (iroh 1.7.0, `default-features = false`, `features = ["tls-ring"]`,
+  workspace `rust-version` 1.91):
+  - `IrohNode`: iroh `Router` on `tensornet.infer.v2` (wire v2 frames) and
+    `tensornet.directory.v1`; start-time manifest/endpoint identity binding check; inference
+    handler with `io_timeout`, `request_timeout`, `close_grace`, global + per-peer RAII
+    limiter (`Overloaded`), sanitized error mapping, safe malformed-stream handling; directory
+    handler serving validated fresh signed manifests; clean `shutdown`.
+  - `IrohClient`: implements `Directory` + `NodeTransport`; single `peers` map
+    (bootstraps + `add_peer`) for directory and dialing; concurrent bootstrap queries with
+    per-query timeouts, signature/validity/own-manifest verification, invalid-extra dropping,
+    dedupe by latest issue, unreachable bootstrap skip; inference over one QUIC connection per
+    RPC with request-id match, error mapping, connect/infer timeouts.
+  - Directory protocol v1 codec (256 KiB cap, <=64 manifests, 64-byte signatures, sanitized
+    remote errors, hostile length/EOF tests); peer tickets (`tensornet-peer-v1:` + hex
+    postcard `EndpointAddr`, 8 KiB cap).
+  - `EndpointOptions`: online N0 relays/DNS/Pkarr (waits `endpoint.online()` up to 15 s) and
+    `offline_direct()` (relays disabled, no discovery, no online wait); optional bind_addr.
+- `tensornet-cli`: `serve --p2p [--p2p-offline] [--p2p-bind <addr>] [--peer <ticket>]...`;
+  loads/creates `NodeKey`, starts `IrohNode` + `IrohClient` (self-bootstrap + peers), gateway
+  coordinator via `build_coordinator_from`, prints copyable ticket, actionable iroh error help,
+  clean Ctrl-C shutdown of client/router/worker/llama-server. Non-P2P behavior unchanged.
+- Tests: 15 unit tests in `tensornet-iroh` (directory frames, tickets, limiter, config, key
+  derivation/identity binding, start mismatch, wire I/O error mapping); 13 localhost QUIC
+  integration tests (manifest exchange, end-to-end receipt verification + settlement, tampered
+  output rejection, remote error + fallback, overload, server/client timeouts, directory
+  straggler grace + overall timeout, delayed healthy bootstrap, malformed streams, malicious
+  directory responses, multiple bootstraps + `add_peer`, raw wrong request id); env-gated real
+  llama.cpp over QUIC test; two-process CLI P2P smoke (mock node B requested real SmolLM2 model
+  on node A over QUIC, verified, cost 240, clean shutdown).
 
-### M4-C — streaming
+Deferred honestly during M4-B:
+
+- Manifest gossip, sequence/freshness rules, revocation, invitations/private meshes → **M4-D**.
+- Token-by-token streaming + `StreamChunk` transport flow + connection pooling/reuse → **M4-C**.
+- GGUF artifact download/provenance verification → **M6** (signed node manifests carry model
+  digests, verified before use and bound into receipts).
+- Per-IP/per-key token-bucket rate limits, max connection caps, directory concurrency caps →
+  **M4-D/M6**. Relay metadata visibility and bootstrap eclipse remain open risks.
+
+### M4-C — streaming (next)
 
 - Streaming `Engine` handle + `WireBody::StreamChunk` flow + token-by-token gateway SSE with
   receipt verification at completion (schedule replay first, then chunks).

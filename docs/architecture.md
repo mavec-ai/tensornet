@@ -1,9 +1,28 @@
-# Architecture (M4-A)
+# Architecture (M4-B)
 
-## Scope of M4-A
+## Scope of M4-B
 
-M4-A adds the transport-independent foundations for the peer-to-peer milestone without opening
-any network socket:
+M4-B makes TensorNet peer-to-peer over real iroh/QUIC connections while preserving the
+M2–M4-A trust loop and APIs:
+
+1. **Transport-bound identity**: the worker's iroh endpoint `SecretKey` is built from the same
+   Ed25519 seed as its TensorNet `Identity` (`EndpointId` bytes == `NodeId` bytes); QUIC/TLS
+   authenticates the exact key that signs manifests and receipts. `tensornet-identity` adds
+   `NodeKey`/`TransportSecret` (zeroizing, redacted) without exposing `Identity`'s seed.
+2. **Signed manifest exchange** (`tensornet-iroh::directory`, ALPN `tensornet.directory.v1`):
+   directory protocol v1 frames on a separate ALPN; clients query bootstrap peers
+   concurrently, verify every manifest (signature, validity, structure), require each
+   bootstrap's own manifest, ignore signature/validity-invalid extras (malformed frames fail
+   that bootstrap) and dedupe by latest issue.
+3. **Wire v2 inference over QUIC** (ALPN `tensornet.infer.v2`): one RPC per connection using
+   existing `read_frame`/`write_frame`; connect/manifest/infer/io timeouts and global +
+   per-peer in-flight concurrency caps with structured `Overloaded` errors.
+4. **CLI P2P mode**: `tensornet serve --p2p` binds an iroh node (worker) and a coordinator
+   client (self-bootstrap + `--peer <ticket>`), prints a copyable ticket, and keeps the same
+   OpenAI-compatible gateway. `--p2p-offline` selects direct/LAN mode without relays/DNS.
+
+M4-A's transport-independent foundations remain in place and are used by both `LocalNetwork`
+and `tensornet-iroh`:
 
 1. **Persistent node identity** (`tensornet-identity`): Ed25519 key files with atomic `0600`
    creation and strict private-directory/symlink/owner/TOCTOU checks; the CLI opts in with
@@ -14,7 +33,7 @@ any network socket:
 3. **Framed wire contract v2** (`tensornet-net::wire`): length-prefixed, versioned frames with
    request/response/remote-error/stream-chunk bodies, hard size limits checked before
    allocation, bounded message/content validation shared from `tensornet-core`, and async
-   `read_frame`/`write_frame` over any `AsyncRead`/`AsyncWrite` (ready for iroh in M4-B).
+   `read_frame`/`write_frame` over any `AsyncRead`/`AsyncWrite` (used by loopback and iroh).
 4. `LocalNetwork` now round-trips request, response, **and error** frames through this exact
    contract locally; `RequestId` is validated on deserialization.
 
@@ -29,24 +48,25 @@ The M2/M3 local trust loop and the real llama.cpp worker are unchanged in behavi
 - the coordinator, ledger, audit lottery, CLI, and gateway work as before; the CLI adds
   `demo`/`serve --identity-key` (`bench` is unchanged from M3).
 
-Still local: one worker and one coordinator in one process, loopback transport, in-memory
-ledger, public tier only. No iroh/QUIC transport yet (M4-B).
+Still local/in-memory: ledger, audit lottery, public tier only; no manifest gossip/revocation
+(M4-D), no token streaming (M4-C), no sharding (M5), no TEE/crypto tiers or OS sandbox (M6).
 
 ## Crate graph
 
 ```
 tensornet-core          types, postcard codec, receipt body, shared limits, validation (no I/O)
 tensornet-crypto        Ed25519 identities, BLAKE3 digests, SignedReceipt
-tensornet-identity      file-backed identity store (TNID key files, atomic 0600 creation) (M4-A)
+tensornet-identity      TNID key files, atomic 0600 creation, NodeKey/TransportSecret (M4-A/B)
 tensornet-trust         verify_chain, AuditSelector, audit_seed_for
 tensornet-ledger        credits + stake + append-only journal (in-memory)
 tensornet-sched         fit-first whole-model ranking
 tensornet-engine        Engine trait + deterministic MockEngine
 tensornet-llama         GGUF scanner, ModelManifest, Unix HTTP client, LlamaServerEngine (M3)
-tensornet-net           Directory/NodeTransport/NodeService traits, signed manifests, wire v2, LocalNetwork
-tensornet-node          Worker, Coordinator, LocalSwarm builders
+tensornet-net           Directory/NodeTransport/NodeService/ManifestSource traits, signed manifests, wire v2, LocalNetwork
+tensornet-iroh          iroh/QUIC transport: IrohNode server, IrohClient (Directory+NodeTransport), directory v1, tickets (M4-B)
+tensornet-node          Worker, Coordinator, LocalSwarm builders, build_coordinator helpers
 tensornet-gateway       axum router: /health, /v1/models, /v1/chat/completions
-tensornet-cli           `tensornet` binary: demo, serve, bench, --identity-key
+tensornet-cli           `tensornet` binary: demo, serve (--p2p), bench, --identity-key
 ```
 
 Rules:
@@ -54,8 +74,9 @@ Rules:
 - `tensornet-core` is pure data: it has no workspace dependencies and performs no I/O.
 - Dependencies point downward in the list above (plus crypto/trust/ledger are leaves of node).
   `tensornet-identity` depends only on `tensornet-crypto` (plus small syscall/file helpers);
-  `tensornet-net` owns signed manifests and the wire contract because they are network
-  directory objects; it does not depend on node/gateway/CLI.
+  `tensornet-net` owns transport-agnostic signed manifests, traits, and the inference wire
+  contract; `tensornet-iroh` depends on `tensornet-net` + iroh and implements the traits;
+  `tensornet-node` depends on traits, not on iroh; `tensornet-cli` wires iroh into `serve`.
 - `unsafe_code = "forbid"` workspace-wide; every crate also has `#![forbid(unsafe_code)]`.
   `tensornet-llama` currently requires Unix (Unix domain sockets); other platforms fail at
   compile time with an explicit message.
@@ -93,6 +114,113 @@ Coordinator::chat
 
 On transport/handler error the coordinator tries the next fitting node (max 3 attempts) and
 reports `NoHealthyNode { attempts, last }` if all fail. A failed request never moves credits.
+
+## M4-B P2P transport (iroh/QUIC)
+
+### Identity binding and endpoints
+
+`tensornet-identity::load_or_create_node_key` / `generate_node_key` return `NodeKey { identity,
+transport_secret }`: the same 38-byte TNID v1 seed file backs both the signing identity and
+the zeroizing `TransportSecret` handed to iroh (`iroh::SecretKey::from_bytes`). Because both
+use Ed25519 with the same derivation, `EndpointId` bytes equal `NodeId` bytes (verified by
+test). `IrohNode::start` validates the manifest source before serving: every manifest must
+verify at current time and include a valid manifest whose `node_id` equals the endpoint id;
+otherwise startup closes the endpoint and fails with `IrohError::Config`. A node can therefore
+never advertise manifests signed by a different key than its QUIC identity.
+
+`EndpointOptions` controls binding: `relay_mode` (default `RelayMode::Default`),
+`use_n0_discovery` (default true → iroh `presets::N0` with relays + DNS/Pkarr lookup; false →
+`presets::Minimal` with no address lookup), optional `bind_addr`, and `online_timeout`
+(default 15 s). In any mode with relays enabled (`relay_mode != Disabled`), `bind_endpoint`
+awaits `endpoint.online()` under `online_timeout` before returning; timeout closes the
+endpoint and returns `IrohError::Timeout`. `EndpointOptions::offline_direct()` uses
+`RelayMode::Disabled`, no discovery, and skips the online wait. When `bind_addr` is set,
+`clear_ip_transports()` runs first so only the requested IP socket is bound (no implicit
+IPv6 wildcard); CLI `--p2p-bind` applies only to the server endpoint, and in offline mode the
+client reuses the same IP with an ephemeral port (so a loopback bind confines both sockets;
+online mode keeps wildcard client sockets for relay access). Both server and client
+endpoints offer ALPNs `tensornet.infer.v2` (wire v2) and `tensornet.directory.v1` (directory
+v1). Tests bind offline endpoints to `127.0.0.1:0` so no external network is touched.
+
+### Directory protocol (`tensornet-iroh::directory`, ALPN `tensornet.directory.v1`)
+
+Frame layout: `[u32 BE frame_len][u16 BE version = 1][postcard(DirectoryMessage)]`, with
+`frame_len` (version + body) in `2..=256 KiB` checked before allocation; trailing bytes
+rejected; `read_directory_frame` distinguishes clean EOF (`Ok(None)`) from partial
+prefix/body (`UnexpectedEof`), and `encode_directory_frame`/`decode_directory_frame` reuse
+`tensornet_net::WireError` variants. Messages:
+
+- `ManifestRequest` (unit)
+- `ManifestResponse(Vec<SignedNodeManifest>)` — at most 64 manifests, each structurally valid
+  with a 64-byte signature; time/signature verification is done by handlers with current
+  time
+- `Error(RemoteError)` — sanitized/truncated error reused from wire v2
+
+`ManifestSource::manifests()` (in `tensornet-net`, implemented for `Worker`) returns freshly
+signed manifests at current time, so long-running servers never serve expired manifests.
+`IrohNode`'s directory handler reads one `ManifestRequest` per bi-directional stream, fetches
+and validates the outbound list (count, `verify_at(now)`, own manifest present), writes
+`ManifestResponse` or a sanitized `Error`, finishes the stream, and waits up to `close_grace`
+for the peer to close.
+
+`IrohClient` keeps a single `RwLock<BTreeMap<NodeId, EndpointAddr>>` of peers, seeded from
+`bind(..., bootstraps)`; `add_peer(addr)` atomically registers/replaces a peer as both
+directory bootstrap and inference dial address. `Directory::manifests()` snapshots peers and
+queries all of them concurrently (`FuturesUnordered`); each query uses `connect_timeout` for
+connect and `manifest_timeout` for the stream/frame exchange. After the first successful
+response, it waits at most `straggler_grace` (default 1.5 s) for stragglers, and the whole
+query is bounded by `directory_timeout` (default 6 s), so a stalled bootstrap cannot delay
+every gateway request until its connect timeout and slower WAN peers still have a WAN-safe
+window to answer. For each response, manifests failing
+`verify_at(now)` are dropped, the bootstrap's own valid manifest is required, and responses
+with too many manifests or missing/remote-error frames fail that bootstrap. Successful
+results merge by `node_id` (newest `issued_unix_ms` wins); if no bootstrap succeeds,
+`NetError::Transport` summarizes errors; an unreachable bootstrap does not block healthy ones.
+
+### Inference over QUIC (`ALPN tensornet.infer.v2`)
+
+One RPC uses one QUIC connection and one bi-directional stream. `IrohClient::infer` validates
+the request frame locally before dialing, connects with `connect_timeout`, opens a stream
+under `infer_timeout`, writes `WireBody::Request`, finishes the send side, reads one frame,
+requires `WireBody::Response` with matching `request_id` (or maps `WireBody::Error` to
+`NetError::Remote`), closes the connection, and maps I/O/timeout failures plus
+clean-EOF/request-id/unexpected-frame checks to `NetError::Transport` (timeouts include
+"timed out"); local validation and non-I/O frame decode errors surface as `NetError::Wire`.
+
+`IrohNode`'s inference handler accepts one bi stream under `io_timeout`, reads a frame with
+`io_timeout`, and requires `WireBody::Request`. It tries to acquire a `Limiter` permit
+(`max_in_flight_requests` globally, `max_in_flight_per_peer` per remote endpoint id); failure
+returns `WireBody::Error(Overloaded)` immediately. With a permit (RAII drop releases both
+counters on every path) it runs `tokio::time::timeout(request_timeout, service.infer(req))`:
+success → `Response`, `NetError::Handler` → `HandlerFailed`, other errors → `Internal`,
+timeout → `GenerationFailed("inference request timed out")`. It writes the response under
+`io_timeout`, `finish()`es, waits up to `close_grace` for `connection.closed()`, then closes.
+Wrong frame variants return a sanitized `InvalidRequest` error; decode/IO failures close the
+connection with an application error code without panicking. Directory and inference
+handlers share a small state object; `Router::shutdown` closes the endpoint.
+
+### Peer tickets
+
+`encode_peer_ticket(&EndpointAddr)` produces `tensornet-peer-v1:` + lowercase hex of
+`postcard(EndpointAddr)` (endpoint id + direct IP/relay addresses), capped at 8 KiB.
+`decode_peer_ticket` validates prefix/length/hex and uses `codec::decode` (trailing bytes
+rejected; invalid Ed25519 ids rejected by `EndpointAddr` deserialization).
+
+### CLI `serve --p2p`
+
+`serve` adds `--p2p`, `--p2p-offline` (requires `--p2p`), `--p2p-bind <addr>` (requires
+`--p2p`), and repeatable `--peer <ticket>` (requires `--p2p`). In P2P mode: parse tickets and
+bind the TCP listener first; load/create a `NodeKey` (`--identity-key`) or generate an
+ephemeral one; start the engine and `Worker`; start `IrohNode` with the worker as both
+`NodeService` and `ManifestSource`; bind an `IrohClient` with an ephemeral iroh key and
+bootstraps `[own node addr, peer tickets...]`; build the coordinator with
+`build_coordinator_from` (ephemeral TensorNet client identity, in-memory ledger, 250 bps
+audit); print model, worker/endpoint id, ticket, peer count, gateway URL; serve the gateway.
+Ctrl-C prints shutdown, drops the gateway coordinator, closes the client, shuts down the
+router/endpoint, and drops the worker/engine (stopping llama-server). Setup failures after
+the node starts explicitly shut down the node before returning; `CliError::from_iroh` maps
+config/bind/connect/timeout/protocol/ticket errors to actionable help. Non-P2P `serve` and
+`demo` are unchanged.
 
 ## M4-A foundations
 
@@ -236,14 +364,14 @@ retried. Engine start failures are mapped to `GenerationFailed` for the worker.
   the same filesystem view minus a scrubbed environment and a private cwd/HOME/TMPDIR. OS
   sandboxing (seccomp/Landlock/sandbox-exec) and resource limits are M6.
 - The socket lives in a `0700` directory owned by the process user; other OS users cannot
-  traverse it. Same-user processes can connect; the local operator is trusted in M4-A.
+  traverse it. Same-user processes can connect; the local operator is trusted in M4-B.
 - `llama-server` itself is third-party native code; the workspace `forbid(unsafe_code)` rule
   applies to TensorNet crates, not to this supervised child.
 - The GGUF scanner is a bounded metadata parser, not a full tensor validator or malware
   scanner. It checks magic/version/counts/lengths/required fields and rejects overlong or
   malformed inputs; `llama-server` is the final loader and rejects unsupported models.
 - The manifest digest pins the file at scan time. A local writer could still change the file
-  between scan and llama-server's read (TOCTOU); M4-B's verified model fetch must verify digests on
+  between scan and llama-server's read (TOCTOU); M6's verified model/artifact fetch must verify digests on
   fetch, and M6 adds sandboxing/provenance.
 - `llama-server`'s `usage` token counts are trusted by the worker when signing receipts, as
   with the mock engine; replay/audits arrive in M5/M6.
@@ -261,38 +389,53 @@ retried. Engine start failures are mapped to `GenerationFailed` for the worker.
 - `LocalSwarm` is built with `build_local_swarm` (mock), `build_swarm_with_engine` (any
   `Arc<dyn Engine>`, fresh identities), or `build_swarm_with_identities` /
   `build_swarm_with_worker_identity` when a persistent worker key is supplied; the CLI uses
-  `detected_device_profile()` for real models.
+  `detected_device_profile()` for real models. `build_coordinator` /
+  `build_coordinator_from` construct coordinators over arbitrary `Directory`/`NodeTransport`
+  (used by CLI P2P mode).
+- `IrohNode` handlers share `Arc<NodeState>`; the `Limiter` uses a short-lived `std::sync::Mutex`
+  around integer counters and RAII permits (no lock held across `.await`, poison recovered).
+  Each connection is handled by its own Router task; one request per connection.
+- `IrohClient` snapshots its `RwLock<BTreeMap<NodeId, EndpointAddr>>` peer map before awaiting
+  network I/O; `add_peer` is a brief synchronous write. No lock is held across `.await`.
 
 ## Extension points (why this is reusable)
 
-| Trait / type | M4-A implementation | Next implementation |
+| Trait / type | M4-B implementation | Next implementation |
 |---|---|---|
 | `Engine` (`tensornet-engine`) | `MockEngine`, `LlamaServerEngine` | streaming engine handle for token-by-token gateway SSE (M4-C); sharded layer adapter (M5) |
-| `Directory`, `NodeTransport`, `NodeService` (`tensornet-net`) | `LocalNetwork` over signed manifests + wire v2 frames | iroh/QUIC transport implementing the same traits (M4-B) |
-| `Identity` store | `tensornet-identity` TNID key files (CLI `--identity-key`) | OS keystore/revocation (M6); iroh key binding (M4-B) |
-| Node manifest | `SignedNodeManifest` verified at register + use | signed manifest gossip/freshness/revocation (M4-B/M4-D) |
-| Wire contract | framed v2 + async `read_frame`/`write_frame` | QUIC stream framing + per-op timeouts/rate limits (M4-B) |
+| `Directory`, `NodeTransport`, `NodeService` (`tensornet-net`) | `LocalNetwork` (loopback) and `IrohClient`/`IrohNode` (QUIC) | connection pooling/streaming (M4-C), gossip directory (M4-D) |
+| `ManifestSource` (`tensornet-net`) | `Worker` signs fresh manifests; served by `IrohNode` | signed gossip/revocation (M4-D) |
+| `Identity` store | `tensornet-identity` TNID key files + `TransportSecret`; CLI `--identity-key`; iroh key binding | OS keystore/revocation (M6) |
+| Node manifest | `SignedNodeManifest` verified at register, refresh, server send, bootstrap client, and coordinator | signed manifest gossip/freshness/revocation (M4-D) |
+| Wire contract | framed v2 inference + directory v1 over QUIC; timeouts + global/per-peer in-flight caps | streaming chunks + connection reuse (M4-C); token-bucket/connection caps (M4-D/M6) |
 | `Ledger` | in-memory map + journal | persistent ledger, global starter pool (M6) |
 | `AuditSelector` seed | deterministic demo seed from request id | public randomness beacon revealed after commitment (M6) |
 | `Placement` | whole-model fit-first | sharded ring planner (M5) |
 | `Tiers` | `Public` only at the gateway | Verified / Confidential / Private (M6) |
-| `ModelManifest` (`tensornet-llama`) | local GGUF scan + BLAKE3 pin, JSON codec | fetched/gossiped with provenance in M4-B/M6 |
+| `ModelManifest` (`tensornet-llama`) | local GGUF scan + BLAKE3 pin; model digests advertised in signed node manifests | artifact fetch/provenance/allowlists (M6) |
 
-## M4-A simplifications (explicit, not hidden)
+## M4-B simplifications (explicit, not hidden)
 
-- No network sockets between TensorNet nodes: loopback means same-process routing. The only
-  socket is the worker's private Unix socket to its `llama-server` child. `read_frame` /
-  `write_frame` are transport-ready but no transport uses them over a socket yet.
-- Persistent worker identities are opt-in (`--identity-key`); client identities and swarms
-  without the flag remain ephemeral. Key files are not passphrase-protected and are protected
-  by Unix permissions/ownership only.
-- Manifests are signed at swarm build and renewed locally every 12 hours while the swarm is
-  alive; there is no gossip, sequence number, or revocation list yet. If a process is
-  suspended past the 24-hour TTL, requests fail closed (`ModelNotHosted`) until the next
-  refresh tick succeeds. Network-wide manifest refresh/gossip lands in M4-B/M4-D.
-- `WireBody::StreamChunk` is defined and validated, but the engine API is still
-  request/response; gateway SSE still splits verified text into word chunks after completion
-  (M4-C).
-- One shared in-memory ledger per `LocalSwarm`; no persistence.
-- No OS sandbox, no seccomp/Landlock/sandbox-exec, no cgroups/rlimits; no signed model
-  provenance; no auditor replay service; no sharding, invitations, TEE, or persistence.
+- **One RPC per QUIC connection** (no pooling/multiplexing yet); directory RPCs are rare and
+  LLM inference dominates latency. Revisit in M4-C.
+- **Bootstrap-only directory**: clients query the peers they were configured with (or added
+  via `add_peer`); there is no transitive gossip, sequence number, revocation list, or
+  invitation/admission system (M4-D). In internet online mode a client still needs at least
+  one bootstrap peer id/ticket.
+- **Model artifacts are not transferred**: signed node manifests carry model ids/digests and
+  those digests are checked before use and bound into receipts; GGUF file download/provenance
+  verification is not implemented.
+- **Public tier only**: QUIC encrypts transport in transit, but iroh relays can observe
+  connection metadata, and workers still see plaintext prompts; no TEE/crypto tiers yet.
+- **Rate limiting is concurrency-based**: global and per-peer in-flight caps + operation
+  timeouts + frame size caps; no token-bucket per-IP/per-key rate limit or max-connection
+  limit yet.
+- **Same Ed25519 key for signing and transport**: bound via `TransportSecret` (zeroized,
+  redacted); key files remain Unix-permission protected, not passphrase-encrypted.
+- **Local identity/lifecycle**: keys are local `TNID` files; TLS certificates are iroh's
+  self-authenticated endpoint keys, no PKI. In online mode the endpoint waits up to 15 s for a
+  relay at startup; a ticket is a startup snapshot.
+- **Local demo unchanged**: without `--p2p`, identities/client swarms are ephemeral unless
+  `--identity-key`, transport is in-process loopback, ledger is in-memory, single worker per
+  node, engine API request/response (gateway SSE word-splits after completion), no OS sandbox
+  for llama-server, no sharding/invitations/TEE/persistence.

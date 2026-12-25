@@ -1,4 +1,4 @@
-# Protocol (M4-A)
+# Protocol (M4-B)
 
 ## Canonical encoding
 
@@ -98,8 +98,9 @@ names):
 
 `ModelManifest::profile()` lowers this to `ModelProfile { id, digest, layers, weights_mb,
 kv_kb_per_token }` for placement and receipts. `verify_file` re-scans the file and rejects any
-size, digest, or metadata mismatch. Model manifest distribution over the network is M4-B
-work (signed node-manifest gossip is M4-B/M4-D).
+size, digest, or metadata mismatch. Model artifact distribution over the network is M6 work
+(signed node manifests are exchanged via the M4-B directory bootstrap; node-manifest gossip
+is M4-D).
 
 ### `NodeManifest` (schema `1`) and `SignedNodeManifest`
 
@@ -151,6 +152,13 @@ group/other writable. Creation writes a temp file in the same private directory 
 file), and removes the temp name on every path. `load_or_create` converges on the winner's key
 if a concurrent creator wins the race. Seeds never appear in errors or `Debug` output.
 
+For transport binding, `load_or_create_node_key`/`generate_node_key` return
+`NodeKey { identity, transport_secret }`: `TransportSecret` wraps the same seed in a
+`zeroize::Zeroizing` buffer with a redacted `Debug`, and is converted by the transport to an
+iroh `SecretKey`. Local seed/file buffers are also `Zeroizing`. `Identity` itself still never
+exposes its seed. Because iroh and TensorNet both use Ed25519 with the same derivation,
+`EndpointId` bytes equal `NodeId` bytes.
+
 ## Wire contract v2 (`tensornet_net::wire`)
 
 One frame on a byte stream (all integers big-endian):
@@ -189,6 +197,106 @@ must bound every read/write.
 handler → response frame, or an `Error` frame for handler failures. Handler
 `NetError::Handler(message)` becomes `RemoteErrorCode::HandlerFailed`, other handler errors
 become `Internal`, and the caller receives `NetError::Remote(RemoteError)`.
+
+## P2P transport (iroh/QUIC, M4-B)
+
+### ALPNs and identity binding
+
+- `tensornet.infer.v2` — inference wire v2 frames (`Request`, `Response`, `Error`; stream
+  chunks are rejected as unexpected until M4-C).
+- `tensornet.directory.v1` — directory protocol v1 frames (signed manifest exchange).
+
+The QUIC/TLS endpoint key is the node's Ed25519 identity (`EndpointId` bytes == `NodeId`).
+On the server, `IrohNode::start` requires the manifest source to return at least one currently
+valid manifest whose `node_id` equals the endpoint id; mismatch fails startup. Clients do not
+need a TensorNet identity for the transport endpoint (CLI uses a fresh iroh key) because
+receipts carry their own TensorNet client identity.
+
+### Directory protocol v1
+
+One frame on the stream:
+
+```
+[u32 frame_len, big-endian][u16 version = 1, big-endian][postcard(DirectoryMessage)]
+```
+
+`frame_len` counts version + body and must be in `2..=262144` bytes (256 KiB), checked before
+allocation. `read_directory_frame` returns `Ok(None)` on clean EOF, rejects zero/oversized
+lengths before allocating, returns `UnexpectedEof` on partial prefix/body, and rejects
+trailing bytes/unsupported versions using the shared `WireError` shape.
+
+Messages:
+
+- `ManifestRequest` (unit)
+- `ManifestResponse(Vec<SignedNodeManifest>)` — at most 64 manifests; each must pass
+  `NodeManifest::validate()` and carry a 64-byte signature. Signature and validity-time checks
+  (`verify_at(now)`) are done by the handlers.
+- `Error(RemoteError)` — same sanitized/truncated remote error as wire v2.
+
+Client rules (`IrohClient::manifests`):
+
+- query every registered peer (`bootstraps` + `add_peer`) concurrently, one connection and one
+  `DirectoryMessage::ManifestRequest` / response per peer;
+- per query: `connect_timeout` for connect, `manifest_timeout` for the stream exchange;
+- once at least one bootstrap has answered, wait at most `straggler_grace` (default 1.5 s,
+  WAN-safe for a local fast self-bootstrap followed by a remote peer) for stragglers before
+  returning; every directory query is additionally bounded by `directory_timeout` (default
+  6 s);
+- drop manifests failing `verify_at(now)`; require at least one valid manifest whose
+  `node_id` equals the bootstrap endpoint id, otherwise fail that bootstrap;
+- merge successful results by `node_id`, keeping the greatest `issued_unix_ms`;
+- if no bootstrap succeeds return `NetError::Transport` summarizing the failures; an
+  unreachable/failing bootstrap is skipped when another succeeds.
+
+Server rules (`IrohNode` directory handler): one stream per connection under `io_timeout`; only
+`ManifestRequest`; fetch manifests under `io_timeout`; validate count, `verify_at(now)`, and
+own-manifest presence before sending `ManifestResponse`; failures become `Error(Internal)`;
+other frame kinds get `Error(InvalidRequest)`.
+
+### Peer tickets
+
+A ticket is `tensornet-peer-v1:` followed by lowercase hex of `postcard(EndpointAddr)`
+(endpoint id + direct IP/relay addresses), max 8 KiB. Decoders validate prefix, hex length,
+postcard decoding (trailing bytes rejected) and Ed25519 endpoint id validity.
+
+### Inference RPC, timeouts, and limits
+
+One RPC = one QUIC connection + one bi-directional stream. Client writes one
+`WireBody::Request`, finishes the send side, reads one frame and requires `WireBody::Response`
+with matching `request_id` or maps `WireBody::Error` to `NetError::Remote`; I/O/timeout
+failures plus unexpected frames, clean EOF, and request-id mismatch become
+`NetError::Transport`, while local validation and non-I/O frame decode errors surface as
+`NetError::Wire`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `connect_timeout` | 10 s | client QUIC connect attempt |
+| `manifest_timeout` | 15 s | directory RPC after connect |
+| `infer_timeout` | 150 s | inference RPC after connect |
+| `straggler_grace` | 1.5 s | directory wait for remaining peers after first success |
+| `directory_timeout` | 6 s | overall bound for one directory query across peers |
+| `io_timeout` | 10 s | server accept/read/write of one frame |
+| `request_timeout` | 150 s | server `NodeService::infer` call |
+| `close_grace` | 2 s | wait for peer close after response |
+| `online_timeout` | 15 s | wait for `endpoint.online()` when relays are enabled |
+| `max_in_flight_requests` | 8 | global concurrent inference requests |
+| `max_in_flight_per_peer` | 2 | concurrent inference requests per remote endpoint id |
+
+Server inference flow: accept stream/read frame under `io_timeout`; require
+`WireBody::Request`; try a RAII limiter permit for the remote endpoint id (if unavailable →
+`Error(Overloaded, "too many in-flight requests")`); run the service under
+`request_timeout`; map `Ok(Response)` → `Response`, `NetError::Handler` → `HandlerFailed`,
+other errors → `Internal`, timeout → `GenerationFailed("inference request timed out")`; write
+under `io_timeout`, finish, wait `close_grace`, close. Wrong frame kinds yield
+`InvalidRequest`; undecodable/hostile frames close the connection with an application error
+code without allocating past wire limits. Permits are released on every path.
+
+### Model digests in P2P
+
+Signed node manifests advertise `ModelProfile` entries with model digests. The coordinator
+verifies manifests and rejects conflicting digests before placement, and every receipt binds
+`model_digest` and `engine_digest`. Full GGUF artifact download/provenance is not part of this
+protocol version.
 
 ## Receipt chain verification (`tensornet_trust::verify_chain`)
 
@@ -287,15 +395,15 @@ assistant role chunk, one chunk per word delta, a final `finish_reason: "stop"` 
 `[DONE]`. Streaming is still post-hoc word splitting after verified generation (M4-C switches
 it to engine stream chunks).
 
-## Open protocol items (M4-B+)
+## Open protocol items (M4-C+)
 
-- iroh/QUIC transport implementing `Directory` + `NodeTransport` over wire v2 frames with
-  peer binding, timeouts, and rate limits.
+- Streaming engine API with receipt verification at completion for true token-by-token SSE
+  (`StreamChunk` frames over the inference ALPN); connection reuse/pooling.
 - Signed manifest gossip, freshness/sequence numbers, revocation lists, invitations/private
-  meshes.
-- Streaming engine API with receipt verification at completion for true token-by-token SSE.
+  meshes (M4-D); directory protocol versioning for gossip.
+- Per-IP/per-key token-bucket rate limits, connection caps.
 - Activation-level digests + full-activation audit replay with calibrated tolerances.
 - Multi-stage receipt chains from sharded rings; canary probes.
 - Public randomness beacon for audits and ring assignment; VRF-based selection.
-- Signed model manifests with provenance, hardware-bound identities.
+- Model artifact fetch with provenance verification, hardware-bound identities.
 - Ledger persistence/replication and global starter pool.

@@ -1,4 +1,4 @@
-# Threat model (M4-A)
+# Threat model (M4-B)
 
 ## Assets
 
@@ -8,7 +8,7 @@
 4. Node identities and receipts (accountability evidence).
 5. Host resources and local files around the inference worker.
 
-## Mitigations implemented and tested through M4-A
+## Mitigations implemented and tested through M4-B
 
 | # | Threat | Mitigation | Where | Regression test |
 |---|---|---|---|---|
@@ -46,38 +46,52 @@
 | 32 | Unbounded prompts/content/model ids or invalid `RequestId` smuggled through deserialization | shared core limits (64 messages, 256 KiB/content, 1 MiB total, 64-byte model id), validating `RequestId` `Deserialize` + `validate`, wire request field bounds (`max_tokens`, `context_tokens`), both encode and decode validate | `tensornet-core`, `tensornet-net::wire` | `message_limits_are_enforced_at_exact_boundaries`, `model_id_validation_is_shared_and_strict`, `request_id_deserialization_rejects_invalid_values`, `request_field_bounds_are_enforced_on_encode_and_decode`, `decode_rejects_invalid_embedded_request_id` |
 | 33 | Remote error injection (control characters/log forging) or oversized error messages | `RemoteError::new` replaces control characters with spaces, trims, falls back to code label, truncates on UTF-8 boundary to 4096 bytes; validation rejects blank/oversized/control-character messages even for frames decoded from hostile bytes | `tensornet-net::wire` | `response_error_and_chunk_bounds_are_enforced` |
 | 34 | Handler errors bypassing wire validation / inconsistent limits across layers | `LocalNetwork::infer` round-trips request, response, and error frames; handler `Handler` errors become sanitized `WireBody::Error(HandlerFailed)` and `NetError::Remote`; core is the single source of message/model-id limits | `tensornet-net` | `unknown_node_and_handler_errors_propagate`, `infer_roundtrips_through_wire_codec`, core + wire boundary tests |
+| 35 | Spoofed/MITM peer, wrong endpoint key, or transport identity not equal to receipt/manifest signer | iroh QUIC/TLS endpoint key is the same Ed25519 seed as `Identity` (`EndpointId` bytes == `NodeId`); `IrohNode::start` requires a currently valid manifest whose `node_id` equals the endpoint id and closes the endpoint on mismatch; receipts are still verified by the trust layer | `tensornet-iroh`, `tensornet-identity`, `tensornet-node` | `offline_loopback_endpoints_connect`, `start_rejects_key_manifest_mismatch`, `start_validates_manifest_source_and_binds_identity`, `end_to_end_inference_verifies_receipt_and_settles_over_quic` |
+| 36 | Malicious bootstrap injects forged/tampered/expired manifests or hides its own | directory v1 frame validation; client verifies every manifest with `verify_at(now)`, drops invalid extras, requires the bootstrap's own valid manifest, merges by highest `issued_unix_ms`; coordinator verifies and filters again | `tensornet-iroh::directory`, `tensornet-iroh::client`, `tensornet-node` | `malicious_directory_responses_are_filtered_or_rejected`, `manifest_exchange_verifies_signatures_and_endpoint_binding`, `multiple_bootstraps_skip_unreachable_and_add_peer_is_live`, `malicious_directory_entries_are_filtered_before_selection` |
+| 37 | Hostile directory frames: length-prefix allocation bomb, wrong version, trailing/truncated bytes, >64 manifests, 63-byte signatures, control chars in errors | directory v1 codec checks declared length before allocating/reading and version before decoding, 256 KiB frame cap, 64-manifest cap, structural + 64-byte signature validation, reused sanitized `RemoteError`; async EOF/partial tests | `tensornet-iroh::directory` | `rejects_malformed_and_hostile_frames`, `rejects_invalid_manifest_and_error_payloads`, `async_frames_roundtrip_and_handle_eof_and_hostile_lengths` |
+| 38 | Overload/resource exhaustion from concurrent or slow RPCs | global + per-peer in-flight limiter with RAII permits returning `Remote(Overloaded)`; `io_timeout`, `request_timeout`, `close_grace`; client `connect_timeout`/`manifest_timeout`/`infer_timeout`/`straggler_grace`/`directory_timeout`; one RPC per connection | `tensornet-iroh::server`, `tensornet-iroh::client`, `tensornet-iroh::limiter` | `enforces_global_and_per_peer_limits_and_releases_on_drop`, `overload_returns_structured_remote_error_and_releases_slot`, `server_timeout_returns_generation_failed_and_stays_healthy`, `client_timeout_bounds_slow_server` |
+| 39 | Malformed/truncated/oversized streams crashing or wedging the server | handlers map read/decode failures to connection close with app error codes, return `Ok(())` without panic, and wrong frame kinds get sanitized `InvalidRequest` errors | `tensornet-iroh::server` | `malformed_streams_do_not_kill_server` |
+| 40 | Misrouted/forged inference response with wrong request id or unexpected frame | client validates request frame locally, requires `Response.request_id == request.request_id`, rejects unexpected frames/stream chunks/EOF, maps `Error` to `NetError::Remote` | `tensornet-iroh::client` | `response_with_wrong_request_id_is_rejected`, `remote_handler_error_and_fallback_to_next_candidate` |
+| 41 | Seed leakage in memory when binding key to transport | `TransportSecret` wraps `zeroize::Zeroizing<[u8;32]>`, redacted `Debug`, no Clone/Copy; read/encoded seed buffers use `Zeroizing`; `zeroize 1.9.2`; tests assert Debug/error renderings omit seed hex | `tensornet-identity`, `tensornet-iroh` | `node_key_shares_seed_with_transport_secret`, `node_key_debug_redacts_secret`, `debug_and_error_messages_do_not_leak_seed` |
+| 42 | Malformed/oversized peer tickets causing bad dial targets or memory abuse | ticket bounded at 8 KiB, strict prefix/hex length/hex decode, postcard trailing-byte rejection, invalid Ed25519 ids rejected by `EndpointAddr` deserialization | `tensornet-iroh::ticket` | `tickets_roundtrip_direct_and_relay_addresses`, `rejects_malformed_tickets` |
+| 43 | Long-running P2P server serves expired manifest | `Worker` as `ManifestSource` signs a fresh manifest at current time per request; server validates every outbound list (`verify_at(now)`, own manifest present, count cap) before sending | `tensornet-node`, `tensornet-iroh::server` | `worker_manifest_source_returns_current_valid_manifest`, `multiple_bootstraps_skip_unreachable_and_add_peer_is_live`, `real_llama_inference_over_iroh_quic` (ignored real test) |
 
-## Explicitly out of scope in M4-A (and target milestone)
+## Explicitly out of scope in M4-B (and target milestone)
 
-| Risk | Why not covered in M4-A | Target |
+| Risk | Why not covered in M4-B | Target |
 |---|---|---|
 | OS syscall sandbox / malicious llama.cpp or model exploit (memory corruption, filesystem reads) | `llama-server` runs as the same user; only process isolation, env scrub, private runtime dir, and Unix socket are in place; no seccomp/Landlock/sandbox-exec, namespaces, or cgroup/rlimit memory+CPU caps | M6 sandbox + resource limits |
 | Same-user local attacker connecting to the engine socket, reading our key file, or reading worker memory | Key files are `0600` owned by the user and sockets live in `0700` dirs (blocks other OS users); same-user processes are inside the trust boundary; keys are not passphrase-protected | M6 (dedicated service user/sandbox, TEE tiers, OS keystore) |
-| TOCTOU between model scan/verify and llama-server load | Local file could change between our hash and the child's read; M4-A does not copy/lock model files | M4-B verified model fetch + M6 sandbox/provenance |
-| Deep model validation / malware / tensor-shape verification | Scanner only parses bounded GGUF metadata and hashes bytes; llama-server is the final loader; no signatures/provenance | M4-B/M6 signed model manifests, allowlists, scanning |
-| Network attacker (MITM, spoofed node, replay, frame injection) | Loopback in-process only; wire v2 frames have no transport authentication/confidentiality yet; no QUIC/TLS between nodes | M4-B iroh/QUIC with peer identity binding + `NodeId` binding |
-| Manifest gossip freshness, revocation, stolen-key abuse, suspension past TTL | Manifests are verified locally, expire within at most 7 days, and the local swarm re-signs/refreshes every 12 h via `refresh_manifest` while the process is alive; but there is no gossip, sequence number, revocation list, or fast expiry propagation, and a process suspended past TTL fails closed until its next refresh tick; a stolen key can sign until expiry | M4-B/M4-D gossip + revocation; M6 OS keystore |
-| Unbounded manifest list / directory DoS | Coordinator filters invalid entries but does not cap the number of manifests returned by a directory yet; M4-A directory is in-process | M4-B transport/directory limits |
-| Sybil/free-tier farming | No global starter pool; persistent keys are opt-in and not bound to hardware | M4-B endpoint identity binding; M6 device-bound identity, global pool, PoW/attestation |
-| Collusion / bribery of auditors; prompt/output privacy | No auditor service or beacon; public tier; llama-server sees plaintext messages | M6 beacon, auditor bonds, two-auditor rule, TEE/crypto tiers |
+| TOCTOU between model scan/verify and llama-server load; GGUF artifact provenance | Local file could change between our hash and the child's read; M4-B does not copy/lock model files and does not download/verify GGUF artifacts | M6 sandbox/provenance/artifact fetch |
+| Deep model validation / malware / tensor-shape verification | Scanner only parses bounded GGUF metadata and hashes bytes; llama-server is the final loader; no signatures/provenance | M6 signed model manifests, allowlists, scanning |
+| Transport MITM/spoofing | Covered by iroh QUIC/TLS with endpoint id == `NodeId`; residual: relay operators can observe connection metadata (not payload), and a compromised endpoint key owns that identity until revocation exists | M6 revocation/keystore; M4-D gossip |
+| Bootstrap eclipse/censorship, manifest gossip freshness, revocation, stolen-key abuse | Clients query only configured peers; no transitive gossip, sequence numbers, revocation list, or fast expiry propagation; a stolen key can sign until expiry; process suspended past TTL fails closed until next refresh tick | M4-D gossip + revocation; M6 OS keystore |
+| Unbounded manifest lists / directory DoS | Directory frames cap 64 manifests/256 KiB and verify timeouts, but manifest requests are not concurrency-limited like inference, client peer count is operator-controlled, and there is no per-IP token bucket | M4-D/M6 abuse controls |
+| Sybil/free-tier farming | No global starter pool; persistent keys are opt-in and not bound to hardware; any Ed25519 key can join via bootstrap | M6 device-bound identity, global pool, PoW/attestation |
+| Collusion / bribery of auditors; prompt/output privacy | No auditor service or beacon; public tier; workers and iroh relays see plaintext prompts/connection metadata; no TEE/crypto tiers | M6 beacon, auditor bonds, two-auditor rule, TEE/crypto tiers |
 | Actual compute verification (replay, canaries, quantized tolerance) | No activation digests or replay service; worker's llama-server `usage` token counts are trusted when signing | M5/M6 |
 | Token accounting from llama.cpp | `accepted_tokens` = child's reported `completion_tokens`; coordinator only enforces `<= max_tokens` | M5/M6 audits |
-| True token-by-token streaming verification | `StreamChunk` frames are defined and validated, but the engine API is still request/response and gateway SSE splits the final verified text into words after completion | M4-C streaming engine API |
-| Worker DoS via public gateway / frame rate limiting | Local gateway only; `max_tokens` capped at 256 and request timeouts exist, but wire v2 has no per-peer rate limiting or concurrency quota (transports must add them) | M4-B transport limits + M6 abuse controls |
+| True token-by-token streaming verification | `StreamChunk` frames are defined and validated, but the engine API is still request/response, the transport rejects chunks as unexpected, and gateway SSE splits the final verified text into words after completion | M4-C streaming engine API |
+| Worker DoS via public gateway / token-bucket rate limiting | Global/per-peer in-flight caps + timeouts + frame caps exist, but there is no token-bucket per-IP/per-key rate limit, max-connection cap, or directory request concurrency cap | M4-D/M6 abuse controls |
+| Connection pooling/latency optimization | One QUIC connection per RPC; no multiplexing/pooling, no latency benchmarks across real WAN | M4-C |
 | Persistence/crash consistency, ledger key storage | In-memory ledger; identity files are not replicated/backed up | M6 persistent ledger; operator backs up key file |
 
-## Claims we do not make in M4-A
+## Claims we do not make in M4-B
 
-- "Decentralized", "private", "trustless", "sandboxed", or "Byzantine-secure". M4-A is a
-  **single-node local verification and settlement prototype with transport-ready contracts**;
-  there is still no peer-to-peer network transport.
-- Wire-level encryption or authentication. `read_frame`/`write_frame` are framing/validation
-  only; iroh/QUIC transport and peer binding are M4-B.
-- Manifest freshness/revocation guarantees. M4-A verifies signatures and bounded validity
-  windows on entries a directory yields; it does not provide global discovery or revocation.
+- "Decentralized", "private", "trustless", "sandboxed", or "Byzantine-secure". M4-B adds a
+  real authenticated QUIC transport and signed manifest bootstrap, but it is still a
+  **public-tier local/small-swarm prototype** with in-memory credits, bootstrap-list
+  discovery, and no full compute verification/audit replay yet.
+- Global discovery or eclipse resistance. Clients must be configured with at least one
+  bootstrap peer/ticket; there is no gossip, DHT, revocation list, or invitation system yet.
+- Prompt/connection privacy. QUIC encrypts traffic in transit and authenticates peers, but
+  relays can observe metadata and workers see plaintext prompts.
 - OS-level isolation of the engine or key protection against same-user malware. Key files are
-  permission-checked (`0600`, private parent) and atomically created, not passphrase-encrypted.
+  permission-checked, atomically created, and transport secrets are zeroized in memory, but not
+  passphrase-encrypted or stored in an OS keystore.
+- Model artifact provenance/download. Signed node manifests advertise model digests that are
+  verified and bound into receipts; GGUF files themselves are not transferred.
 - Production-ready performance or hardening against malicious native code / malicious model
-  files. Reported tok/s numbers are local smoke measurements, not a benchmark commitment.
-- Audit selection is unpredictable in M4-A: the demo seed is derived from the request id. The
+  files. Localhost QUIC tests and local tok/s measurements are not WAN/scale benchmarks.
+- Audit selection is unpredictable in M4-B: the demo seed is derived from the request id. The
   `AuditSelector` function is production-shaped; the seed source is not.
