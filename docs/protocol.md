@@ -1,4 +1,4 @@
-# Protocol (M4-B)
+# Protocol (M4-C)
 
 ## Canonical encoding
 
@@ -180,8 +180,8 @@ One frame on a byte stream (all integers big-endian):
   internal_error}`; `RemoteError::new` replaces control characters with spaces, trims, falls
   back to the code label when empty, and truncates on a UTF-8 char boundary.
 - `StreamChunk(StreamChunk { request_id, delta })` — incremental text delta; the terminal
-  frame for a request is always `Response` or `Error`. The frame type is defined in M4-A;
-  token-by-token engine generation and gateway SSE wiring land in M4-C.
+  frame for a streaming request is always `Response` or `Error`. M4-C carries these frames on
+  `tensornet.infer.stream.v1` (wire v2 schema and non-streaming ALPN are unchanged).
 
 Validation on both encode and decode: version == 2; every embedded `RequestId` valid; request
 model id, messages, `max_tokens`, `context_tokens` within limits; response output and chunk
@@ -198,12 +198,22 @@ handler → response frame, or an `Error` frame for handler failures. Handler
 `NetError::Handler(message)` becomes `RemoteErrorCode::HandlerFailed`, other handler errors
 become `Internal`, and the caller receives `NetError::Remote(RemoteError)`.
 
-## P2P transport (iroh/QUIC, M4-B)
+`LocalNetwork::infer_stream` uses the same request/response framing and additionally
+round-trips every delta through a `WireBody::StreamChunk` frame (`encode_frame` +
+`decode_frame`, proving chunk bounds) before forwarding it. Deltas larger than
+`MAX_CHUNK_BYTES` (64 KiB) are split on UTF-8 boundaries; the default
+`NodeService`/`NodeTransport` `infer_stream` implementations also split the full output so
+fallback streaming is legal for any output up to `MAX_OUTPUT_BYTES`. Caller disconnect maps
+to `NetError::Transport("stream consumer disconnected")`.
+
+## P2P transport (iroh/QUIC, M4-B/M4-C)
 
 ### ALPNs and identity binding
 
-- `tensornet.infer.v2` — inference wire v2 frames (`Request`, `Response`, `Error`; stream
-  chunks are rejected as unexpected until M4-C).
+- `tensornet.infer.v2` — non-streaming inference wire v2 frames (`Request`, `Response`,
+  `Error`; stream chunks are rejected as unexpected here).
+- `tensornet.infer.stream.v1` — streaming inference wire v2 frames (M4-C): one `Request`, zero
+  or more `StreamChunk`s, then exactly one terminal `Response` or `Error`.
 - `tensornet.directory.v1` — directory protocol v1 frames (signed manifest exchange).
 
 The QUIC/TLS endpoint key is the node's Ed25519 identity (`EndpointId` bytes == `NodeId`).
@@ -276,7 +286,7 @@ failures plus unexpected frames, clean EOF, and request-id mismatch become
 | `straggler_grace` | 1.5 s | directory wait for remaining peers after first success |
 | `directory_timeout` | 6 s | overall bound for one directory query across peers |
 | `io_timeout` | 10 s | server accept/read/write of one frame |
-| `request_timeout` | 150 s | server `NodeService::infer` call |
+| `request_timeout` | 150 s | server `NodeService::infer` / `infer_stream` call |
 | `close_grace` | 2 s | wait for peer close after response |
 | `online_timeout` | 15 s | wait for `endpoint.online()` when relays are enabled |
 | `max_in_flight_requests` | 8 | global concurrent inference requests |
@@ -290,6 +300,62 @@ other errors → `Internal`, timeout → `GenerationFailed("inference request ti
 under `io_timeout`, finish, wait `close_grace`, close. Wrong frame kinds yield
 `InvalidRequest`; undecodable/hostile frames close the connection with an application error
 code without allocating past wire limits. Permits are released on every path.
+
+### Streaming inference RPC (`tensornet.infer.stream.v1`, M4-C)
+
+One streaming RPC = one QUIC connection + one bi-directional stream (same one-RPC-per-
+connection rule). Frame sequence:
+
+```
+client ── Request ──► server
+client ◄─ StreamChunk* ── server   (non-empty delta <= 64 KiB, request_id matches)
+client ◄─ Response (request_id matches) | Error ── server (terminal)
+```
+
+Server rules (`IrohNode` streaming handler): accept one stream/read one frame under
+`io_timeout`; wrong frame kind → sanitized `Error(InvalidRequest, "expected an inference
+request frame")`. Try a limiter permit (held for the whole attempt; unavailable →
+`Error(Overloaded)` with no chunks). Spawn a writer task owning the send stream: it reads
+deltas from a bounded channel (capacity 64, empty deltas skipped, oversized deltas split to
+`<= MAX_CHUNK_BYTES`), writes each as `StreamChunk { request_id, delta }` under `io_timeout`,
+and stops if the connection closes or a write fails (dropping the receiver, which cancels the
+service). Run `service.infer_stream(request, delta_tx)` under `request_timeout`; when it
+finishes/times out, `delta_tx` drops, the writer drains remaining chunks and returns the send
+stream, then the handler writes exactly one terminal frame (`Response` or mapped `Error`, with
+`GenerationFailed("inference request timed out")` on timeout) under `io_timeout`, finishes,
+waits `close_grace`, and closes. A writer write failure closes the connection without a
+terminal frame. Malformed/truncated requests close that connection only.
+
+Client rules (`IrohClient::infer_stream`): connect with `connect_timeout` on
+`tensornet.infer.stream.v1`, write one validated `Request`, finish the send side, then read
+frames under `infer_timeout`. `StreamChunk`s must match `request_id`, carry non-empty deltas,
+keep the cumulative assembled text `<= MAX_OUTPUT_BYTES` (2 MiB), and are forwarded to the
+caller's bounded delta channel as they arrive. The terminal `Response` must match
+`request_id` and its `output` must equal the concatenation of all received chunks (else
+`NetError::Transport("streamed chunks do not match final output")`). `Error` maps to
+`NetError::Remote`. Semantic stream violations detected by the client (chunk/response
+request-id mismatch, empty chunk delta, cumulative size overflow, assembled-output mismatch),
+clean EOF, and unexpected frame kinds map to `NetError::Transport`; frame I/O errors map to
+`NetError::Transport` and non-I/O frame decode/validation failures map to `NetError::Wire`,
+matching non-streaming inference. Dropping the caller's receiver (`deltas.closed()` or a
+failed send) closes the connection and returns `stream consumer disconnected`. An ALPN
+rejection from an M4-B peer is an ordinary failed attempt (no silent fallback to
+non-streaming `infer`).
+
+Streaming verification and settlement: chunks are forwarded tentatively; the worker signs
+the same receipt as non-streaming inference over the complete assembled output and final
+token count; the coordinator verifies the final receipt and settles/selects audits only after
+the terminal response arrives. Because verification happens at completion, a worker can
+stream arbitrary wrong text before the finish chunk; if it differs from the signed output
+the request is rejected (after tentative text was shown), and if it is signed consistently it
+passes receipt verification because compute verification/replay is not implemented yet. The coordinator (and `LocalNetwork` for loopback callers)
+accumulates forwarded deltas up to `MAX_OUTPUT_BYTES` and requires them to equal the final
+`response.output`, rejecting a mismatch (`streamed chunks do not match final output`) without
+settlement. It may fall back to another candidate only while **zero** deltas have been
+forwarded; after any delta reached the caller a failure ends the request (`NoHealthyNode` /
+SSE error event) with no fallback and no settlement. A caller disconnect — including before
+the first delta — cancels the pending generation/attempt and suppresses settlement.
+Empty-output (zero-delta) streams are valid. The receipt schema is unchanged.
 
 ### Model digests in P2P
 
@@ -361,13 +427,30 @@ after the receipt-logging deadline, so the worker cannot predict or grind select
 
 Both engines are greedy:
 
-- `MockEngine`: deterministic word sequence, at most 24 words.
+- `MockEngine`: deterministic word sequence, at most 24 words. `generate_stream` sends the
+  first word bare and subsequent words with a leading space, returning the same final text
+  and token counts as `generate`.
 - `LlamaServerEngine`: sends `temperature: 0.0`, `top_k: 1`, `top_p: 1.0`, `min_p: 0.0`,
-  `repeat_penalty: 1.0`, `seed: 0`, `stream: false`, `cache_prompt: false` to llama-server's
+  `repeat_penalty: 1.0`, `seed: 0`, `cache_prompt: false`, and `stream: false` (non-streaming)
+  or `stream: true` + `stream_options: {"include_usage": true}` (streaming) to llama-server's
   `/v1/chat/completions` over a private Unix socket. `accepted_tokens` is llama-server's
   `usage.completion_tokens`; `prompt_tokens` is `usage.prompt_tokens`. The engine rejects
   unknown model ids, invalid messages, and `max_tokens` outside `1..=ctx_size` (default 2048)
   before contacting the server. The gateway still caps client `max_tokens` at 256.
+- Streaming engine rules (M4-C): the HTTP response is decoded incrementally (chunked,
+  Content-Length, or close-delimited; headers `<= 64 KiB`, decoded body `<= 16 MiB`,
+  chunk-size line `<= 1 KiB`); SSE lines (`<= 1 MiB`) are parsed into `data` payloads
+  (comments/other fields ignored, multi-line data joined with `\n`, EOF dispatches pending
+  data). Each non-empty `choices[0].delta.content` is forwarded to the bounded delta channel;
+  accumulated text is capped at 2 MiB. The event data buffer is a single bounded string, so
+  the 1 MiB event cap also bounds memory. The stream must contain `usage.prompt_tokens` /
+  `usage.completion_tokens` and end with `[DONE]`; JSON error objects, invalid JSON, malformed
+  framing, or missing usage/`[DONE]` fail the generation. `[DONE]` terminates reading (bytes
+  after it are not read). The whole stream is bounded by `request_timeout`. Retry-once
+  semantics match non-streaming (transport/timeout or HTTP 5xx on the first attempt) but
+  never retry after any delta was forwarded; a transport failure after HTTP 200 (including a
+  truncated stream) before any delta is classified as transport and may retry once. Dropping
+  the delta receiver cancels generation and drops the HTTP stream.
 
 ## Gateway HTTP contract
 
@@ -375,7 +458,7 @@ Both engines are greedy:
 |---|---|---|---|
 | GET | `/health` | `200 {"status":"ok","service":"tensornet-gateway"}` | — |
 | GET | `/v1/models` | `200` OpenAI list shape + `x_tensornet` metadata | `409 conflicting_model_digest`, `502 transport_error` |
-| POST | `/v1/chat/completions` | `200` JSON `chat.completion` or `text/event-stream` chunks ending `data: [DONE]` | see below |
+| POST | `/v1/chat/completions` | `200` JSON `chat.completion`, or `text/event-stream` chunks ending `data: [DONE]` on success (mid-stream failure: one error event, no finish chunk/`[DONE]`) | see below |
 
 Error body: `{"error": {"message": "...", "type": "..."}}`.
 
@@ -390,15 +473,34 @@ Error body: `{"error": {"message": "...", "type": "..."}}`.
 | 500 | `ledger_error` / `internal_error` | internal failure |
 
 Non-streaming response includes `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`)
-and `x_tensornet` (`node`, `cost`, `verified`, `audit_selected`). Streaming response emits an
-assistant role chunk, one chunk per word delta, a final `finish_reason: "stop"` chunk, then
-`[DONE]`. Streaming is still post-hoc word splitting after verified generation (M4-C switches
-it to engine stream chunks).
+and `x_tensornet` (`node`, `cost`, `verified`, `audit_selected`).
 
-## Open protocol items (M4-C+)
+Streaming (`"stream": true`, M4-C): validation, placement, and credit pre-authorization run
+before the response format is chosen, so preflight failures return their normal HTTP status
+and JSON error body (not SSE). Once streaming starts, events are:
 
-- Streaming engine API with receipt verification at completion for true token-by-token SSE
-  (`StreamChunk` frames over the inference ALPN); connection reuse/pooling.
+1. an assistant role chunk (`delta: {"role":"assistant","content":""}`);
+2. one chunk per non-empty delta as the worker engine produces it
+   (`delta: {"content":"..."}`, `finish_reason: null`);
+3. only after the final signed receipt verifies, credits settle, and audit selection runs: one
+   finish chunk with `choices[0].delta == {}`, `choices[0].finish_reason == "stop"`, and
+   top-level `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`) plus `x_tensornet`
+   (`node`, `cost`, `verified: true`, `audit_selected`);
+4. `data: [DONE]`.
+
+Content chunks emitted before the finish chunk are **tentative/unverified**. If a failure
+occurs after streaming started (worker/transport error, receipt verification failure, timeout),
+the gateway emits one SSE error event `data: {"error":{"message":"...","type":"..."}}` using
+the same `NodeError` → error-type mapping and ends the stream **without** a finish chunk or
+`[DONE]`; no credits move and no audit record is produced. If the client drops the SSE
+connection mid-stream, the delta receiver drops, generation is cancelled, and the request is
+not settled. The gateway always emits usage and `x_tensornet` on the finish chunk; client
+`stream_options` fields and `n>1` remain unsupported/ignored.
+
+## Open protocol items (M4-D+)
+
+- Connection reuse/pooling (still one QUIC connection per RPC; M4-C streaming uses the same
+  rule); client SSE `stream_options` handling and `n>1` streaming.
 - Signed manifest gossip, freshness/sequence numbers, revocation lists, invitations/private
   meshes (M4-D); directory protocol versioning for gossip.
 - Per-IP/per-key token-bucket rate limits, connection caps.

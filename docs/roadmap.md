@@ -136,18 +136,73 @@ Deferred honestly during M3:
 Deferred honestly during M4-B:
 
 - Manifest gossip, sequence/freshness rules, revocation, invitations/private meshes → **M4-D**.
-- Token-by-token streaming + `StreamChunk` transport flow + connection pooling/reuse → **M4-C**.
+- Token-by-token streaming + `StreamChunk` transport flow → **M4-C** (delivered); connection
+  pooling/reuse → **M4-D/M6**.
 - GGUF artifact download/provenance verification → **M6** (signed node manifests carry model
   digests, verified before use and bound into receipts).
 - Per-IP/per-key token-bucket rate limits, max connection caps, directory concurrency caps →
   **M4-D/M6**. Relay metadata visibility and bootstrap eclipse remain open risks.
 
-### M4-C — streaming (next)
+### M4-C — true streaming with verification at completion (done)
 
-- Streaming `Engine` handle + `WireBody::StreamChunk` flow + token-by-token gateway SSE with
-  receipt verification at completion (schedule replay first, then chunks).
+- `tensornet-engine`: `Engine::generate_stream` with bounded `DeltaSender` channel (capacity 64)
+  and default full-output fallback; `MockEngine` streams deterministic word deltas;
+  `LlamaServerEngine` streams from llama-server (`stream: true`,
+  `stream_options: {"include_usage": true}`), incrementally parses chunked/Content-Length/
+  close-delimited HTTP and SSE (`data:` events, comments, multi-line data, EOF dispatch),
+  requires `[DONE]` + usage, accumulates final text `<= 2 MiB`, forwards `<= 64 KiB` deltas,
+  bounds lines/headers/body, retries once only on transport/5xx/timeout before any delta, and
+  stops/drops the HTTP stream when the consumer closes.
+- `tensornet-llama::http`: incremental `StreamingBody` reader (chunked with extensions/trailers,
+  Content-Length, close-delimited, 64 KiB headers, 16 MiB decoded body, 1 KiB chunk-size lines,
+  CRLF/UTF-8/truncation checks) + `open_json_stream`.
+- `tensornet-net`: `DeltaSender`, `STREAM_CHANNEL_CAPACITY`, `split_text_chunks`; default
+  `NodeService::infer_stream`/`NodeTransport::infer_stream` fallbacks that split full output
+  into `<= MAX_CHUNK_BYTES` chunks; `LocalNetwork::infer_stream` round-trips every chunk through
+  `StreamChunk` wire v2 frames and propagates consumer-disconnect errors.
+- `tensornet-node`: `Worker::handle_infer_stream` shares validation/input-digest/receipt logic
+  (receipt binds assembled output + final completion tokens); `Coordinator::prepare_chat`
+  (`PreparedChat::request_id`, no worker RPC) + `chat_prepared` + `chat_stream` /
+  `chat_prepared_stream`: tentative deltas, zero-delta fallback only, no fallback after any
+  delta emitted, verification/settlement/audit only after terminal receipt, consumer
+  disconnect cancels without settlement, zero-token streams work.
+- `tensornet-iroh`: new ALPN `tensornet.infer.stream.v1` (wire v2 schema unchanged) served by
+  `IrohNode` (limiter permit held for the whole stream, writer task, `io_timeout` per
+  chunk/terminal, `request_timeout`, terminal error mapping, connection close on write failure)
+  and consumed by `IrohClient` (request-id/non-empty/cumulative 2 MiB/assembled==output checks,
+  ALPN rejection is an ordinary failed attempt with no silent non-stream downgrade,
+  cancellation via `deltas.closed()`/connection close).
+- `tensornet-gateway`: preflight (`prepare_chat`) errors keep HTTP status before SSE; SSE is
+  incremental (role chunk, content chunks as produced, final finish chunk with
+  `finish_reason: "stop"`, `usage`, `x_tensornet` only after verification + settlement, then
+  `[DONE]`); mid-stream failure emits one SSE error event and ends without finish chunk or
+  `[DONE]`; dropping the response stream cancels generation and suppresses settlement.
+- Tests: engine mock/default/cancel; llama HTTP streaming/hostile framing + SSE parser caps +
+  engine stream error/cancel cases; worker/local/coordinator streaming, fallback/no-fallback,
+  verification failure/no settlement, cancellation, zero-token; iroh streaming end-to-end,
+  >64 KiB fallback chunking, raw protocol violations/EOF/empty chunk/oversized output, wrong
+  frame kind, overload, server timeout, cancellation permit release, old-peer ALPN rejection +
+  non-stream interop, tampered streaming output; gateway incremental gated-engine delivery,
+  preflight HTTP errors, verified final metadata, verification-error SSE event/no `[DONE]`,
+  client disconnect cancellation; env-gated real llama streaming (deltas match non-stream and
+  reference; 7 token deltas over iroh) and two-process CLI P2P SSE smoke (mock B gateway
+  routed real SmolLM2 from node A over QUIC as incremental SSE events, verified, cost 240,
+  clean shutdown).
+- Gates at delivery: fmt, clippy `-D warnings`, 212 workspace tests passing + 6 env-gated real
+  tests (all run and passing), rustdoc `-D warnings`, CLI P2P SSE smoke clean.
 
-### M4-D — directory freshness and private meshes
+Deferred honestly during M4-C:
+
+- Connection pooling/reuse (still one QUIC connection per RPC) → **M4-D/M6**.
+- No SSE `stream_options` handling for clients, no `n>1` streaming, and CLI `demo`/`bench`
+  still use full responses.
+- Streaming to an M4-B peer fails that attempt (no silent downgrade); non-streaming interop
+  remains.
+- Chunks before the final verified chunk are tentative/unverified; there is no per-token proof
+  or cross-node mixing (one worker per stream); audit replay/tolerances → **M5/M6**.
+- No WAN/scale streaming benchmark.
+
+### M4-D — directory freshness and private meshes (next)
 
 - Signed manifest gossip, sequence/freshness rules, revocation list.
 - Invitations/private meshes (signed capability invites, admission control, revocation).

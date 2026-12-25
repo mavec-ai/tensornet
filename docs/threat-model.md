@@ -1,4 +1,4 @@
-# Threat model (M4-B)
+# Threat model (M4-C)
 
 ## Assets
 
@@ -8,7 +8,7 @@
 4. Node identities and receipts (accountability evidence).
 5. Host resources and local files around the inference worker.
 
-## Mitigations implemented and tested through M4-B
+## Mitigations implemented and tested through M4-C
 
 | # | Threat | Mitigation | Where | Regression test |
 |---|---|---|---|---|
@@ -55,14 +55,21 @@
 | 41 | Seed leakage in memory when binding key to transport | `TransportSecret` wraps `zeroize::Zeroizing<[u8;32]>`, redacted `Debug`, no Clone/Copy; read/encoded seed buffers use `Zeroizing`; `zeroize 1.9.2`; tests assert Debug/error renderings omit seed hex | `tensornet-identity`, `tensornet-iroh` | `node_key_shares_seed_with_transport_secret`, `node_key_debug_redacts_secret`, `debug_and_error_messages_do_not_leak_seed` |
 | 42 | Malformed/oversized peer tickets causing bad dial targets or memory abuse | ticket bounded at 8 KiB, strict prefix/hex length/hex decode, postcard trailing-byte rejection, invalid Ed25519 ids rejected by `EndpointAddr` deserialization | `tensornet-iroh::ticket` | `tickets_roundtrip_direct_and_relay_addresses`, `rejects_malformed_tickets` |
 | 43 | Long-running P2P server serves expired manifest | `Worker` as `ManifestSource` signs a fresh manifest at current time per request; server validates every outbound list (`verify_at(now)`, own manifest present, count cap) before sending | `tensornet-node`, `tensornet-iroh::server` | `worker_manifest_source_returns_current_valid_manifest`, `multiple_bootstraps_skip_unreachable_and_add_peer_is_live`, `real_llama_inference_over_iroh_quic` (ignored real test) |
+| 44 | Streaming settles credits or claims verified output for a failed/tampered stream | coordinator forwards deltas tentatively and calls `finish_request` only on the terminal `InferResponse`; verification failure/stream error/caller disconnect returns an error without settlement or audit; gateway emits its final `usage`/`x_tensornet` (`verified: true`) chunk only after verification+settlement, and on mid-stream failure emits one SSE error event with no finish chunk and no `[DONE]` | `tensornet-node`, `tensornet-gateway` | `stream_verification_failure_after_deltas_does_not_settle`, `streaming_verification_failure_emits_error_event_without_finish_or_done`, `streaming_tampered_output_is_rejected_without_settlement`, `coordinator_chat_stream_settles_only_after_verified_completion` |
+| 45 | Streamed chunks diverge from the signed final output or are injected/reordered/oversized | engine builds final text from forwarded deltas and worker signs receipt over assembled output + final token counts; `LocalNetwork` round-trips every chunk through wire `StreamChunk` and rejects assembled != output; coordinator accumulates forwarded deltas (capped at `MAX_OUTPUT_BYTES` = 2 MiB) and requires them to equal `response.output` before `finish_for`/settlement; `IrohClient` enforces matching `request_id`, non-empty deltas, cumulative `<= MAX_OUTPUT_BYTES`, and assembled text `== response.output`; server splits oversized deltas to `<= MAX_CHUNK_BYTES` (64 KiB) and writes only chunks then one terminal frame | `tensornet-engine`, `tensornet-llama`, `tensornet-net`, `tensornet-node`, `tensornet-iroh` | `consume_sse_stream_forwards_deltas_and_usage`, `worker_stream_forwards_deltas_and_signs_receipt_over_final_output`, `streaming_large_fallback_output_is_split_into_legal_chunks`, `streaming_client_rejects_protocol_violations_and_eof`, `local_network_rejects_chunks_that_do_not_match_final_output`, `stream_mismatched_deltas_are_rejected_without_settlement` |
+| 46 | Partial output from one node is mixed with another node's retry | coordinator tracks an atomic `emitted` flag plus caller-closed state per attempt; fallback to the next candidate only while zero deltas were forwarded; once any delta reached the caller the attempt error is returned as `NoHealthyNode` (or SSE error) with no second node, no settlement | `tensornet-node`, `tensornet-gateway` | `stream_falls_back_before_any_delta_but_not_after_emitting`, `streaming_verification_failure_emits_error_event_without_finish_or_done` |
+| 47 | Consumer disconnect/cancellation wedges server tasks, leaks limiter permits, or charges credits | bounded delta channels (capacity 64) propagate backpressure; engine selects on `deltas.closed()` and drops the llama HTTP stream; `LocalNetwork` and coordinator forwarders select on caller closure and race pending service/transport futures against it (including before the first delta) and return `stream consumer disconnected`; `IrohClient` selects on sender closure; server writer selects on `connection.closed()`, drops the delta receiver (cancelling the service), closes connection, and the RAII limiter permit is held until the terminal frame write completes; coordinator checks forwarder failure and `deltas.is_closed()` before `finish_request` and skips settlement | all streaming layers | `mock_stream_stops_when_consumer_closes`, `consume_sse_stream_stops_when_consumer_closes`, `caller_disconnect_mid_stream_returns_transport_error`, `caller_disconnect_before_first_delta_cancels_pending_service`, `already_closed_caller_gets_consumer_disconnected`, `stream_consumer_disconnect_before_first_delta_cancels_and_suppresses_settlement`, `stream_consumer_disconnect_cancels_and_suppresses_settlement`, `streaming_client_cancel_stops_server_service_and_releases_permit`, `streaming_client_disconnect_cancels_generation_without_settlement` |
+| 48 | Hostile or stalled llama-server SSE/HTTP stream causes unbounded memory, hangs, or silent truncation | incremental HTTP reader caps headers (64 KiB), decoded body (16 MiB), chunk-size lines (1 KiB), checks CRLF/truncation/UTF-8; SSE parser caps line and event (1 MiB, with event data accumulated in one bounded buffer), ignores comments/unknown fields, requires `[DONE]` and `usage`, stops reading at `[DONE]`, rejects error objects, invalid JSON, and output `> 2 MiB`; engine bounds whole stream with `request_timeout`, retries once only on pre-delta transport/timeout/HTTP 5xx, and never retries after any delta emitted | `tensornet-llama::http`, `tensornet-llama::engine` | `streaming_chunked_body_splits_lines_across_reads`, `streaming_rejects_truncated_and_oversized_inputs`, `streaming_rejects_invalid_utf8_and_oversized_content_length`, `consume_sse_stream_rejects_protocol_failures`, `consume_sse_stream_enforces_output_and_event_caps`, `real_llama_streaming_matches_non_streaming_and_reference` (ignored real test) |
+| 49 | Streaming retries/overload amplify work or leave slots wedged after timeout | retry-once only before any delta on transport/HTTP 5xx/timeout; server holds limiter permit for the whole streaming attempt, returns `Overloaded` with no chunks, bounds chunk/terminal writes with `io_timeout` and service with `request_timeout`, maps timeout to terminal `GenerationFailed`; client bounds RPC with `infer_timeout`; cancellation and timeouts release permits (tested server stays healthy) | `tensornet-llama`, `tensornet-iroh` | `streaming_overload_returns_remote_error_with_no_chunks_and_releases_permit`, `streaming_server_timeout_returns_generation_failed_and_stays_healthy`, `streaming_client_rejects_protocol_violations_and_eof` |
+| 50 | Streaming silently downgraded to post-hoc replay when talking to an M4-B peer | `IrohClient::infer_stream` dials only `tensornet.infer.stream.v1`; ALPN rejection is an ordinary failed attempt (coordinator may try next candidate before any delta), never a silent non-streaming `infer`; non-streaming requests continue on `tensornet.infer.v2` | `tensornet-iroh::client`, `tensornet-node` | `old_peer_without_streaming_alpn_fails_stream_and_keeps_non_stream` |
 
-## Explicitly out of scope in M4-B (and target milestone)
+## Explicitly out of scope in M4-C (and target milestone)
 
-| Risk | Why not covered in M4-B | Target |
+| Risk | Why not covered in M4-C | Target |
 |---|---|---|
 | OS syscall sandbox / malicious llama.cpp or model exploit (memory corruption, filesystem reads) | `llama-server` runs as the same user; only process isolation, env scrub, private runtime dir, and Unix socket are in place; no seccomp/Landlock/sandbox-exec, namespaces, or cgroup/rlimit memory+CPU caps | M6 sandbox + resource limits |
 | Same-user local attacker connecting to the engine socket, reading our key file, or reading worker memory | Key files are `0600` owned by the user and sockets live in `0700` dirs (blocks other OS users); same-user processes are inside the trust boundary; keys are not passphrase-protected | M6 (dedicated service user/sandbox, TEE tiers, OS keystore) |
-| TOCTOU between model scan/verify and llama-server load; GGUF artifact provenance | Local file could change between our hash and the child's read; M4-B does not copy/lock model files and does not download/verify GGUF artifacts | M6 sandbox/provenance/artifact fetch |
+| TOCTOU between model scan/verify and llama-server load; GGUF artifact provenance | Local file could change between our hash and the child's read; M4-C does not copy/lock model files and does not download/verify GGUF artifacts | M6 sandbox/provenance/artifact fetch |
 | Deep model validation / malware / tensor-shape verification | Scanner only parses bounded GGUF metadata and hashes bytes; llama-server is the final loader; no signatures/provenance | M6 signed model manifests, allowlists, scanning |
 | Transport MITM/spoofing | Covered by iroh QUIC/TLS with endpoint id == `NodeId`; residual: relay operators can observe connection metadata (not payload), and a compromised endpoint key owns that identity until revocation exists | M6 revocation/keystore; M4-D gossip |
 | Bootstrap eclipse/censorship, manifest gossip freshness, revocation, stolen-key abuse | Clients query only configured peers; no transitive gossip, sequence numbers, revocation list, or fast expiry propagation; a stolen key can sign until expiry; process suspended past TTL fails closed until next refresh tick | M4-D gossip + revocation; M6 OS keystore |
@@ -71,17 +78,26 @@
 | Collusion / bribery of auditors; prompt/output privacy | No auditor service or beacon; public tier; workers and iroh relays see plaintext prompts/connection metadata; no TEE/crypto tiers | M6 beacon, auditor bonds, two-auditor rule, TEE/crypto tiers |
 | Actual compute verification (replay, canaries, quantized tolerance) | No activation digests or replay service; worker's llama-server `usage` token counts are trusted when signing | M5/M6 |
 | Token accounting from llama.cpp | `accepted_tokens` = child's reported `completion_tokens`; coordinator only enforces `<= max_tokens` | M5/M6 audits |
-| True token-by-token streaming verification | `StreamChunk` frames are defined and validated, but the engine API is still request/response, the transport rejects chunks as unexpected, and gateway SSE splits the final verified text into words after completion | M4-C streaming engine API |
+| Tentative streamed output visible before verification; per-token proof | M4-C streams tokens as produced and verifies the complete output at completion: content chunks received before the finish chunk (and any SSE error event) are unverified, and a failed/cancelled stream has already shown tentative text to the client. There is no per-token proof, activation replay, or canary check yet. A worker can stream arbitrary plausible-looking wrong text before completion: if it differs from the signed output the request is rejected after tentative text was displayed; if it is signed consistently it passes receipt verification because compute verification/replay is not implemented (the cryptographic receipt cannot prove the worker ran the model honestly) | M5/M6 audit replay + tolerances; clients must treat pre-finish content as tentative |
+| Aborted/cancelled streams do unpaid work | A client can consume tentative deltas and disconnect before completion; cancellation suppresses settlement, so the worker performed generation (bounded by `request_timeout`/`infer_timeout` and in-flight caps) and earns nothing. There is no partial billing or per-client abort budget | M4-D/M6 abuse controls/economics (partial settlement or abort budgets) |
+| Streaming against legacy M4-B peers / mixed-version swarms | Streaming uses a new ALPN (`tensornet.infer.stream.v1`) without changing wire v2; an M4-B peer rejects streaming connections, so `stream: true` requests fail if every fitting candidate is old (no silent downgrade); non-streaming requests still interoperate | M4-D/backwards-compatible rollout or a future capability flag |
+| Client disconnect race after final verification | Dropping the SSE stream mid-generation cancels work and suppresses settlement (forwarder error or `deltas.is_closed()`); if generation and verification already finished before the disconnect is observed, the request may be settled even though the HTTP client went away. No cancellation token is persisted across reconnects | M6 streaming session accounting |
+| SSE client feature gaps | Gateway always emits usage + `x_tensornet` on the finish chunk; client `stream_options` and `n>1` streaming are not supported, and there is no backpressure knob beyond bounded internal channels and socket buffering | M6 gateway features |
 | Worker DoS via public gateway / token-bucket rate limiting | Global/per-peer in-flight caps + timeouts + frame caps exist, but there is no token-bucket per-IP/per-key rate limit, max-connection cap, or directory request concurrency cap | M4-D/M6 abuse controls |
-| Connection pooling/latency optimization | One QUIC connection per RPC; no multiplexing/pooling, no latency benchmarks across real WAN | M4-C |
+| Connection pooling/latency optimization | One QUIC connection per RPC (non-streaming and streaming); no multiplexing/pooling and no latency benchmarks across real WAN | M4-D/M6 |
 | Persistence/crash consistency, ledger key storage | In-memory ledger; identity files are not replicated/backed up | M6 persistent ledger; operator backs up key file |
 
-## Claims we do not make in M4-B
+## Claims we do not make in M4-C
 
-- "Decentralized", "private", "trustless", "sandboxed", or "Byzantine-secure". M4-B adds a
-  real authenticated QUIC transport and signed manifest bootstrap, but it is still a
-  **public-tier local/small-swarm prototype** with in-memory credits, bootstrap-list
-  discovery, and no full compute verification/audit replay yet.
+- "Decentralized", "private", "trustless", "sandboxed", or "Byzantine-secure". M4-C adds
+  real token streaming with verification at completion, but it is still a **public-tier
+  local/small-swarm prototype** with in-memory credits, bootstrap-list discovery, and no full
+  compute verification/audit replay yet. Streaming content before the finish chunk is
+  tentative, not verified; a cryptographic receipt at completion cannot prove the worker ran
+  the model honestly.
+- Per-token verification or streaming liveness guarantees. The receipt still covers the final
+  output and token count; there is no token-level proof, no replay/canary audit yet, and no
+  WAN/scale streaming benchmark.
 - Global discovery or eclipse resistance. Clients must be configured with at least one
   bootstrap peer/ticket; there is no gossip, DHT, revocation list, or invitation system yet.
 - Prompt/connection privacy. QUIC encrypts traffic in transit and authenticates peers, but
@@ -93,5 +109,5 @@
   verified and bound into receipts; GGUF files themselves are not transferred.
 - Production-ready performance or hardening against malicious native code / malicious model
   files. Localhost QUIC tests and local tok/s measurements are not WAN/scale benchmarks.
-- Audit selection is unpredictable in M4-B: the demo seed is derived from the request id. The
+- Audit selection is unpredictable in M4-C: the demo seed is derived from the request id. The
   `AuditSelector` function is production-shaped; the seed source is not.
