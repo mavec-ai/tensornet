@@ -3,10 +3,14 @@
 //!
 //! TensorNet's Ed25519 node identity is also the iroh endpoint identity
 //! (`EndpointId` bytes == `NodeId` bytes), so QUIC/TLS authenticates the exact
-//! key that signs node manifests and inference receipts. Two ALPNs are used:
+//! key that signs node manifests and inference receipts. Three ALPNs are used:
 //!
 //! - [`ALPN_INFERENCE`] carries `tensornet-net::wire` v2 frames (request,
-//!   response, remote error) for one inference RPC per connection;
+//!   response, remote error) for one non-streaming inference RPC per
+//!   connection;
+//! - [`ALPN_INFERENCE_STREAM`] carries streaming inference wire v2 frames
+//!   (request, `StreamChunk`s, terminal response/error) for one streaming RPC
+//!   per connection;
 //! - [`ALPN_DIRECTORY`] carries [`directory::DirectoryMessage`] frames for
 //!   signed node-manifest exchange from bootstrap peers.
 //!
@@ -37,7 +41,10 @@ pub use ticket::{
     MAX_PEER_TICKET_BYTES, PEER_TICKET_PREFIX, decode_peer_ticket, encode_peer_ticket,
 };
 
-/// ALPN for inference wire v2 frames.
+/// ALPN for non-streaming inference wire v2 frames.
 pub const ALPN_INFERENCE: &[u8] = b"tensornet.infer.v2";
+/// ALPN for streaming inference wire v2 frames (`Request`, zero or more
+/// `StreamChunk`s, then one terminal `Response` or `Error`).
+pub const ALPN_INFERENCE_STREAM: &[u8] = b"tensornet.infer.stream.v1";
 /// ALPN for directory (signed manifest exchange) frames.
 pub const ALPN_DIRECTORY: &[u8] = b"tensornet.directory.v1";

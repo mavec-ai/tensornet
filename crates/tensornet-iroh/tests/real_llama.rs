@@ -128,7 +128,10 @@ async fn real_llama_inference_over_iroh_quic() {
     assert_eq!(first.completion_tokens, 8);
     assert_eq!(first.node, identity.node_id());
     assert_eq!(first.receipt.signer, identity.node_id());
-    let second = coordinator.chat(request).await.expect("second chat");
+    let second = coordinator
+        .chat(request.clone())
+        .await
+        .expect("second chat");
     assert_eq!(first.output, second.output, "greedy output must be stable");
     assert_eq!(
         coordinator
@@ -136,6 +139,39 @@ async fn real_llama_inference_over_iroh_quic() {
             .expect("worker balance")
             .earned,
         2 * first.cost
+    );
+
+    // Streaming chat over iroh: real llama-server deltas, verified at
+    // completion, matching the non-streaming output and settling the same.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+    let collect = tokio::spawn(async move {
+        let mut deltas = Vec::new();
+        while let Some(delta) = rx.recv().await {
+            deltas.push(delta);
+        }
+        deltas
+    });
+    let streamed = coordinator
+        .chat_stream(request, tx)
+        .await
+        .expect("streaming chat");
+    let deltas = collect.await.expect("collect deltas");
+    assert!(
+        deltas.len() > 1,
+        "expected multiple token deltas over iroh, got {deltas:?}"
+    );
+    assert_eq!(deltas.concat(), streamed.output);
+    assert_eq!(streamed.output, first.output);
+    assert_eq!(streamed.completion_tokens, 8);
+    assert_eq!(streamed.node, identity.node_id());
+    assert_eq!(streamed.receipt.signer, identity.node_id());
+    eprintln!("streamed {} deltas over iroh: {deltas:?}", deltas.len());
+    assert_eq!(
+        coordinator
+            .balance(identity.node_id())
+            .expect("worker balance")
+            .earned,
+        3 * first.cost
     );
 
     drop(coordinator);

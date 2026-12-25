@@ -2,21 +2,23 @@
 
 use std::sync::Arc;
 
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tensornet_core::NodeId;
 use tensornet_net::{
-    ManifestSource, NetError, NodeService, RemoteError, RemoteErrorCode, SignedNodeManifest,
-    WireBody, WireFrame, read_frame, unix_ms_now, write_frame,
+    MAX_CHUNK_BYTES, ManifestSource, NetError, NodeService, RemoteError, RemoteErrorCode,
+    STREAM_CHANNEL_CAPACITY, SignedNodeManifest, StreamChunk, WireBody, WireFrame, read_frame,
+    split_text_chunks, unix_ms_now, write_frame,
 };
+use tokio::sync::mpsc;
 
 use crate::directory::{
     DirectoryMessage, MAX_MANIFESTS_PER_RESPONSE, read_directory_frame, write_directory_frame,
 };
 use crate::endpoint::{IrohServerConfig, bind_endpoint};
 use crate::limiter::Limiter;
-use crate::{ALPN_DIRECTORY, ALPN_INFERENCE, IrohError};
+use crate::{ALPN_DIRECTORY, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, IrohError};
 
 const APP_CLOSE_PROTOCOL_ERROR: u32 = 1;
 const APP_CLOSE_IO_TIMEOUT: u32 = 2;
@@ -153,6 +155,148 @@ impl NodeState {
         self.finish_connection(&connection).await;
     }
 
+    async fn write_stream_terminal(
+        &self,
+        connection: &Connection,
+        mut send: SendStream,
+        response: &WireFrame,
+    ) -> bool {
+        if !matches!(
+            tokio::time::timeout(self.config.io_timeout, write_frame(&mut send, response)).await,
+            Ok(Ok(()))
+        ) {
+            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"write failed");
+            return false;
+        }
+        if send.finish().is_err() {
+            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"finish failed");
+            return false;
+        }
+        true
+    }
+
+    async fn handle_infer_stream(&self, connection: Connection) {
+        let remote_node = NodeId::new(*connection.remote_id().as_bytes());
+        let (send, mut recv) =
+            match tokio::time::timeout(self.config.io_timeout, connection.accept_bi()).await {
+                Ok(Ok(streams)) => streams,
+                Ok(Err(_)) => {
+                    connection.close(0u32.into(), b"done");
+                    return;
+                }
+                Err(_) => {
+                    connection.close(APP_CLOSE_IO_TIMEOUT.into(), b"io timeout");
+                    return;
+                }
+            };
+        let frame = match tokio::time::timeout(self.config.io_timeout, read_frame(&mut recv)).await
+        {
+            Ok(Ok(Some(frame))) => frame,
+            _ => {
+                connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"protocol error");
+                return;
+            }
+        };
+        let request = match frame.body {
+            WireBody::Request(request) => request,
+            _ => {
+                let response = WireFrame::new(WireBody::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::InvalidRequest,
+                    "expected an inference request frame",
+                )));
+                if self
+                    .write_stream_terminal(&connection, send, &response)
+                    .await
+                {
+                    self.finish_connection(&connection).await;
+                }
+                return;
+            }
+        };
+        let request_id = request.request_id.clone();
+        let Some(permit) = self.limiter.try_acquire(remote_node) else {
+            let response = WireFrame::new(WireBody::Error(RemoteError::new(
+                Some(request_id),
+                RemoteErrorCode::Overloaded,
+                "too many in-flight requests",
+            )));
+            if self
+                .write_stream_terminal(&connection, send, &response)
+                .await
+            {
+                self.finish_connection(&connection).await;
+            }
+            return;
+        };
+
+        let (delta_tx, mut delta_rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+        let write_request_id = request_id.clone();
+        let io_timeout = self.config.io_timeout;
+        let writer_connection = connection.clone();
+        let writer = tokio::spawn(async move {
+            let mut send = send;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = writer_connection.closed() => return None,
+                    delta = delta_rx.recv() => delta,
+                };
+                let Some(delta) = next else {
+                    break;
+                };
+                if delta.is_empty() {
+                    continue;
+                }
+                for piece in split_text_chunks(&delta, MAX_CHUNK_BYTES) {
+                    let chunk = WireFrame::new(WireBody::StreamChunk(StreamChunk {
+                        request_id: write_request_id.clone(),
+                        delta: piece.to_owned(),
+                    }));
+                    if !matches!(
+                        tokio::time::timeout(io_timeout, write_frame(&mut send, &chunk)).await,
+                        Ok(Ok(()))
+                    ) {
+                        return None;
+                    }
+                }
+            }
+            Some(send)
+        });
+        let outcome = tokio::time::timeout(
+            self.config.request_timeout,
+            self.service.infer_stream(request, delta_tx),
+        )
+        .await;
+        let Some(send) = writer.await.ok().flatten() else {
+            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"stream write failed");
+            return;
+        };
+        let terminal = match outcome {
+            Ok(Ok(response)) => WireFrame::new(WireBody::Response(Box::new(response))),
+            Ok(Err(NetError::Handler(message))) => WireFrame::new(WireBody::Error(
+                RemoteError::new(Some(request_id), RemoteErrorCode::HandlerFailed, message),
+            )),
+            Ok(Err(other)) => WireFrame::new(WireBody::Error(RemoteError::new(
+                Some(request_id),
+                RemoteErrorCode::Internal,
+                other.to_string(),
+            ))),
+            Err(_) => WireFrame::new(WireBody::Error(RemoteError::new(
+                Some(request_id),
+                RemoteErrorCode::GenerationFailed,
+                "inference request timed out",
+            ))),
+        };
+        let written = self
+            .write_stream_terminal(&connection, send, &terminal)
+            .await;
+        drop(permit);
+        if written {
+            self.finish_connection(&connection).await;
+        }
+    }
+
     async fn handle_directory(&self, connection: Connection) {
         let (mut send, mut recv) =
             match tokio::time::timeout(self.config.io_timeout, connection.accept_bi()).await {
@@ -244,6 +388,23 @@ impl ProtocolHandler for InferHandler {
     }
 }
 
+struct StreamInferHandler {
+    state: Arc<NodeState>,
+}
+
+impl std::fmt::Debug for StreamInferHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamInferHandler")
+    }
+}
+
+impl ProtocolHandler for StreamInferHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        self.state.handle_infer_stream(connection).await;
+        Ok(())
+    }
+}
+
 struct DirectoryHandler {
     state: Arc<NodeState>,
 }
@@ -324,6 +485,12 @@ impl IrohNode {
             .accept(
                 ALPN_INFERENCE,
                 InferHandler {
+                    state: Arc::clone(&state),
+                },
+            )
+            .accept(
+                ALPN_INFERENCE_STREAM,
+                StreamInferHandler {
                     state: Arc::clone(&state),
                 },
             )

@@ -6,7 +6,7 @@ use std::time::Duration;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, RelayMode, SecretKey};
 
-use crate::{ALPN_DIRECTORY, ALPN_INFERENCE, IrohError};
+use crate::{ALPN_DIRECTORY, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, IrohError};
 
 /// Default timeout for a single QUIC connect attempt.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -189,7 +189,11 @@ pub(crate) async fn bind_endpoint(
     };
     let mut builder = builder
         .secret_key(secret_key)
-        .alpns(vec![ALPN_INFERENCE.to_vec(), ALPN_DIRECTORY.to_vec()])
+        .alpns(vec![
+            ALPN_INFERENCE.to_vec(),
+            ALPN_INFERENCE_STREAM.to_vec(),
+            ALPN_DIRECTORY.to_vec(),
+        ])
         .relay_mode(options.relay_mode.clone());
     if let Some(bind_addr) = options.bind_addr {
         builder = builder

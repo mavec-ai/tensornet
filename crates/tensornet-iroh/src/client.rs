@@ -9,15 +9,15 @@ use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tensornet_core::NodeId;
 use tensornet_net::{
-    Directory, InferRequest, InferResponse, NetError, NodeTransport, SignedNodeManifest, WireBody,
-    WireError, WireFrame, read_frame, unix_ms_now, write_frame,
+    DeltaSender, Directory, InferRequest, InferResponse, MAX_OUTPUT_BYTES, NetError, NodeTransport,
+    SignedNodeManifest, WireBody, WireError, WireFrame, read_frame, unix_ms_now, write_frame,
 };
 
 use crate::directory::{
     DirectoryMessage, MAX_MANIFESTS_PER_RESPONSE, read_directory_frame, write_directory_frame,
 };
 use crate::endpoint::{IrohClientConfig, bind_endpoint};
-use crate::{ALPN_DIRECTORY, ALPN_INFERENCE, IrohError};
+use crate::{ALPN_DIRECTORY, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, IrohError};
 
 /// An iroh-backed directory and inference transport for a TensorNet coordinator.
 ///
@@ -328,6 +328,112 @@ impl NodeTransport for IrohClient {
                 )),
             }
         };
+        let outcome = tokio::time::timeout(self.config.infer_timeout, work).await;
+        connection.close(0u32.into(), b"done");
+        match outcome {
+            Ok(result) => result,
+            Err(_) => Err(NetError::Transport(format!(
+                "inference request timed out after {:?}",
+                self.config.infer_timeout
+            ))),
+        }
+    }
+
+    async fn infer_stream(
+        &self,
+        node: NodeId,
+        request: InferRequest,
+        deltas: DeltaSender,
+    ) -> Result<InferResponse, NetError> {
+        let endpoint_id = endpoint_id_of(node)?;
+        let addr = lock_peers(&self.peers)
+            .get(&node)
+            .cloned()
+            .unwrap_or_else(|| EndpointAddr::new(endpoint_id));
+        let request_id = request.request_id.clone();
+        let frame = WireFrame::new(WireBody::Request(request));
+        frame.validate().map_err(NetError::Wire)?;
+
+        let connection = self
+            .connect_peer(&addr, ALPN_INFERENCE_STREAM)
+            .await
+            .map_err(map_iroh_to_net)?;
+        let work =
+            async {
+                let (mut send, mut recv) = connection.open_bi().await.map_err(|err| {
+                    NetError::Transport(format!("open streaming inference stream failed: {err}"))
+                })?;
+                write_frame(&mut send, &frame)
+                    .await
+                    .map_err(map_wire_io_to_net)?;
+                send.finish().map_err(|err| {
+                    NetError::Transport(format!("finish streaming inference stream failed: {err}"))
+                })?;
+                let mut assembled = String::new();
+                loop {
+                    let next_frame = tokio::select! {
+                        biased;
+                        () = deltas.closed() => {
+                            return Err(NetError::Transport(
+                                "stream consumer disconnected".to_owned(),
+                            ));
+                        }
+                        frame = read_frame(&mut recv) => frame.map_err(map_wire_io_to_net)?,
+                    };
+                    let Some(next_frame) = next_frame else {
+                        return Err(NetError::Transport(
+                            "connection closed before streamed inference completed".to_owned(),
+                        ));
+                    };
+                    match next_frame.body {
+                        WireBody::StreamChunk(chunk) => {
+                            if chunk.request_id != request_id {
+                                return Err(NetError::Transport(
+                                    "stream chunk request id mismatch".to_owned(),
+                                ));
+                            }
+                            if chunk.delta.is_empty() {
+                                return Err(NetError::Transport(
+                                    "empty stream chunk delta".to_owned(),
+                                ));
+                            }
+                            let total = assembled.len().checked_add(chunk.delta.len()).ok_or_else(
+                                || NetError::Transport("streamed output size overflow".to_owned()),
+                            )?;
+                            if total > MAX_OUTPUT_BYTES {
+                                return Err(NetError::Transport(format!(
+                                    "streamed output exceeds {MAX_OUTPUT_BYTES} bytes"
+                                )));
+                            }
+                            assembled.push_str(&chunk.delta);
+                            if deltas.send(chunk.delta).await.is_err() {
+                                return Err(NetError::Transport(
+                                    "stream consumer disconnected".to_owned(),
+                                ));
+                            }
+                        }
+                        WireBody::Response(response) => {
+                            if response.request_id != request_id {
+                                return Err(NetError::Transport(
+                                    "inference response request id mismatch".to_owned(),
+                                ));
+                            }
+                            if assembled != response.output {
+                                return Err(NetError::Transport(
+                                    "streamed chunks do not match final output".to_owned(),
+                                ));
+                            }
+                            return Ok(*response);
+                        }
+                        WireBody::Error(remote) => return Err(NetError::Remote(remote)),
+                        WireBody::Request(_) => {
+                            return Err(NetError::Transport(
+                                "unexpected frame in streaming inference response".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            };
         let outcome = tokio::time::timeout(self.config.infer_timeout, work).await;
         connection.close(0u32.into(), b"done");
         match outcome {
