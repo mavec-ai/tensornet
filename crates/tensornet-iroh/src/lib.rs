@@ -25,15 +25,25 @@
 //! as a TensorNet node; servers must use the same secret seed as the identity
 //! whose manifest they serve (validated at [`IrohNode::start`]).
 
+mod abuse;
 mod client;
 pub mod directory;
 mod endpoint;
 mod error;
 mod limiter;
 pub mod mesh;
+mod metrics;
 mod server;
 mod ticket;
 
+pub use abuse::{
+    AbuseConfig, DEFAULT_ABORT_BUDGET, DEFAULT_DIRECTORY_RATE, DEFAULT_INFERENCE_RATE,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP, DEFAULT_MAX_CONNECTIONS_PER_KEY,
+    DEFAULT_MAX_DIRECTORY_IN_FLIGHT, DEFAULT_MAX_DIRECTORY_PER_IP, DEFAULT_MAX_DIRECTORY_PER_PEER,
+    DEFAULT_MAX_IN_FLIGHT_PER_IP, DEFAULT_MAX_MESH_AUTH_IN_FLIGHT, DEFAULT_MAX_MESH_AUTH_PER_IP,
+    DEFAULT_MAX_MESH_AUTH_PER_PEER, DEFAULT_MAX_TRACKED_RATE_KEYS, DEFAULT_MESH_AUTH_RATE,
+    RateLimitConfig, TokenBucketConfig,
+};
 pub use client::{IrohClient, MeshClientConfig};
 
 pub use endpoint::{
@@ -45,6 +55,7 @@ pub use endpoint::{
 pub use error::IrohError;
 pub use iroh::{EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey};
 pub use mesh::MeshCacheHandle;
+pub use metrics::ServerMetricsSnapshot;
 pub use server::{IrohNode, MeshServerConfig};
 pub use ticket::{
     MAX_MESH_INVITE_TOKEN_BYTES, MAX_MESH_REVOKE_TOKEN_BYTES, MAX_PEER_TICKET_BYTES,

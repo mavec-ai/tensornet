@@ -11,8 +11,8 @@ use tensornet_core::{ChatMessage, DeviceKind, DeviceProfile};
 use tensornet_crypto::Identity;
 use tensornet_engine::Engine;
 use tensornet_iroh::{
-    EndpointOptions, IrohClient, IrohClientConfig, IrohNode, IrohServerConfig, MeshClientConfig,
-    MeshServerConfig, RelayMode, SecretKey,
+    AbuseConfig, EndpointOptions, IrohClient, IrohClientConfig, IrohNode, IrohServerConfig,
+    MeshClientConfig, MeshServerConfig, RelayMode, SecretKey,
 };
 use tensornet_ledger::Ledger;
 use tensornet_llama::{LlamaConfig, LlamaServerEngine};
@@ -79,6 +79,7 @@ async fn real_llama_inference_over_iroh_quic() {
         close_grace: Duration::from_secs(1),
         max_in_flight_requests: 2,
         max_in_flight_per_peer: 1,
+        abuse: AbuseConfig::default(),
     };
     let node = IrohNode::start(
         SecretKey::from_bytes(&seed),
@@ -219,6 +220,7 @@ async fn real_llama_inference_over_mesh_quic() {
         close_grace: Duration::from_secs(1),
         max_in_flight_requests: 2,
         max_in_flight_per_peer: 1,
+        abuse: AbuseConfig::default(),
     };
     let authority = Identity::from_seed([80u8; 32]);
     let now = unix_ms_now().expect("clock");

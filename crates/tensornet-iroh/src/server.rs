@@ -1,31 +1,39 @@
 //! iroh server node: serves signed node manifests and inference over QUIC.
 
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use iroh::endpoint::{Connection, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use tensornet_core::{NodeId, RequestId};
 use tensornet_net::{
-    DirectoryCache, DirectoryView, MAX_CHUNK_BYTES, MAX_DIRECTORY_REVOCATIONS, ManifestSource,
-    MeshDelegation, MeshDirectoryCache, MeshMember, NetError, NodeService, ObserveOutcome,
-    RemoteError, RemoteErrorCode, STREAM_CHANNEL_CAPACITY, SignedMeshInvite, SignedMeshRevocation,
-    SignedNodeManifest, SignedRevocation, StreamChunk, WireBody, WireFrame,
-    canonicalize_mesh_revocations, read_frame, split_text_chunks, unix_ms_now, write_frame,
+    DirectoryCache, DirectoryView, InferRequest, InferResponse, MAX_CHUNK_BYTES,
+    MAX_DIRECTORY_REVOCATIONS, ManifestSource, MeshDelegation, MeshDirectoryCache, MeshMember,
+    NetError, NodeService, ObserveOutcome, RemoteError, RemoteErrorCode, STREAM_CHANNEL_CAPACITY,
+    SignedMeshInvite, SignedMeshRevocation, SignedNodeManifest, SignedRevocation, StreamChunk,
+    WireBody, WireFrame, canonicalize_mesh_revocations, read_frame, split_text_chunks, unix_ms_now,
+    write_frame,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
+use crate::abuse::{
+    AbortBudget, AbortReservation, ConnectionDenial, ConnectionLimiter, ConnectionPermit,
+    RateLimiter, normalize_ip,
+};
 use crate::directory::{
     DirectoryMessage, DirectoryMessageV2, MAX_MANIFESTS_PER_RESPONSE, encode_directory_frame,
     encode_directory_v2_frame, pack_directory_view, read_directory_frame, read_directory_v2_frame,
     write_directory_frame, write_directory_v2_frame,
 };
 use crate::endpoint::{IrohServerConfig, MESH_ALPNS, bind_endpoint, bind_endpoint_with_alpns};
-use crate::limiter::Limiter;
+use crate::limiter::{Limiter, Permit};
 use crate::mesh::{
     MeshAuth, MeshCacheHandle, MeshDirectoryMessage, MeshSyncRequest, encode_mesh_directory_frame,
     pack_mesh_view, read_mesh_auth_frame, read_mesh_directory_frame, write_mesh_directory_frame,
 };
+use crate::metrics::{ActiveGauges, ServerMetrics, ServerMetricsSnapshot, bump};
 use crate::{
     ALPN_DIRECTORY, ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH,
     ALPN_INFERENCE_STREAM, ALPN_INFERENCE_STREAM_MESH, IrohError,
@@ -33,8 +41,15 @@ use crate::{
 
 const APP_CLOSE_PROTOCOL_ERROR: u32 = 1;
 const APP_CLOSE_IO_TIMEOUT: u32 = 2;
+const APP_CLOSE_OVERLOADED: u32 = 3;
+const APP_CLOSE_RATE_LIMITED: u32 = 4;
 const MESH_ADMISSION_DENIED: &str = "mesh admission denied";
 const MESH_MEMBERSHIP_INVALID: &str = "mesh membership is revoked or expired";
+const DIRECTORY_RATE_LIMITED: &str = "directory rate limit exceeded";
+const DIRECTORY_OVERLOADED: &str = "too many in-flight directory requests";
+const INFERENCE_RATE_LIMITED: &str = "inference rate limit exceeded";
+const ABORT_BUDGET_EXHAUSTED: &str = "inference abort budget exhausted";
+const INFERENCE_OVERLOADED: &str = "too many in-flight requests";
 
 /// Configuration for a private-mesh server node.
 #[derive(Clone, Debug)]
@@ -85,14 +100,109 @@ impl MeshNodeState {
     }
 }
 
+struct AbuseState {
+    connections: Arc<ConnectionLimiter>,
+    inference_limiter: Arc<Limiter>,
+    directory_limiter: Arc<Limiter>,
+    mesh_auth_limiter: Arc<Limiter>,
+    directory_rate: Arc<RateLimiter>,
+    mesh_auth_rate: Arc<RateLimiter>,
+    inference_rate: Arc<RateLimiter>,
+    abort_budget: Arc<AbortBudget>,
+    metrics: Arc<ServerMetrics>,
+}
+
+impl AbuseState {
+    fn new(config: &IrohServerConfig) -> Result<Self, IrohError> {
+        let abuse = &config.abuse;
+        let max_keys = abuse.max_tracked_rate_keys;
+        Ok(Self {
+            connections: Arc::new(ConnectionLimiter::new(
+                abuse.max_connections,
+                abuse.max_connections_per_ip,
+                abuse.max_connections_per_key,
+            )?),
+            inference_limiter: Arc::new(Limiter::new(
+                config.max_in_flight_requests,
+                config.max_in_flight_per_peer,
+                abuse.max_in_flight_per_ip,
+            )?),
+            directory_limiter: Arc::new(Limiter::new(
+                abuse.max_directory_in_flight,
+                abuse.max_directory_per_peer,
+                abuse.max_directory_per_ip,
+            )?),
+            mesh_auth_limiter: Arc::new(Limiter::new(
+                abuse.max_mesh_auth_in_flight,
+                abuse.max_mesh_auth_per_peer,
+                abuse.max_mesh_auth_per_ip,
+            )?),
+            directory_rate: Arc::new(RateLimiter::new(abuse.directory_rate, max_keys)?),
+            mesh_auth_rate: Arc::new(RateLimiter::new(abuse.mesh_auth_rate, max_keys)?),
+            inference_rate: Arc::new(RateLimiter::new(abuse.inference_rate, max_keys)?),
+            abort_budget: Arc::new(AbortBudget::new(abuse.abort_budget, max_keys)?),
+            metrics: Arc::new(ServerMetrics::new()),
+        })
+    }
+
+    fn snapshot(&self) -> ServerMetricsSnapshot {
+        self.metrics.snapshot(ActiveGauges {
+            connections: self.connections.in_use(),
+            directory: self.directory_limiter.in_use(),
+            mesh_auth: self.mesh_auth_limiter.in_use(),
+            inference: self.inference_limiter.in_use(),
+        })
+    }
+}
+
+fn remote_node_id(connection: &Connection) -> NodeId {
+    NodeId::new(*connection.remote_id().as_bytes())
+}
+
+/// Extracts the observed peer IP from open direct paths, preferring the
+/// selected path; relay-only connections return `None`.
+fn connection_ip(connection: &Connection) -> Option<IpAddr> {
+    let paths = connection.paths();
+    let mut fallback = None;
+    for path in paths.iter() {
+        if let TransportAddr::Ip(addr) = path.remote_addr() {
+            let normalized = normalize_ip(addr.ip());
+            if path.is_selected() {
+                return Some(normalized);
+            }
+            if fallback.is_none() {
+                fallback = Some(normalized);
+            }
+        }
+    }
+    fallback
+}
+
+fn overload_error(message: &'static str) -> RemoteError {
+    RemoteError::new(None, RemoteErrorCode::Overloaded, message)
+}
+
 struct NodeState {
     node_id: NodeId,
     service: Arc<dyn NodeService>,
     manifests: Arc<dyn ManifestSource>,
     directory: Mutex<DirectoryCache>,
     mesh: Option<Arc<MeshNodeState>>,
-    limiter: Arc<Limiter>,
+    abuse: AbuseState,
     config: IrohServerConfig,
+}
+
+enum InferOutcome {
+    ClientClosed,
+    TimedOut,
+    Service(Box<Result<InferResponse, NetError>>),
+}
+
+enum StreamRace {
+    ClientClosed,
+    WriterFailed,
+    TimedOut,
+    ServiceDone(Box<Result<InferResponse, NetError>>),
 }
 
 /// Validates that a manifest source output is safe to serve: bounded count,
@@ -312,6 +422,175 @@ impl NodeState {
         }
     }
 
+    fn metrics(&self) -> ServerMetricsSnapshot {
+        self.abuse.snapshot()
+    }
+
+    fn admit_connection(
+        &self,
+        connection: &Connection,
+        remote_node: NodeId,
+        client_ip: Option<IpAddr>,
+    ) -> Option<ConnectionPermit> {
+        match self.abuse.connections.try_acquire(client_ip, remote_node) {
+            Ok(permit) => {
+                bump(&self.abuse.metrics.connections_accepted_total);
+                Some(permit)
+            }
+            Err(denial) => {
+                let counter = match denial {
+                    ConnectionDenial::Global => {
+                        &self.abuse.metrics.connections_rejected_global_total
+                    }
+                    ConnectionDenial::PerIp => {
+                        &self.abuse.metrics.connections_rejected_per_ip_total
+                    }
+                    ConnectionDenial::PerKey => {
+                        &self.abuse.metrics.connections_rejected_per_key_total
+                    }
+                };
+                bump(counter);
+                connection.close(APP_CLOSE_OVERLOADED.into(), b"connection limit");
+                None
+            }
+        }
+    }
+
+    fn begin_mesh_auth(
+        &self,
+        connection: &Connection,
+        remote_node: NodeId,
+        client_ip: Option<IpAddr>,
+    ) -> Option<Permit> {
+        bump(&self.abuse.metrics.mesh_auth_attempts_total);
+        let permit = match self
+            .abuse
+            .mesh_auth_limiter
+            .try_acquire(remote_node, client_ip)
+        {
+            Some(permit) => permit,
+            None => {
+                bump(&self.abuse.metrics.mesh_auth_overloaded_total);
+                connection.close(APP_CLOSE_OVERLOADED.into(), b"mesh auth overloaded");
+                return None;
+            }
+        };
+        if self
+            .abuse
+            .mesh_auth_rate
+            .try_acquire(client_ip, remote_node, Instant::now())
+            .is_err()
+        {
+            drop(permit);
+            bump(&self.abuse.metrics.mesh_auth_rate_limited_total);
+            connection.close(APP_CLOSE_RATE_LIMITED.into(), b"mesh auth rate limit");
+            return None;
+        }
+        Some(permit)
+    }
+
+    fn begin_directory(
+        &self,
+        client_ip: Option<IpAddr>,
+        key: NodeId,
+    ) -> Result<Permit, &'static str> {
+        let permit = match self.abuse.directory_limiter.try_acquire(key, client_ip) {
+            Some(permit) => permit,
+            None => {
+                bump(&self.abuse.metrics.directory_overloaded_total);
+                return Err(DIRECTORY_OVERLOADED);
+            }
+        };
+        if self
+            .abuse
+            .directory_rate
+            .try_acquire(client_ip, key, Instant::now())
+            .is_err()
+        {
+            drop(permit);
+            bump(&self.abuse.metrics.directory_rate_limited_total);
+            return Err(DIRECTORY_RATE_LIMITED);
+        }
+        bump(&self.abuse.metrics.directory_started_total);
+        Ok(permit)
+    }
+
+    fn begin_inference(
+        &self,
+        client_ip: Option<IpAddr>,
+        key: NodeId,
+    ) -> Result<(Permit, AbortReservation), &'static str> {
+        let permit = match self.abuse.inference_limiter.try_acquire(key, client_ip) {
+            Some(permit) => permit,
+            None => {
+                bump(&self.abuse.metrics.inference_overloaded_total);
+                return Err(INFERENCE_OVERLOADED);
+            }
+        };
+        let reservation = match self
+            .abuse
+            .abort_budget
+            .try_reserve(client_ip, key, Instant::now())
+        {
+            Ok(reservation) => reservation,
+            Err(_) => {
+                drop(permit);
+                bump(&self.abuse.metrics.inference_abort_budget_rejected_total);
+                return Err(ABORT_BUDGET_EXHAUSTED);
+            }
+        };
+        if self
+            .abuse
+            .inference_rate
+            .try_acquire(client_ip, key, Instant::now())
+            .is_err()
+        {
+            drop(reservation);
+            drop(permit);
+            bump(&self.abuse.metrics.inference_rate_limited_total);
+            return Err(INFERENCE_RATE_LIMITED);
+        }
+        bump(&self.abuse.metrics.inference_started_total);
+        Ok((permit, reservation))
+    }
+
+    async fn write_terminal(
+        &self,
+        connection: &Connection,
+        mut send: SendStream,
+        response: &WireFrame,
+    ) -> bool {
+        if !matches!(
+            tokio::time::timeout(self.config.io_timeout, write_frame(&mut send, response)).await,
+            Ok(Ok(()))
+        ) {
+            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"write failed");
+            return false;
+        }
+        if send.finish().is_err() {
+            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"finish failed");
+            return false;
+        }
+        true
+    }
+
+    async fn run_infer_cancellable(
+        &self,
+        connection: &Connection,
+        request: InferRequest,
+    ) -> InferOutcome {
+        let mut service = std::pin::pin!(self.service.infer(request));
+        let deadline = tokio::time::Instant::now() + self.config.request_timeout;
+        tokio::select! {
+            biased;
+            _ = connection.closed() => InferOutcome::ClientClosed,
+            result = tokio::time::timeout_at(deadline, &mut service) => match result {
+                Ok(service_result) => InferOutcome::Service(Box::new(service_result)),
+                Err(_) => InferOutcome::TimedOut,
+            },
+        }
+    }
+
     fn denial_error(&self, request_id: RequestId, message: &'static str) -> WireFrame {
         WireFrame::new(WireBody::Error(RemoteError::new(
             Some(request_id),
@@ -352,10 +631,50 @@ impl NodeState {
         Ok(Some(invitee))
     }
 
-    async fn mesh_directory_response(
+    fn mesh_directory_admission(
         &self,
         remote_node: NodeId,
+        request: &MeshSyncRequest,
+    ) -> Result<NodeId, RemoteError> {
+        let Some(mesh) = self.mesh.as_ref() else {
+            return Err(RemoteError::new(
+                None,
+                RemoteErrorCode::Internal,
+                "mesh mode is not configured",
+            ));
+        };
+        let now = match unix_ms_now() {
+            Ok(now) => now,
+            Err(err) => {
+                return Err(RemoteError::new(
+                    None,
+                    RemoteErrorCode::Internal,
+                    format!("clock error: {err}"),
+                ));
+            }
+        };
+        if !mesh.own_membership_valid_at(self.node_id, now) {
+            return Err(RemoteError::new(
+                None,
+                RemoteErrorCode::HandlerFailed,
+                MESH_MEMBERSHIP_INVALID,
+            ));
+        }
+        if request.offers.mesh_id != mesh.invite.mesh_id() {
+            return Err(RemoteError::new(
+                None,
+                RemoteErrorCode::InvalidRequest,
+                "mesh id mismatch",
+            ));
+        }
+        mesh.admit_delegation(&request.delegation, remote_node, now)
+            .map_err(|message| RemoteError::new(None, RemoteErrorCode::HandlerFailed, message))
+    }
+
+    async fn mesh_directory_response_after_admission(
+        &self,
         request: MeshSyncRequest,
+        caller_invitee: NodeId,
     ) -> MeshDirectoryMessage {
         let Some(mesh) = self.mesh.clone() else {
             return MeshDirectoryMessage::Error(RemoteError::new(
@@ -374,30 +693,6 @@ impl NodeState {
                 ));
             }
         };
-        if !mesh.own_membership_valid_at(self.node_id, now) {
-            return MeshDirectoryMessage::Error(RemoteError::new(
-                None,
-                RemoteErrorCode::HandlerFailed,
-                MESH_MEMBERSHIP_INVALID,
-            ));
-        }
-        if request.offers.mesh_id != mesh.invite.mesh_id() {
-            return MeshDirectoryMessage::Error(RemoteError::new(
-                None,
-                RemoteErrorCode::InvalidRequest,
-                "mesh id mismatch",
-            ));
-        }
-        let caller_invitee = match mesh.admit_delegation(&request.delegation, remote_node, now) {
-            Ok(invitee) => invitee,
-            Err(message) => {
-                return MeshDirectoryMessage::Error(RemoteError::new(
-                    None,
-                    RemoteErrorCode::HandlerFailed,
-                    message,
-                ));
-            }
-        };
         let merge = mesh.with_cache(|cache| cache.merge_view(request.offers, now));
         let Ok(outcome) = merge else {
             return MeshDirectoryMessage::Error(RemoteError::new(
@@ -412,6 +707,7 @@ impl NodeState {
                 cache.is_revoked(caller_invitee, request.delegation.invite.nonce())
             });
         if caller_revoked {
+            bump(&self.abuse.metrics.mesh_auth_denied_total);
             return MeshDirectoryMessage::Error(RemoteError::new(
                 None,
                 RemoteErrorCode::HandlerFailed,
@@ -431,6 +727,7 @@ impl NodeState {
         if outcome.revokes_member(self.node_id, mesh.invite.nonce())
             || !mesh.own_membership_valid_at(self.node_id, now)
         {
+            bump(&self.abuse.metrics.mesh_auth_denied_total);
             return MeshDirectoryMessage::Error(RemoteError::new(
                 None,
                 RemoteErrorCode::HandlerFailed,
@@ -467,6 +764,7 @@ impl NodeState {
                     format!("own mesh member unavailable: {err}"),
                 ))
             } else {
+                bump(&self.abuse.metrics.mesh_auth_denied_total);
                 MeshDirectoryMessage::Error(RemoteError::new(
                     None,
                     RemoteErrorCode::HandlerFailed,
@@ -484,6 +782,7 @@ impl NodeState {
             (cache.directory_view_at(now), own_valid, own_active)
         });
         if !own_valid {
+            bump(&self.abuse.metrics.mesh_auth_denied_total);
             return MeshDirectoryMessage::Error(RemoteError::new(
                 None,
                 RemoteErrorCode::HandlerFailed,
@@ -525,7 +824,16 @@ impl NodeState {
     }
 
     async fn handle_mesh_directory(&self, connection: Connection) {
-        let remote_node = NodeId::new(*connection.remote_id().as_bytes());
+        let remote_node = remote_node_id(&connection);
+        let client_ip = connection_ip(&connection);
+        let Some(_connection_permit) = self.admit_connection(&connection, remote_node, client_ip)
+        else {
+            return;
+        };
+        let mesh_auth_permit = match self.begin_mesh_auth(&connection, remote_node, client_ip) {
+            Some(permit) => permit,
+            None => return,
+        };
         let (mut send, mut recv) =
             match tokio::time::timeout(self.config.io_timeout, connection.accept_bi()).await {
                 Ok(Ok(streams)) => streams,
@@ -556,13 +864,37 @@ impl NodeState {
         };
         let response = match message {
             MeshDirectoryMessage::SyncRequest(request) => {
-                self.mesh_directory_response(remote_node, request).await
+                match self.mesh_directory_admission(remote_node, &request) {
+                    Ok(invitee) => {
+                        drop(mesh_auth_permit);
+                        match self.begin_directory(client_ip, invitee) {
+                            Ok(permit) => {
+                                let response = self
+                                    .mesh_directory_response_after_admission(request, invitee)
+                                    .await;
+                                drop(permit);
+                                response
+                            }
+                            Err(message) => MeshDirectoryMessage::Error(overload_error(message)),
+                        }
+                    }
+                    Err(remote) => {
+                        if remote.code == RemoteErrorCode::HandlerFailed {
+                            bump(&self.abuse.metrics.mesh_auth_denied_total);
+                        }
+                        drop(mesh_auth_permit);
+                        MeshDirectoryMessage::Error(remote)
+                    }
+                }
             }
-            _ => MeshDirectoryMessage::Error(RemoteError::new(
-                None,
-                RemoteErrorCode::InvalidRequest,
-                "expected a mesh directory sync request",
-            )),
+            _ => {
+                drop(mesh_auth_permit);
+                MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::InvalidRequest,
+                    "expected a mesh directory sync request",
+                ))
+            }
         };
         if !matches!(
             tokio::time::timeout(
@@ -583,143 +915,20 @@ impl NodeState {
     }
 
     async fn handle_infer(&self, connection: Connection) {
-        let remote_node = NodeId::new(*connection.remote_id().as_bytes());
-        let (mut send, mut recv) =
-            match tokio::time::timeout(self.config.io_timeout, connection.accept_bi()).await {
-                Ok(Ok(streams)) => streams,
-                Ok(Err(_)) => {
-                    connection.close(0u32.into(), b"done");
-                    return;
-                }
-                Err(_) => {
-                    connection.close(APP_CLOSE_IO_TIMEOUT.into(), b"io timeout");
-                    return;
-                }
-            };
-        let mesh_auth = if self.mesh.is_some() {
-            match tokio::time::timeout(self.config.io_timeout, read_mesh_auth_frame(&mut recv))
-                .await
-            {
-                Ok(Ok(Some(auth))) => Some(auth),
-                Ok(Ok(None)) | Ok(Err(_)) => {
-                    connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"protocol error");
-                    return;
-                }
-                Err(_) => {
-                    connection.close(APP_CLOSE_IO_TIMEOUT.into(), b"io timeout");
-                    return;
-                }
+        let remote_node = remote_node_id(&connection);
+        let client_ip = connection_ip(&connection);
+        let Some(_connection_permit) = self.admit_connection(&connection, remote_node, client_ip)
+        else {
+            return;
+        };
+        let mesh_auth_permit = if self.mesh.is_some() {
+            match self.begin_mesh_auth(&connection, remote_node, client_ip) {
+                Some(permit) => Some(permit),
+                None => return,
             }
         } else {
             None
         };
-        let frame = match tokio::time::timeout(self.config.io_timeout, read_frame(&mut recv)).await
-        {
-            Ok(Ok(Some(frame))) => frame,
-            _ => {
-                connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"protocol error");
-                return;
-            }
-        };
-        let (limiter_key, mesh_denial) = match (self.mesh.as_ref(), mesh_auth.as_ref()) {
-            (Some(_), Some(auth)) => match self.mesh_inference_admission(remote_node, auth) {
-                Ok(Some(invitee)) => (invitee, None),
-                Ok(None) => (remote_node, None),
-                Err(message) => (remote_node, Some(message)),
-            },
-            _ => (remote_node, None),
-        };
-        let response = match frame.body {
-            WireBody::Request(request) => {
-                let request_id = request.request_id.clone();
-                if let Some(message) = mesh_denial {
-                    self.denial_error(request_id, message)
-                } else if let Some(message) = self.service_denial_message() {
-                    self.denial_error(request_id, message)
-                } else {
-                    match self.limiter.try_acquire(limiter_key) {
-                        None => WireFrame::new(WireBody::Error(RemoteError::new(
-                            Some(request_id),
-                            RemoteErrorCode::Overloaded,
-                            "too many in-flight requests",
-                        ))),
-                        Some(_permit) => {
-                            let outcome = tokio::time::timeout(
-                                self.config.request_timeout,
-                                self.service.infer(request),
-                            )
-                            .await;
-                            match outcome {
-                                Ok(Ok(response)) => {
-                                    WireFrame::new(WireBody::Response(Box::new(response)))
-                                }
-                                Ok(Err(NetError::Handler(message))) => {
-                                    WireFrame::new(WireBody::Error(RemoteError::new(
-                                        Some(request_id),
-                                        RemoteErrorCode::HandlerFailed,
-                                        message,
-                                    )))
-                                }
-                                Ok(Err(other)) => {
-                                    WireFrame::new(WireBody::Error(RemoteError::new(
-                                        Some(request_id),
-                                        RemoteErrorCode::Internal,
-                                        other.to_string(),
-                                    )))
-                                }
-                                Err(_) => WireFrame::new(WireBody::Error(RemoteError::new(
-                                    Some(request_id),
-                                    RemoteErrorCode::GenerationFailed,
-                                    "inference request timed out",
-                                ))),
-                            }
-                        }
-                    }
-                }
-            }
-            _ => WireFrame::new(WireBody::Error(RemoteError::new(
-                None,
-                RemoteErrorCode::InvalidRequest,
-                "expected an inference request frame",
-            ))),
-        };
-
-        if !matches!(
-            tokio::time::timeout(self.config.io_timeout, write_frame(&mut send, &response)).await,
-            Ok(Ok(()))
-        ) {
-            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"write failed");
-            return;
-        }
-        if send.finish().is_err() {
-            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"finish failed");
-            return;
-        }
-        self.finish_connection(&connection).await;
-    }
-
-    async fn write_stream_terminal(
-        &self,
-        connection: &Connection,
-        mut send: SendStream,
-        response: &WireFrame,
-    ) -> bool {
-        if !matches!(
-            tokio::time::timeout(self.config.io_timeout, write_frame(&mut send, response)).await,
-            Ok(Ok(()))
-        ) {
-            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"write failed");
-            return false;
-        }
-        if send.finish().is_err() {
-            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"finish failed");
-            return false;
-        }
-        true
-    }
-
-    async fn handle_infer_stream(&self, connection: Connection) {
-        let remote_node = NodeId::new(*connection.remote_id().as_bytes());
         let (send, mut recv) =
             match tokio::time::timeout(self.config.io_timeout, connection.accept_bi()).await {
                 Ok(Ok(streams)) => streams,
@@ -760,61 +969,219 @@ impl NodeState {
         let request = match frame.body {
             WireBody::Request(request) => request,
             _ => {
+                drop(mesh_auth_permit);
                 let response = WireFrame::new(WireBody::Error(RemoteError::new(
                     None,
                     RemoteErrorCode::InvalidRequest,
                     "expected an inference request frame",
                 )));
-                if self
-                    .write_stream_terminal(&connection, send, &response)
-                    .await
-                {
+                if self.write_terminal(&connection, send, &response).await {
                     self.finish_connection(&connection).await;
                 }
                 return;
             }
         };
-        let request_id = request.request_id.clone();
         let (limiter_key, mesh_denial) = match (self.mesh.as_ref(), mesh_auth.as_ref()) {
             (Some(_), Some(auth)) => match self.mesh_inference_admission(remote_node, auth) {
                 Ok(Some(invitee)) => (invitee, None),
                 Ok(None) => (remote_node, None),
-                Err(message) => (remote_node, Some(message)),
+                Err(message) => {
+                    bump(&self.abuse.metrics.mesh_auth_denied_total);
+                    (remote_node, Some(message))
+                }
             },
             _ => (remote_node, None),
         };
-        if mesh_denial.is_some() || self.service_denial_message().is_some() {
-            let message = mesh_denial
-                .or_else(|| self.service_denial_message())
-                .unwrap_or(MESH_ADMISSION_DENIED);
+        drop(mesh_auth_permit);
+        let request_id = request.request_id.clone();
+        if let Some(message) = mesh_denial {
             let response = self.denial_error(request_id, message);
-            if self
-                .write_stream_terminal(&connection, send, &response)
-                .await
-            {
+            if self.write_terminal(&connection, send, &response).await {
                 self.finish_connection(&connection).await;
             }
             return;
         }
-        let Some(permit) = self.limiter.try_acquire(limiter_key) else {
-            let response = WireFrame::new(WireBody::Error(RemoteError::new(
-                Some(request_id),
-                RemoteErrorCode::Overloaded,
-                "too many in-flight requests",
-            )));
-            if self
-                .write_stream_terminal(&connection, send, &response)
-                .await
-            {
+        if let Some(message) = self.service_denial_message() {
+            let response = self.denial_error(request_id, message);
+            if self.write_terminal(&connection, send, &response).await {
                 self.finish_connection(&connection).await;
             }
             return;
+        }
+        let (permit, mut reservation) = match self.begin_inference(client_ip, limiter_key) {
+            Ok(admitted) => admitted,
+            Err(message) => {
+                let response = WireFrame::new(WireBody::Error(RemoteError::new(
+                    Some(request_id),
+                    RemoteErrorCode::Overloaded,
+                    message,
+                )));
+                if self.write_terminal(&connection, send, &response).await {
+                    self.finish_connection(&connection).await;
+                }
+                return;
+            }
+        };
+
+        let outcome = self.run_infer_cancellable(&connection, request).await;
+        let response = match outcome {
+            InferOutcome::ClientClosed => {
+                reservation.mark_unpaid();
+                bump(&self.abuse.metrics.inference_aborted_by_client_total);
+                drop(permit);
+                drop(reservation);
+                return;
+            }
+            InferOutcome::TimedOut => {
+                reservation.mark_unpaid();
+                bump(&self.abuse.metrics.inference_timed_out_total);
+                WireFrame::new(WireBody::Error(RemoteError::new(
+                    Some(request_id),
+                    RemoteErrorCode::GenerationFailed,
+                    "inference request timed out",
+                )))
+            }
+            InferOutcome::Service(result) => match *result {
+                Ok(response) => WireFrame::new(WireBody::Response(Box::new(response))),
+                Err(NetError::Handler(message)) => WireFrame::new(WireBody::Error(
+                    RemoteError::new(Some(request_id), RemoteErrorCode::HandlerFailed, message),
+                )),
+                Err(other) => WireFrame::new(WireBody::Error(RemoteError::new(
+                    Some(request_id),
+                    RemoteErrorCode::Internal,
+                    other.to_string(),
+                ))),
+            },
+        };
+        let written = self.write_terminal(&connection, send, &response).await;
+        drop(permit);
+        if written {
+            bump(&self.abuse.metrics.inference_responses_total);
+        } else {
+            reservation.mark_unpaid();
+            bump(&self.abuse.metrics.inference_write_failed_total);
+        }
+        drop(reservation);
+        if written {
+            self.finish_connection(&connection).await;
+        }
+    }
+
+    async fn handle_infer_stream(&self, connection: Connection) {
+        let remote_node = remote_node_id(&connection);
+        let client_ip = connection_ip(&connection);
+        let Some(_connection_permit) = self.admit_connection(&connection, remote_node, client_ip)
+        else {
+            return;
+        };
+        let mesh_auth_permit = if self.mesh.is_some() {
+            match self.begin_mesh_auth(&connection, remote_node, client_ip) {
+                Some(permit) => Some(permit),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let (send, mut recv) =
+            match tokio::time::timeout(self.config.io_timeout, connection.accept_bi()).await {
+                Ok(Ok(streams)) => streams,
+                Ok(Err(_)) => {
+                    connection.close(0u32.into(), b"done");
+                    return;
+                }
+                Err(_) => {
+                    connection.close(APP_CLOSE_IO_TIMEOUT.into(), b"io timeout");
+                    return;
+                }
+            };
+        let mesh_auth = if self.mesh.is_some() {
+            match tokio::time::timeout(self.config.io_timeout, read_mesh_auth_frame(&mut recv))
+                .await
+            {
+                Ok(Ok(Some(auth))) => Some(auth),
+                Ok(Ok(None)) | Ok(Err(_)) => {
+                    connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"protocol error");
+                    return;
+                }
+                Err(_) => {
+                    connection.close(APP_CLOSE_IO_TIMEOUT.into(), b"io timeout");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let frame = match tokio::time::timeout(self.config.io_timeout, read_frame(&mut recv)).await
+        {
+            Ok(Ok(Some(frame))) => frame,
+            _ => {
+                connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"protocol error");
+                return;
+            }
+        };
+        let request = match frame.body {
+            WireBody::Request(request) => request,
+            _ => {
+                drop(mesh_auth_permit);
+                let response = WireFrame::new(WireBody::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::InvalidRequest,
+                    "expected an inference request frame",
+                )));
+                if self.write_terminal(&connection, send, &response).await {
+                    self.finish_connection(&connection).await;
+                }
+                return;
+            }
+        };
+        let (limiter_key, mesh_denial) = match (self.mesh.as_ref(), mesh_auth.as_ref()) {
+            (Some(_), Some(auth)) => match self.mesh_inference_admission(remote_node, auth) {
+                Ok(Some(invitee)) => (invitee, None),
+                Ok(None) => (remote_node, None),
+                Err(message) => {
+                    bump(&self.abuse.metrics.mesh_auth_denied_total);
+                    (remote_node, Some(message))
+                }
+            },
+            _ => (remote_node, None),
+        };
+        drop(mesh_auth_permit);
+        let request_id = request.request_id.clone();
+        if let Some(message) = mesh_denial {
+            let response = self.denial_error(request_id, message);
+            if self.write_terminal(&connection, send, &response).await {
+                self.finish_connection(&connection).await;
+            }
+            return;
+        }
+        if let Some(message) = self.service_denial_message() {
+            let response = self.denial_error(request_id, message);
+            if self.write_terminal(&connection, send, &response).await {
+                self.finish_connection(&connection).await;
+            }
+            return;
+        }
+        let (permit, mut reservation) = match self.begin_inference(client_ip, limiter_key) {
+            Ok(admitted) => admitted,
+            Err(message) => {
+                let response = WireFrame::new(WireBody::Error(RemoteError::new(
+                    Some(request_id),
+                    RemoteErrorCode::Overloaded,
+                    message,
+                )));
+                if self.write_terminal(&connection, send, &response).await {
+                    self.finish_connection(&connection).await;
+                }
+                return;
+            }
         };
 
         let (delta_tx, mut delta_rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
-        let write_request_id = request_id.clone();
+        let writer_failed = Arc::new(Notify::new());
+        let writer_failed_task = Arc::clone(&writer_failed);
         let io_timeout = self.config.io_timeout;
         let writer_connection = connection.clone();
+        let write_request_id = request_id.clone();
         let writer = tokio::spawn(async move {
             let mut send = send;
             loop {
@@ -838,41 +1205,92 @@ impl NodeState {
                         tokio::time::timeout(io_timeout, write_frame(&mut send, &chunk)).await,
                         Ok(Ok(()))
                     ) {
+                        writer_failed_task.notify_one();
                         return None;
                     }
                 }
             }
             Some(send)
         });
-        let outcome = tokio::time::timeout(
-            self.config.request_timeout,
-            self.service.infer_stream(request, delta_tx),
-        )
-        .await;
+
+        let deadline = tokio::time::Instant::now() + self.config.request_timeout;
+        let mut service_fut = Box::pin(self.service.infer_stream(request, delta_tx));
+        let raced = tokio::select! {
+            biased;
+            _ = connection.closed() => StreamRace::ClientClosed,
+            () = writer_failed.notified() => StreamRace::WriterFailed,
+            result = tokio::time::timeout_at(deadline, &mut service_fut) => match result {
+                Ok(service_result) => StreamRace::ServiceDone(Box::new(service_result)),
+                Err(_) => StreamRace::TimedOut,
+            },
+        };
+        let raced = match raced {
+            StreamRace::ClientClosed => {
+                reservation.mark_unpaid();
+                bump(&self.abuse.metrics.inference_aborted_by_client_total);
+                drop(service_fut);
+                writer.abort();
+                let _ = writer.await;
+                drop(permit);
+                drop(reservation);
+                return;
+            }
+            StreamRace::WriterFailed => {
+                reservation.mark_unpaid();
+                bump(&self.abuse.metrics.inference_write_failed_total);
+                drop(service_fut);
+                writer.abort();
+                let _ = writer.await;
+                connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"stream write failed");
+                drop(permit);
+                drop(reservation);
+                return;
+            }
+            other => other,
+        };
+        if matches!(&raced, StreamRace::TimedOut) {
+            reservation.mark_unpaid();
+            bump(&self.abuse.metrics.inference_timed_out_total);
+        }
+        drop(service_fut);
         let Some(send) = writer.await.ok().flatten() else {
+            reservation.mark_unpaid();
+            bump(&self.abuse.metrics.inference_write_failed_total);
             connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"stream write failed");
+            drop(permit);
+            drop(reservation);
             return;
         };
-        let terminal = match outcome {
-            Ok(Ok(response)) => WireFrame::new(WireBody::Response(Box::new(response))),
-            Ok(Err(NetError::Handler(message))) => WireFrame::new(WireBody::Error(
-                RemoteError::new(Some(request_id), RemoteErrorCode::HandlerFailed, message),
-            )),
-            Ok(Err(other)) => WireFrame::new(WireBody::Error(RemoteError::new(
-                Some(request_id),
-                RemoteErrorCode::Internal,
-                other.to_string(),
-            ))),
-            Err(_) => WireFrame::new(WireBody::Error(RemoteError::new(
+        let terminal = match raced {
+            StreamRace::TimedOut => WireFrame::new(WireBody::Error(RemoteError::new(
                 Some(request_id),
                 RemoteErrorCode::GenerationFailed,
                 "inference request timed out",
             ))),
+            StreamRace::ServiceDone(result) => match *result {
+                Ok(response) => WireFrame::new(WireBody::Response(Box::new(response))),
+                Err(NetError::Handler(message)) => WireFrame::new(WireBody::Error(
+                    RemoteError::new(Some(request_id), RemoteErrorCode::HandlerFailed, message),
+                )),
+                Err(other) => WireFrame::new(WireBody::Error(RemoteError::new(
+                    Some(request_id),
+                    RemoteErrorCode::Internal,
+                    other.to_string(),
+                ))),
+            },
+            StreamRace::ClientClosed | StreamRace::WriterFailed => {
+                unreachable!("abort branches handled above")
+            }
         };
-        let written = self
-            .write_stream_terminal(&connection, send, &terminal)
-            .await;
+        let written = self.write_terminal(&connection, send, &terminal).await;
         drop(permit);
+        if written {
+            bump(&self.abuse.metrics.inference_responses_total);
+        } else {
+            reservation.mark_unpaid();
+            bump(&self.abuse.metrics.inference_write_failed_total);
+        }
+        drop(reservation);
         if written {
             self.finish_connection(&connection).await;
         }
@@ -1009,6 +1427,12 @@ impl NodeState {
     }
 
     async fn handle_directory(&self, connection: Connection) {
+        let remote_node = remote_node_id(&connection);
+        let client_ip = connection_ip(&connection);
+        let Some(_connection_permit) = self.admit_connection(&connection, remote_node, client_ip)
+        else {
+            return;
+        };
         let (mut send, mut recv) =
             match tokio::time::timeout(self.config.io_timeout, connection.accept_bi()).await {
                 Ok(Ok(streams)) => streams,
@@ -1032,7 +1456,16 @@ impl NodeState {
                 }
             };
         let response = match message {
-            DirectoryMessage::ManifestRequest => self.directory_v1_response().await,
+            DirectoryMessage::ManifestRequest => {
+                match self.begin_directory(client_ip, remote_node) {
+                    Ok(permit) => {
+                        let response = self.directory_v1_response().await;
+                        drop(permit);
+                        response
+                    }
+                    Err(message) => DirectoryMessage::Error(overload_error(message)),
+                }
+            }
             _ => DirectoryMessage::Error(RemoteError::new(
                 None,
                 RemoteErrorCode::InvalidRequest,
@@ -1058,6 +1491,12 @@ impl NodeState {
     }
 
     async fn handle_directory_v2(&self, connection: Connection) {
+        let remote_node = remote_node_id(&connection);
+        let client_ip = connection_ip(&connection);
+        let Some(_connection_permit) = self.admit_connection(&connection, remote_node, client_ip)
+        else {
+            return;
+        };
         let (mut send, mut recv) =
             match tokio::time::timeout(self.config.io_timeout, connection.accept_bi()).await {
                 Ok(Ok(streams)) => streams,
@@ -1081,7 +1520,16 @@ impl NodeState {
                 }
             };
         let response = match message {
-            DirectoryMessageV2::SyncRequest(offers) => self.directory_v2_response(offers).await,
+            DirectoryMessageV2::SyncRequest(offers) => {
+                match self.begin_directory(client_ip, remote_node) {
+                    Ok(permit) => {
+                        let response = self.directory_v2_response(offers).await;
+                        drop(permit);
+                        response
+                    }
+                    Err(message) => DirectoryMessageV2::Error(overload_error(message)),
+                }
+            }
             _ => DirectoryMessageV2::Error(RemoteError::new(
                 None,
                 RemoteErrorCode::InvalidRequest,
@@ -1198,6 +1646,7 @@ pub struct IrohNode {
     router: Router,
     node_id: NodeId,
     mesh_cache: Option<MeshCacheHandle>,
+    state: Arc<NodeState>,
 }
 
 impl IrohNode {
@@ -1234,6 +1683,7 @@ impl IrohNode {
         revocations: Vec<SignedRevocation>,
     ) -> Result<Self, IrohError> {
         config.validate()?;
+        let abuse = AbuseState::new(&config)?;
         let endpoint_id = secret_key.public();
         let node_id = NodeId::new(*endpoint_id.as_bytes());
         let endpoint = bind_endpoint(secret_key, &config.endpoint).await?;
@@ -1276,17 +1726,13 @@ impl IrohNode {
             }
         };
 
-        let limiter = Arc::new(Limiter::new(
-            config.max_in_flight_requests,
-            config.max_in_flight_per_peer,
-        )?);
         let state = Arc::new(NodeState {
             node_id,
             service,
             manifests,
             directory: Mutex::new(cache),
             mesh: None,
-            limiter,
+            abuse,
             config,
         });
         let router = Router::builder(endpoint.clone())
@@ -1308,13 +1754,19 @@ impl IrohNode {
                     state: Arc::clone(&state),
                 },
             )
-            .accept(ALPN_DIRECTORY, DirectoryHandler { state })
+            .accept(
+                ALPN_DIRECTORY,
+                DirectoryHandler {
+                    state: Arc::clone(&state),
+                },
+            )
             .spawn();
         Ok(Self {
             endpoint,
             router,
             node_id,
             mesh_cache: None,
+            state,
         })
     }
 
@@ -1334,6 +1786,7 @@ impl IrohNode {
         mesh: MeshServerConfig,
     ) -> Result<Self, IrohError> {
         config.validate()?;
+        let abuse = AbuseState::new(&config)?;
         let endpoint_id = secret_key.public();
         let node_id = NodeId::new(*endpoint_id.as_bytes());
         let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
@@ -1346,10 +1799,6 @@ impl IrohNode {
         // network side effects.
         let endpoint = bind_endpoint_with_alpns(secret_key, &config.endpoint, MESH_ALPNS).await?;
 
-        let limiter = Arc::new(Limiter::new(
-            config.max_in_flight_requests,
-            config.max_in_flight_per_peer,
-        )?);
         let mesh_state = Arc::new(MeshNodeState {
             invite: mesh.invite,
             cache: cache.clone(),
@@ -1360,7 +1809,7 @@ impl IrohNode {
             manifests,
             directory: Mutex::new(DirectoryCache::new()),
             mesh: Some(mesh_state),
-            limiter,
+            abuse,
             config,
         });
         let router = Router::builder(endpoint.clone())
@@ -1388,7 +1837,14 @@ impl IrohNode {
             router,
             node_id,
             mesh_cache: Some(MeshCacheHandle::from_arc(cache)),
+            state,
         })
+    }
+
+    /// Snapshot of server-side abuse-control and concurrency metrics.
+    #[must_use]
+    pub fn metrics(&self) -> ServerMetricsSnapshot {
+        self.state.metrics()
     }
 
     /// Shared mesh cache handle for this node in mesh mode, or `None` for a

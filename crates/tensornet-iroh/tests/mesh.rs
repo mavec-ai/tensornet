@@ -2,6 +2,7 @@
 //! revocation floors and public/mesh isolation over localhost QUIC.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,18 +18,19 @@ use tensornet_iroh::mesh::{
 };
 use tensornet_iroh::{
     ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH,
-    ALPN_INFERENCE_STREAM_MESH, EndpointAddr, EndpointOptions, IrohClient, IrohClientConfig,
-    IrohError, IrohNode, IrohServerConfig, MeshClientConfig, MeshServerConfig, SecretKey,
+    ALPN_INFERENCE_STREAM_MESH, AbuseConfig, EndpointAddr, EndpointOptions, IrohClient,
+    IrohClientConfig, IrohError, IrohNode, IrohServerConfig, MeshClientConfig, MeshServerConfig,
+    RateLimitConfig, SecretKey, TokenBucketConfig,
 };
 use tensornet_ledger::Ledger;
 use tensornet_net::{
     DEFAULT_MANIFEST_TTL_MS, DeltaSender, Directory, InferRequest, InferResponse,
     MANIFEST_SCHEMA_V1, MAX_MESH_MEMBERS, MAX_MESH_REVOCATION_TOMBSTONES, MAX_MESH_REVOCATIONS,
-    MESH_SCHEMA_V1, MeshDelegation, MeshDirectoryView, MeshId, MeshInvite, MeshMember,
-    MeshRevocation, MeshRevocationSubject, NetError, NodeManifest, NodeService, NodeTransport,
-    RemoteError, RemoteErrorCode, RevocationReason, STREAM_CHANNEL_CAPACITY, SignedMeshInvite,
-    SignedMeshRevocation, SignedNodeManifest, WireBody, WireFrame, read_frame, unix_ms_now,
-    write_frame,
+    MESH_SCHEMA_V1, ManifestSource, MeshDelegation, MeshDirectoryView, MeshId, MeshInvite,
+    MeshMember, MeshRevocation, MeshRevocationSubject, NetError, NodeManifest, NodeService,
+    NodeTransport, RemoteError, RemoteErrorCode, RevocationReason, STREAM_CHANNEL_CAPACITY,
+    SignedMeshInvite, SignedMeshRevocation, SignedNodeManifest, WireBody, WireFrame, read_frame,
+    unix_ms_now, write_frame,
 };
 use tensornet_node::{ChatRequest, Coordinator, Worker};
 use tensornet_trust::AuditSelector;
@@ -62,6 +64,7 @@ fn offline_server_config() -> IrohServerConfig {
         close_grace: Duration::from_millis(200),
         max_in_flight_requests: 8,
         max_in_flight_per_peer: 2,
+        abuse: AbuseConfig::default(),
     }
 }
 
@@ -2231,5 +2234,507 @@ async fn mesh_per_invitee_limiter_is_shared_across_distinct_delegates() {
 
     client1.close().await;
     client2.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+fn bucket(burst: u32, refill_ms: u64) -> TokenBucketConfig {
+    TokenBucketConfig {
+        burst,
+        refill_interval: Duration::from_millis(refill_ms),
+    }
+}
+
+fn rate_limit(ip: TokenBucketConfig, key: TokenBucketConfig) -> RateLimitConfig {
+    RateLimitConfig { ip, key }
+}
+
+fn high_rate() -> RateLimitConfig {
+    rate_limit(bucket(64, 60_000), bucket(64, 60_000))
+}
+
+async fn start_mesh_node_with_config(
+    seed: u8,
+    authority: &Identity,
+    issued: u64,
+    config: IrohServerConfig,
+) -> (IrohNode, Arc<Worker>, SignedMeshInvite) {
+    let worker = mock_worker(seed, device(4_096, 1_024));
+    let invite = signed_invite(
+        authority,
+        node_id_of(seed),
+        issued,
+        DEFAULT_MANIFEST_TTL_MS,
+        seed,
+    );
+    let node = IrohNode::start_mesh(
+        secret(seed),
+        config,
+        worker.clone(),
+        worker.clone(),
+        MeshServerConfig {
+            invite: invite.clone(),
+            initial_revocations: Vec::new(),
+        },
+    )
+    .await
+    .expect("start mesh node with config");
+    let node_worker = worker;
+    (node, node_worker, invite)
+}
+
+#[tokio::test]
+async fn mesh_auth_rate_limit_rejects_before_auth_and_recovers() {
+    let now = unix_ms_now().expect("clock");
+    let authority = authority_seed(240);
+    let seed = 141u8;
+    let mut config = offline_server_config();
+    config.abuse.mesh_auth_rate = rate_limit(bucket(16, 60_000), bucket(1, 60_000));
+    let (node, _worker, invite) = start_mesh_node_with_config(seed, &authority, now, config).await;
+    let client = delegated_client(241, seed, invite, vec![node.addr()], Vec::new()).await;
+    client.directory_view().await.expect("first mesh sync");
+    let error = client
+        .directory_view()
+        .await
+        .expect_err("second mesh auth connection must be rate limited");
+    assert!(
+        matches!(error, NetError::Transport(_)),
+        "pre-auth close surfaces as transport error, got {error:?}"
+    );
+    let snapshot = node.metrics();
+    assert_eq!(snapshot.mesh_auth_attempts_total, 2);
+    assert_eq!(snapshot.mesh_auth_rate_limited_total, 1);
+    assert_eq!(snapshot.mesh_auth_overloaded_total, 0);
+    assert_eq!(snapshot.mesh_auth_denied_total, 0);
+    assert_eq!(snapshot.mesh_auth_active, 0);
+    client.close().await;
+    node.shutdown().await.expect("shutdown node");
+
+    // Recovery is timing-safe: sleep past the short refill interval, then
+    // assert only that the next sync succeeds (no tight deny window).
+    let authority = authority_seed(248);
+    let seed = 142u8;
+    let mut config = offline_server_config();
+    config.abuse.mesh_auth_rate = rate_limit(bucket(16, 60_000), bucket(1, 150));
+    let (node, _worker, invite) = start_mesh_node_with_config(seed, &authority, now, config).await;
+    let client = delegated_client(249, seed, invite, vec![node.addr()], Vec::new()).await;
+    client
+        .directory_view()
+        .await
+        .expect("first sync on refill node");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .directory_view()
+        .await
+        .expect("mesh auth rate bucket refilled");
+    let snapshot = node.metrics();
+    assert_eq!(snapshot.mesh_auth_attempts_total, 2);
+    assert_eq!(snapshot.mesh_auth_rate_limited_total, 0);
+    assert_eq!(snapshot.mesh_auth_denied_total, 0);
+    client.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn mesh_auth_concurrency_per_ip_blocks_rotating_keys() {
+    let authority = authority_seed(242);
+    let now = unix_ms_now().expect("clock");
+    let seed = 143u8;
+    let mut config = offline_server_config();
+    config.io_timeout = Duration::from_secs(20);
+    config.request_timeout = Duration::from_secs(20);
+    config.abuse.max_mesh_auth_in_flight = 2;
+    config.abuse.max_mesh_auth_per_ip = 1;
+    config.abuse.max_mesh_auth_per_peer = 1;
+    config.abuse.mesh_auth_rate = high_rate();
+    let (node, _worker, invite) = start_mesh_node_with_config(143, &authority, now, config).await;
+    let addr = node.addr();
+
+    let raw1 = raw_endpoint(245, Vec::new()).await;
+    let conn1 = raw1
+        .connect(addr.clone(), ALPN_INFERENCE_MESH)
+        .await
+        .expect("holder connect");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = node.metrics();
+        if snapshot.mesh_auth_active == 1 && snapshot.mesh_auth_attempts_total == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "holder never acquired mesh auth permit: {snapshot:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // A different endpoint key from the same IP must be rejected even though
+    // the global mesh-auth cap still has one free slot.
+    let raw2 = raw_endpoint(246, Vec::new()).await;
+    let _ = raw2.connect(addr.clone(), ALPN_INFERENCE_MESH).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = node.metrics();
+        if snapshot.mesh_auth_attempts_total == 2
+            && snapshot.mesh_auth_overloaded_total == 1
+            && snapshot.mesh_auth_active == 1
+        {
+            assert_eq!(snapshot.mesh_auth_rate_limited_total, 0);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rotating-key second connection not rejected: {snapshot:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    raw2.close().await;
+
+    conn1.close(0u32.into(), b"done");
+    raw1.close().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if node.metrics().mesh_auth_active == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "holder permit not released"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let client = delegated_client(247, seed, invite, vec![addr], Vec::new()).await;
+    client
+        .directory_view()
+        .await
+        .expect("valid peer admitted after holder closed");
+    let snapshot = node.metrics();
+    assert_eq!(snapshot.mesh_auth_overloaded_total, 1);
+    assert_eq!(snapshot.mesh_auth_denied_total, 0);
+    assert_eq!(snapshot.mesh_auth_active, 0);
+    client.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn mesh_inference_rate_uses_invitee_key_across_delegates() {
+    let authority = authority_seed(243);
+    let now = unix_ms_now().expect("clock");
+    let seed = 144u8;
+    let mut config = offline_server_config();
+    config.abuse.inference_rate = rate_limit(bucket(16, 60_000), bucket(1, 60_000));
+    let (node, _worker, invite) = start_mesh_node_with_config(seed, &authority, now, config).await;
+    let node_id = node.node_id();
+    let client_a = delegated_client(248, seed, invite.clone(), vec![node.addr()], Vec::new()).await;
+    let client_b = delegated_client(249, seed, invite, vec![node.addr()], Vec::new()).await;
+    client_a.directory_view().await.expect("client_a sync");
+    client_b.directory_view().await.expect("client_b sync");
+    client_a
+        .infer(node_id, infer_request("first", 4))
+        .await
+        .expect("first delegate inference");
+    let error = client_b
+        .infer(node_id, infer_request("second", 4))
+        .await
+        .expect_err("second delegate shares invitee rate bucket");
+    match error {
+        NetError::Remote(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::Overloaded);
+            assert_eq!(remote.message, "inference rate limit exceeded");
+        }
+        other => panic!("expected invitee rate-limit error, got {other:?}"),
+    }
+    let snapshot = node.metrics();
+    assert_eq!(snapshot.inference_started_total, 1);
+    assert_eq!(snapshot.inference_responses_total, 1);
+    assert_eq!(snapshot.inference_rate_limited_total, 1);
+    assert_eq!(snapshot.inference_overloaded_total, 0);
+    assert_eq!(snapshot.inference_abort_budget_rejected_total, 0);
+    client_a.close().await;
+    client_b.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn mesh_auth_denied_metric_counts_admission_and_offered_revocation_once() {
+    let authority = authority_seed(244);
+    let now = unix_ms_now().expect("clock");
+    let seed = 145u8;
+    let (node, _worker, invite) = start_mesh_node(
+        seed,
+        &authority,
+        now,
+        DEFAULT_MANIFEST_TTL_MS,
+        145,
+        Vec::new(),
+    )
+    .await;
+    let addr = node.addr();
+
+    // Wrong frame kind is rejected before mesh admission: no denial metric.
+    let raw = raw_endpoint(253, Vec::new()).await;
+    let connection = raw
+        .connect(addr.clone(), ALPN_INFERENCE_MESH)
+        .await
+        .expect("connect wrong frame");
+    let (mut send, mut recv) = connection.open_bi().await.expect("open bi");
+    let mut bad_wrong = delegation_for(seed, invite.clone(), 253);
+    bad_wrong.proof[0] ^= 0xff;
+    write_mesh_auth_frame(
+        &mut send,
+        &MeshAuth {
+            delegation: bad_wrong,
+        },
+    )
+    .await
+    .expect("write wrong auth");
+    let wrong_frame = WireFrame::new(WireBody::Error(RemoteError::new(
+        None,
+        RemoteErrorCode::Internal,
+        "wrong kind",
+    )));
+    write_frame(&mut send, &wrong_frame)
+        .await
+        .expect("write wrong frame");
+    let _ = send.finish();
+    let reply = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
+        .await
+        .expect("reply timeout")
+        .expect("read")
+        .expect("frame");
+    match reply.body {
+        WireBody::Error(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::InvalidRequest);
+            assert_eq!(remote.message, "expected an inference request frame");
+            assert_eq!(remote.request_id, None);
+        }
+        other => panic!("expected invalid-request error, got {other:?}"),
+    }
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
+    let snapshot = node.metrics();
+    assert_eq!(snapshot.mesh_auth_denied_total, 0);
+    assert_eq!(snapshot.mesh_auth_attempts_total, 1);
+
+    // Tampered inference delegation -> admission denied once.
+    let mut bad = delegation_for(seed, invite, 250);
+    bad.proof[0] ^= 0xff;
+    let response = raw_mesh_infer(250, addr.clone(), bad, infer_request("hi", 4)).await;
+    match response.body {
+        WireBody::Error(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::HandlerFailed);
+            assert_eq!(remote.message, "mesh admission denied");
+        }
+        other => panic!("expected admission denial, got {other:?}"),
+    }
+    let snapshot = node.metrics();
+    assert_eq!(snapshot.mesh_auth_denied_total, 1);
+    assert_eq!(snapshot.mesh_auth_attempts_total, 2);
+
+    // Offered revocation of the caller in mesh directory sync -> denied once.
+    let caller_invite = signed_invite(
+        &authority,
+        node_id_of(146),
+        now,
+        DEFAULT_MANIFEST_TTL_MS,
+        146,
+    );
+    let request = MeshDirectoryMessage::SyncRequest(MeshSyncRequest {
+        delegation: delegation_for(146, caller_invite, 251),
+        offers: MeshDirectoryView {
+            mesh_id: mesh_id(&authority),
+            members: Vec::new(),
+            revocations: vec![signed_revocation(
+                &authority,
+                MeshRevocationSubject::Member(node_id_of(146)),
+                now,
+            )],
+        },
+    });
+    match raw_mesh_directory_request(251, addr, &request).await {
+        MeshDirectoryMessage::Error(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::HandlerFailed);
+            assert_eq!(remote.message, "mesh admission denied");
+        }
+        other => panic!("expected caller revocation denial, got {other:?}"),
+    }
+    let snapshot = node.metrics();
+    assert_eq!(snapshot.mesh_auth_denied_total, 2);
+    assert_eq!(snapshot.mesh_auth_attempts_total, 3);
+    assert_eq!(snapshot.mesh_auth_rate_limited_total, 0);
+    node.shutdown().await.expect("shutdown node");
+
+    // Offered revocation of the server's own membership -> membership invalid denial once.
+    let authority_b = authority_seed(246);
+    let seed_b = 147u8;
+    let (node_b, _worker_b, _invite_b) = start_mesh_node(
+        seed_b,
+        &authority_b,
+        now,
+        DEFAULT_MANIFEST_TTL_MS,
+        147,
+        Vec::new(),
+    )
+    .await;
+    let caller_invite_b = signed_invite(
+        &authority_b,
+        node_id_of(148),
+        now,
+        DEFAULT_MANIFEST_TTL_MS,
+        148,
+    );
+    let request_b = MeshDirectoryMessage::SyncRequest(MeshSyncRequest {
+        delegation: delegation_for(148, caller_invite_b, 252),
+        offers: MeshDirectoryView {
+            mesh_id: mesh_id(&authority_b),
+            members: Vec::new(),
+            revocations: vec![signed_revocation(
+                &authority_b,
+                MeshRevocationSubject::Member(node_id_of(seed_b)),
+                now,
+            )],
+        },
+    });
+    match raw_mesh_directory_request(252, node_b.addr(), &request_b).await {
+        MeshDirectoryMessage::Error(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::HandlerFailed);
+            assert_eq!(remote.message, "mesh membership is revoked or expired");
+        }
+        other => panic!("expected own membership denial, got {other:?}"),
+    }
+    let snapshot = node_b.metrics();
+    assert_eq!(snapshot.mesh_auth_denied_total, 1);
+    assert_eq!(snapshot.mesh_auth_attempts_total, 1);
+    node_b.shutdown().await.expect("shutdown node b");
+}
+
+struct BlockingMeshManifestSource {
+    inner: Arc<Worker>,
+    block_next: Arc<AtomicBool>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl ManifestSource for BlockingMeshManifestSource {
+    async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError> {
+        if self.block_next.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.manifests().await
+    }
+}
+
+#[tokio::test]
+async fn mesh_directory_overload_precedes_offered_revocation_denial() {
+    let authority = authority_seed(247);
+    let now = unix_ms_now().expect("clock");
+    let seed = 150u8;
+    let worker = mock_worker(seed, device(4_096, 1_024));
+    let invite = signed_invite(
+        &authority,
+        node_id_of(seed),
+        now,
+        DEFAULT_MANIFEST_TTL_MS,
+        150,
+    );
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let block_next = Arc::new(AtomicBool::new(false));
+    let source = Arc::new(BlockingMeshManifestSource {
+        inner: Arc::clone(&worker),
+        block_next: Arc::clone(&block_next),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let mut config = offline_server_config();
+    config.io_timeout = Duration::from_secs(20);
+    config.request_timeout = Duration::from_secs(20);
+    config.abuse.max_directory_in_flight = 1;
+    config.abuse.max_directory_per_ip = 4;
+    config.abuse.max_directory_per_peer = 4;
+    config.abuse.directory_rate = high_rate();
+    config.abuse.mesh_auth_rate = high_rate();
+    let node = IrohNode::start_mesh(
+        secret(seed),
+        config,
+        worker.clone(),
+        source,
+        MeshServerConfig {
+            invite,
+            initial_revocations: Vec::new(),
+        },
+    )
+    .await
+    .expect("start mesh node");
+    let addr = node.addr();
+    block_next.store(true, Ordering::SeqCst);
+
+    let caller_invite = signed_invite(
+        &authority,
+        node_id_of(151),
+        now,
+        DEFAULT_MANIFEST_TTL_MS,
+        151,
+    );
+    let first_request = MeshDirectoryMessage::SyncRequest(MeshSyncRequest {
+        delegation: delegation_for(151, caller_invite.clone(), 180),
+        offers: MeshDirectoryView {
+            mesh_id: mesh_id(&authority),
+            members: Vec::new(),
+            revocations: Vec::new(),
+        },
+    });
+    let first_addr = addr.clone();
+    let first =
+        tokio::spawn(
+            async move { raw_mesh_directory_request(180, first_addr, &first_request).await },
+        );
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("manifest source entered");
+
+    let revoke_request = MeshDirectoryMessage::SyncRequest(MeshSyncRequest {
+        delegation: delegation_for(151, caller_invite, 181),
+        offers: MeshDirectoryView {
+            mesh_id: mesh_id(&authority),
+            members: Vec::new(),
+            revocations: vec![signed_revocation(
+                &authority,
+                MeshRevocationSubject::Member(node_id_of(151)),
+                now,
+            )],
+        },
+    });
+    match raw_mesh_directory_request(181, addr.clone(), &revoke_request).await {
+        MeshDirectoryMessage::Error(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::Overloaded);
+            assert_eq!(remote.message, "too many in-flight directory requests");
+        }
+        other => panic!("expected directory overload, got {other:?}"),
+    }
+    let snapshot = node.metrics();
+    assert_eq!(snapshot.directory_overloaded_total, 1);
+    assert_eq!(snapshot.mesh_auth_denied_total, 0);
+
+    release.notify_one();
+    let first_response = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("first directory request completes")
+        .expect("join");
+    assert!(matches!(
+        first_response,
+        MeshDirectoryMessage::SyncResponse(_)
+    ));
+    match raw_mesh_directory_request(181, addr, &revoke_request).await {
+        MeshDirectoryMessage::Error(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::HandlerFailed);
+            assert_eq!(remote.message, "mesh admission denied");
+        }
+        other => panic!("expected offered-revocation denial after release, got {other:?}"),
+    }
+    let snapshot = node.metrics();
+    assert_eq!(snapshot.mesh_auth_denied_total, 1);
+    assert_eq!(snapshot.directory_active, 0);
     node.shutdown().await.expect("shutdown node");
 }

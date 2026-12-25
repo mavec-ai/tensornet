@@ -19,9 +19,9 @@ use tensornet_iroh::directory::{
     write_directory_frame, write_directory_v2_frame,
 };
 use tensornet_iroh::{
-    ALPN_DIRECTORY, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, EndpointAddr,
-    EndpointOptions, IrohClient, IrohClientConfig, IrohError, IrohNode, IrohServerConfig,
-    SecretKey,
+    ALPN_DIRECTORY, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, AbuseConfig,
+    EndpointAddr, EndpointOptions, IrohClient, IrohClientConfig, IrohError, IrohNode,
+    IrohServerConfig, SecretKey,
 };
 use tensornet_ledger::Ledger;
 use tensornet_net::{
@@ -63,6 +63,7 @@ fn offline_server_config() -> IrohServerConfig {
         close_grace: Duration::from_millis(200),
         max_in_flight_requests: 8,
         max_in_flight_per_peer: 2,
+        abuse: AbuseConfig::default(),
     }
 }
 
@@ -1405,6 +1406,14 @@ struct SlowCancelService {
     stopped: Arc<Notify>,
 }
 
+struct NotifyOnDrop(Arc<Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 #[async_trait]
 impl NodeService for SlowCancelService {
     async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
@@ -1423,10 +1432,10 @@ impl NodeService for SlowCancelService {
         if !cancel {
             return self.inner.handle_infer_stream(request, deltas).await;
         }
+        let _stopped_on_drop = NotifyOnDrop(Arc::clone(&self.stopped));
         self.entered.notify_one();
         for index in 0..1000u32 {
             if deltas.send(format!("tok{index} ")).await.is_err() {
-                self.stopped.notify_one();
                 return Err(NetError::Handler("stream cancelled".to_owned()));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

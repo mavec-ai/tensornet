@@ -23,6 +23,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tensornet-crypto = { path = "../tensornet-crypto" }
 tensornet-engine = { path = "../tensornet-engine" }
 tensornet-ledger = { path = "../tensornet-ledger" }

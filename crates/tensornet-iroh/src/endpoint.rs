@@ -6,6 +6,7 @@ use std::time::Duration;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, RelayMode, SecretKey};
 
+use crate::abuse::AbuseConfig;
 use crate::{ALPN_DIRECTORY, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, IrohError};
 
 pub(crate) const PUBLIC_ALPNS: &[&[u8]] = &[
@@ -108,6 +109,9 @@ pub struct IrohServerConfig {
     pub max_in_flight_requests: usize,
     /// Maximum concurrent in-flight inference requests per remote peer.
     pub max_in_flight_per_peer: usize,
+    /// Abuse controls: connection caps, per-IP/per-key token buckets, directory
+    /// and mesh-auth concurrency caps, and the inference abort budget.
+    pub abuse: AbuseConfig,
 }
 
 impl Default for IrohServerConfig {
@@ -119,6 +123,7 @@ impl Default for IrohServerConfig {
             close_grace: DEFAULT_CLOSE_GRACE,
             max_in_flight_requests: DEFAULT_MAX_IN_FLIGHT,
             max_in_flight_per_peer: DEFAULT_MAX_IN_FLIGHT_PER_PEER,
+            abuse: AbuseConfig::default(),
         }
     }
 }
@@ -137,6 +142,7 @@ impl IrohServerConfig {
                 "max_in_flight_requests and max_in_flight_per_peer must be at least 1".to_owned(),
             ));
         }
+        self.abuse.validate()?;
         Ok(())
     }
 }
@@ -263,6 +269,15 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(bad_limits.validate(), Err(IrohError::Config(_))));
+        let mut bad_abuse = IrohServerConfig::default();
+        bad_abuse.abuse.max_connections = 0;
+        assert!(matches!(bad_abuse.validate(), Err(IrohError::Config(_))));
+        let mut bad_rate = IrohServerConfig::default();
+        bad_rate.abuse.inference_rate.key.burst = 0;
+        assert!(matches!(bad_rate.validate(), Err(IrohError::Config(_))));
+        let mut bad_per_ip = IrohServerConfig::default();
+        bad_per_ip.abuse.max_in_flight_per_ip = 0;
+        assert!(matches!(bad_per_ip.validate(), Err(IrohError::Config(_))));
         let bad_client = IrohClientConfig {
             infer_timeout: Duration::ZERO,
             ..Default::default()
