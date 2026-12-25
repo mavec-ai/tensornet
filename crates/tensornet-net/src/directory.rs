@@ -12,14 +12,15 @@
 //! - a valid self-revocation permanently blocks the node and removes its
 //!   cached manifest; one canonical revocation per node is kept (smallest
 //!   `(issued_unix_ms, signature)`);
-//! - manifests and remote revocations are bounded to [`MAX_DIRECTORY_MANIFESTS`]
-//!   and [`MAX_DIRECTORY_REVOCATIONS`] entries, with expired manifests pruned
-//!   for capacity before refusing new entries. A cache may pin one local node
-//!   id ([`DirectoryCache::pin_node`]): that node's own valid revocation is
-//!   always retained even when the remote revocation cache is full, so a
-//!   running node can never be crowded out of observing its own revocation.
-//!   Wire messages still carry at most [`MAX_DIRECTORY_REVOCATIONS`] entries
-//!   (callers pack with the pinned own record required).
+//! - remote manifests and remote revocations are bounded to
+//!   [`MAX_DIRECTORY_MANIFESTS`] and [`MAX_DIRECTORY_REVOCATIONS`] entries, with
+//!   expired remote manifests pruned for capacity before refusing new entries.
+//!   A cache may pin one local node id ([`DirectoryCache::pin_node`]): that
+//!   node's own valid manifest and revocation are always retained even when the
+//!   remote caches are full, so a running node can never be crowded out of
+//!   refreshing its own manifest or observing its own revocation. Wire messages
+//!   still carry at most 64 manifests/revocations (callers pack with the pinned
+//!   own record required).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,16 +108,26 @@ impl DirectoryCache {
         Self::default()
     }
 
-    /// Pins one local node id whose own valid revocation is retained even when
-    /// the remote revocation cache is full.
+    /// Pins one local node id whose own valid manifest and revocation are
+    /// retained even when the remote caches are full.
     ///
     /// The first pinned id wins: calling this again with a different id is
-    /// ignored so at most one pinned revocation slot can ever exist and the
-    /// cache stays bounded to `MAX_DIRECTORY_REVOCATIONS + 1` entries.
+    /// ignored so at most one pinned manifest slot and one pinned revocation
+    /// slot can ever exist and the cache stays bounded to
+    /// `MAX_DIRECTORY_MANIFESTS + 1` / `MAX_DIRECTORY_REVOCATIONS + 1` entries.
     pub fn pin_node(&mut self, node_id: NodeId) {
         if self.pinned_node.is_none() {
             self.pinned_node = Some(node_id);
         }
+    }
+
+    fn remote_manifest_count(&self) -> usize {
+        let pinned_present = self
+            .pinned_node
+            .is_some_and(|node| self.manifests.contains_key(&node));
+        self.manifests
+            .len()
+            .saturating_sub(usize::from(pinned_present))
     }
 
     fn remote_revocation_count(&self) -> usize {
@@ -128,7 +139,8 @@ impl DirectoryCache {
             .saturating_sub(usize::from(pinned_present))
     }
 
-    /// Number of cached manifests (including expired ones not yet pruned).
+    /// Number of cached manifests (including a pinned own manifest and expired
+    /// entries not yet pruned).
     #[must_use]
     pub fn manifest_count(&self) -> usize {
         self.manifests.len()
@@ -184,14 +196,18 @@ impl DirectoryCache {
             self.manifests.insert(node_id, manifest);
             return Ok(ObserveOutcome::Updated);
         }
-        if self.manifests.len() >= MAX_DIRECTORY_MANIFESTS {
-            // Expired manifests can never be used again; prune them to make
-            // room. Note: under mixed TTLs, pruning drops the entry's issue
-            // floor too (a longer-TTL older manifest could then be accepted);
-            // this bounded-cache residual is documented in the threat model.
-            self.manifests
-                .retain(|_, cached| cached.manifest.expires_unix_ms >= now_unix_ms);
-            if self.manifests.len() >= MAX_DIRECTORY_MANIFESTS {
+        let is_pinned = self.pinned_node == Some(node_id);
+        if !is_pinned && self.remote_manifest_count() >= MAX_DIRECTORY_MANIFESTS {
+            // Expired remote manifests can never be used again; prune them to
+            // make room while keeping the pinned own manifest slot.
+            // Note: under mixed TTLs, pruning drops the entry's issue floor too
+            // (a longer-TTL older manifest could then be accepted); this
+            // bounded-cache residual is documented in the threat model.
+            let pinned = self.pinned_node;
+            self.manifests.retain(|node, cached| {
+                Some(*node) == pinned || cached.manifest.expires_unix_ms >= now_unix_ms
+            });
+            if self.remote_manifest_count() >= MAX_DIRECTORY_MANIFESTS {
                 return Ok(ObserveOutcome::CapacityReached);
             }
         }
@@ -649,6 +665,106 @@ mod tests {
         assert_eq!(cache.revocation_count(), MAX_DIRECTORY_REVOCATIONS + 1);
         assert!(cache.is_revoked(pinned_id));
         assert!(!cache.is_revoked(replacement_identity.node_id()));
+    }
+
+    #[test]
+    fn pinned_own_manifest_survives_full_remote_manifest_cache() {
+        let pinned_identity = Identity::from_seed([220u8; 32]);
+        let pinned_id = pinned_identity.node_id();
+        let mut cache = DirectoryCache::new();
+        cache.pin_node(pinned_id);
+        // Insert the own manifest, let it expire, then let a hostile peer fill
+        // the remote manifest cache. Pruning must not evict the pinned slot.
+        let own_initial = manifest(&pinned_identity, NOW, 4_096);
+        assert_eq!(
+            cache
+                .observe_manifest(own_initial, NOW)
+                .expect("own initial manifest"),
+            ObserveOutcome::Accepted
+        );
+        let later = NOW + DEFAULT_MANIFEST_TTL_MS + 1;
+        for index in 1..=u8::try_from(MAX_DIRECTORY_MANIFESTS).expect("fits") {
+            let remote = Identity::from_seed([index; 32]);
+            assert_eq!(
+                cache
+                    .observe_manifest(manifest(&remote, later, 4_096), later)
+                    .expect("remote manifest"),
+                ObserveOutcome::Accepted
+            );
+        }
+        assert_eq!(cache.manifest_count(), MAX_DIRECTORY_MANIFESTS + 1);
+        // Incoming remote traffic at capacity prunes expired *remote* entries
+        // only: the expired pinned manifest must survive the prune pass, so
+        // the cache still holds 65 entries afterwards.
+        let extra = Identity::from_seed([221u8; 32]);
+        assert_eq!(
+            cache
+                .observe_manifest(manifest(&extra, later, 4_096), later)
+                .expect("extra remote"),
+            ObserveOutcome::CapacityReached
+        );
+        assert_eq!(
+            cache.manifest_count(),
+            MAX_DIRECTORY_MANIFESTS + 1,
+            "expired pinned manifest must not be pruned under capacity pressure"
+        );
+
+        // Refreshing the own source manifest replaces the expired pinned entry
+        // even though the remote manifest cache is full.
+        let own_refreshed = manifest(&pinned_identity, later, 4_096);
+        assert_eq!(
+            cache
+                .observe_manifest(own_refreshed.clone(), later)
+                .expect("own refresh"),
+            ObserveOutcome::Updated
+        );
+        assert_eq!(cache.manifest_count(), MAX_DIRECTORY_MANIFESTS + 1);
+        assert!(cache.manifests_at(later).contains(&own_refreshed));
+
+        // Re-pinning a different identity does not open a second pinned slot.
+        let replacement = Identity::from_seed([222u8; 32]);
+        cache.pin_node(replacement.node_id());
+        assert_eq!(
+            cache
+                .observe_manifest(manifest(&replacement, later, 4_096), later)
+                .expect("re-pin cannot add a second pinned manifest"),
+            ObserveOutcome::CapacityReached
+        );
+        assert_eq!(cache.manifest_count(), MAX_DIRECTORY_MANIFESTS + 1);
+    }
+
+    #[test]
+    fn pinned_manifest_can_be_inserted_when_remote_cache_is_full() {
+        let pinned_identity = Identity::from_seed([223u8; 32]);
+        let pinned_id = pinned_identity.node_id();
+        let mut cache = DirectoryCache::new();
+        cache.pin_node(pinned_id);
+        for index in 1..=u8::try_from(MAX_DIRECTORY_MANIFESTS).expect("fits") {
+            let remote = Identity::from_seed([index; 32]);
+            assert_eq!(
+                cache
+                    .observe_manifest(manifest(&remote, NOW, 4_096), NOW)
+                    .expect("remote manifest"),
+                ObserveOutcome::Accepted
+            );
+        }
+        assert_eq!(cache.manifest_count(), MAX_DIRECTORY_MANIFESTS);
+        let own = manifest(&pinned_identity, NOW, 4_096);
+        assert_eq!(
+            cache
+                .observe_manifest(own.clone(), NOW)
+                .expect("pinned insert at capacity"),
+            ObserveOutcome::Accepted
+        );
+        assert_eq!(cache.manifest_count(), MAX_DIRECTORY_MANIFESTS + 1);
+        assert!(cache.manifests_at(NOW).contains(&own));
+        let extra = Identity::from_seed([224u8; 32]);
+        assert_eq!(
+            cache
+                .observe_manifest(manifest(&extra, NOW, 4_096), NOW)
+                .expect("remote subject at capacity"),
+            ObserveOutcome::CapacityReached
+        );
     }
 
     #[test]
