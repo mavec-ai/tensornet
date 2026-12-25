@@ -902,6 +902,16 @@ mod tests {
         }
     }
 
+    struct NotifyOnDrop {
+        notify: Arc<Notify>,
+    }
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.notify.notify_one();
+        }
+    }
+
     struct GatedEngine {
         release: Arc<Notify>,
         finished: Arc<Notify>,
@@ -930,17 +940,19 @@ mod tests {
             request: &GenerateRequest,
             deltas: EngineDeltaSender,
         ) -> Result<Generation, EngineError> {
+            let _ended = NotifyOnDrop {
+                notify: Arc::clone(&self.finished),
+            };
             if request.model != "mock-tiny" {
                 return Err(EngineError::ModelNotOffered(request.model.clone()));
             }
             if deltas.send("Hello".to_owned()).await.is_err() {
-                self.finished.notify_one();
                 return Err(EngineError::GenerationFailed(
                     "stream consumer closed".to_owned(),
                 ));
             }
             self.release.notified().await;
-            let result = if deltas.send(" world".to_owned()).await.is_err() {
+            if deltas.send(" world".to_owned()).await.is_err() {
                 Err(EngineError::GenerationFailed(
                     "stream consumer closed".to_owned(),
                 ))
@@ -950,9 +962,7 @@ mod tests {
                     prompt_tokens: 1,
                     completion_tokens: 2,
                 })
-            };
-            self.finished.notify_one();
-            result
+            }
         }
     }
 
@@ -1090,7 +1100,7 @@ mod tests {
             coordinator,
             client_id,
             worker_id,
-            release,
+            release: _release,
             finished,
         } = gated_app(100_000).await;
         let response = app.oneshot(gated_stream_request()).await.expect("response");
@@ -1114,10 +1124,11 @@ mod tests {
         }
         assert!(saw_hello, "first delta must arrive before disconnect");
         drop(body);
-        release.notify_one();
+        // Dropping the SSE body cancels the pending engine future (its drop
+        // guard signals `finished`) without waiting for the gate to open.
         tokio::time::timeout(Duration::from_secs(2), finished.notified())
             .await
-            .expect("engine finished after release");
+            .expect("engine future cancelled after disconnect");
         // Allow the coordinator task to observe the dropped consumer and exit.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
