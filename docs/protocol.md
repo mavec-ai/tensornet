@@ -1,4 +1,4 @@
-# Protocol (M4-D-1)
+# Protocol (M4-D-2)
 
 ## Canonical encoding
 
@@ -148,8 +148,9 @@ A self-revocation permanently retires a node identity independently of manifest 
 
 `SignedRevocation = { revocation: Revocation, signature: Vec<u8> }`; signature =
 `Ed25519(signer = revocation.node_id, "tensornet.revocation.v1" || postcard(Revocation))`
-(64 bytes). Only self-revocations are accepted (`sign` requires `node_id ==
-identity.node_id()`); third-party/private-mesh authority revocation is **not** part of M4-D-1.
+(64 bytes). Only self-revocations are accepted for this public record (`sign` requires
+`node_id == identity.node_id()`); private-mesh authority revocations are separate M4-D-2
+mesh records below and never enter public `DirectoryView`.
 `verify_at(now_unix_ms)` validates schema/issued, rejects `issued > now + 5 min`, and verifies
 the 64-byte signature. Revocations do not expire.
 
@@ -234,7 +235,67 @@ round-trips every delta through a `WireBody::StreamChunk` frame (`encode_frame` 
 fallback streaming is legal for any output up to `MAX_OUTPUT_BYTES`. Caller disconnect maps
 to `NetError::Transport("stream consumer disconnected")`.
 
-## P2P transport (iroh/QUIC, M4-B/M4-C/M4-D-1)
+### Mesh invitations, authority revocations, delegations and membership (M4-D-2)
+
+Private meshes use a separate, mesh-scoped record family in `tensornet-net::mesh`. `MeshId`
+is the 32-byte authority Ed25519 public key, equal to the authority's `NodeId` (hex `Display`);
+the authority key signs invites and revocations. Public manifest/revocation formats are
+unchanged and never carry mesh fields.
+
+| Record | Schema/domain | Fields / rules |
+|---|---|---|
+| `MeshInvite`, `SignedMeshInvite` | schema 1, `tensornet.mesh.invite.v1` | `{ schema, mesh_id, invitee: NodeId, issued_unix_ms, expires_unix_ms, nonce: [u8; 16] }`; `issued > 0`, `expires > issued`, TTL `<= 30 days`, non-zero nonce; signed by authority `mesh_id`; `verify_at(now)` checks not-future beyond 5 min skew, `now <= expires` (expired when `now > expires`), 64-byte signature. Accessors: `mesh_id()`, `invitee()`, `nonce()`, `expires_unix_ms()`. |
+| `MeshRevocation`, `SignedMeshRevocation` | schema 1, `tensornet.mesh.revocation.v1` | `{ schema, mesh_id, subject: MeshRevocationSubject, issued_unix_ms, reason }`; subject `Member(NodeId)` (frozen variant 0) or `Invite([u8; 16])` (frozen variant 1, non-zero nonce); permanent; 5 min future-skew + 64-byte authority signature. Schema-1 variant/field order is token/wire format; canonical earliest `(issued_unix_ms, signature)` per subject keeps the earliest reason (operators revoke once with the desired reason). |
+| `MeshDelegation` | `tensornet.mesh.delegate.v1` | `{ invite: SignedMeshInvite, delegate: NodeId, proof: Vec<u8> }`; `sign(invitee, invite, delegate)` requires invitee == invite invitee and a valid authority-signed invite; proof = 64-byte Ed25519 by invitee over the `tensornet.mesh.delegate.v1` domain concatenated with `postcard(SignedMeshInvite)` and `delegate.as_bytes()`; `verify_at(now)` verifies embedded invite at now and proof. Handlers require `delegate == connection.remote_id()`, mesh match and no caller revocation. |
+| `MeshMember` | — | `{ invite: SignedMeshInvite, manifest: SignedNodeManifest }`; `verify_at(mesh_id, now)` requires invite mesh == expected, invite valid at now, `invite.invitee() == manifest.node_id`, manifest valid at now. |
+| `MeshDirectoryView` | — | `{ mesh_id, members: Vec<MeshMember>, revocations: Vec<SignedMeshRevocation> }`; caps 64/64; `validate_structure()` checks schema/caps/signature lengths (64-byte invite/manifest/revocation), all records mesh id == view mesh id, invitee == manifest node, structural validation (no crypto/time); `verified_members_at(now)` verifies revocations first then members (invalid/wrong-mesh/revoked dropped per record); `verified_manifests_at(now)` maps valid members to manifests. |
+
+`canonicalize_mesh_revocations(revocations, mesh_id, now)` verifies every input at `now` and
+same mesh (invalid/wrong-mesh/future is an error), allows raw duplicates and canonical losers,
+keeps the smallest `(issued_unix_ms, signature)` per subject, rejects more than 64 distinct
+subjects, and returns subject-sorted records.
+
+`MeshDirectoryCache` is single-mesh and bounded:
+- `pin_self(node_id, invite_nonce)` (first-wins) reserves the pinned own member slot, restricts
+  accepted members for that node to the pinned invite nonce (`PinnedInviteMismatch` otherwise),
+  and lets `Member(node_id)`/`Invite(invite_nonce)` revocations bypass capacity.
+- Members: at most 64 remote members + 1 pinned own member. `observe_member(member, now)`
+  verifies membership at the cache mesh; revoked member node/invite -> `Revoked`; identical
+  `Unchanged`; lower manifest `issued_unix_ms` `Stale`; higher `Updated`; equal manifest issue
+  keeps the smaller `(manifest.signature, invite.signature)` tuple (`Updated`/`Stale`);
+  new remote member at capacity prunes expired/invalid remote members (never the pinned own
+  member) before `CapacityReached`.
+- Revocations: at most 64 remote full records + pinned self-subject records (max 66 stored)
+  + up to 64 local tombstone subjects (`MAX_MESH_REVOCATION_TOMBSTONES`). `observe_revocation`
+  verifies mesh id, time, authority signature; keeps canonical smallest `(issued_unix_ms,
+  signature)` per subject; accepting/updating/observing-valid removes the matching member
+  (`Member(node)` with that node id, `Invite(nonce)` with that invite nonce). A new remote
+  subject at capacity still removes affected members, stores a tombstone subject when the
+  tombstone floor has room, returns `CapacityReached` without storing a full record, and
+  cannot resurrect that member on later merges while tombstoned; if the tombstone floor is also
+  full, only the current merge outcome remembers the subject. Tombstones have no full record
+  and are not included in wire snapshots; pinned self-subject revocations always become stored
+  records.
+- `merge_view(view, now) -> Result<MeshMergeOutcome, MeshError>`: wrong `view.mesh_id` returns
+  `MeshIdMismatch` before any mutation; otherwise revocations first then members, skipping every
+  per-record rejection (including pinned mismatch). `MeshMergeOutcome.revoked_subjects()`
+  contains every valid revocation subject observed in the view (stored, canonical-loser,
+  tombstoned, or capacity-rejected) with `revokes_member(node, invite_nonce)`; members in the
+  same view whose node/invite is revoked by the outcome/cache/tombstones are skipped
+  (same-merge anti-resurrection even at full tombstone floor).
+- Views: `members_at(now)`/`manifests_at(now)` return valid non-revoked entries sorted by
+  `NodeId`; `revocations()` returns stored full records sorted by subject;
+  `directory_view_at(now)` returns a `MeshDirectoryView`; `is_revoked(node, invite_nonce)` checks stored records
+  + tombstones; `is_active_member(node, now)` and `pinned_member_active(now)` drive admission/
+  serving; `member_count`, `revocation_count`, `tombstone_count` expose bounds for tests.
+
+Mesh tokens are `tensornet-mesh-invite-v1:` + lowercase hex of `postcard(SignedMeshInvite)`
+and `tensornet-mesh-revoke-v1:` + lowercase hex of `postcard(SignedMeshRevocation)`, each max
+4 KiB. Token decoders validate prefix/hex/payload structure and 64-byte signature length only;
+signature and time verification happen at use sites (`serve --mesh-invite`, startup helpers,
+`verify_at`).
+
+## P2P transport (iroh/QUIC, M4-B/M4-C/M4-D-1/M4-D-2)
 
 ### ALPNs and identity binding
 
@@ -246,6 +307,15 @@ to `NetError::Transport("stream consumer disconnected")`.
   response), kept for M4-B/M4-C peers.
 - `tensornet.directory.v2` — directory protocol v2 frames (M4-D-1): bounded manifest +
   revocation snapshot sync (`DirectoryMessageV2`).
+- `tensornet.directory.mesh.v1` — private-mesh directory sync frames (`MeshDirectoryMessage`,
+  version 1, 256 KiB cap, delegation + mesh view).
+- `tensornet.infer.mesh.v1` — private-mesh non-streaming inference: one `MeshAuth` preamble
+  frame (max 8 KiB) followed by the unchanged wire-v2 request/response frames.
+- `tensornet.infer.stream.mesh.v1` — private-mesh streaming inference: one `MeshAuth` preamble
+  frame followed by wire-v2 streaming request/chunks/terminal frames.
+
+Public nodes advertise only the four public ALPNs; private-mesh nodes advertise only the three
+mesh ALPNs (no public fallback in mesh mode; public clients cannot query mesh nodes).
 
 The QUIC/TLS endpoint key is the node's Ed25519 identity (`EndpointId` bytes == `NodeId`).
 On the server, `IrohNode::start` requires the manifest source to return at least one currently
@@ -377,14 +447,80 @@ conflict detection, or placement (`ModelNotHosted` if no valid host remains). Ol
 neither serve nor understand revocations; new clients still enforce locally known revocations
 against v1 manifests.
 
-### Peer and revocation tokens
+### Private-mesh protocol (`tensornet.directory.mesh.v1`, `tensornet.infer*.mesh.v1`, M4-D-2)
+
+Mesh frames use the same length/version envelope with version `1`:
+`[u32 frame_len][u16 version = 1][postcard(message)]`. Auth frames (`MeshAuth { delegation }`)
+have an 8 KiB cap; directory frames (`MeshDirectoryMessage::{SyncRequest(MeshSyncRequest {
+delegation, offers }), SyncResponse(MeshDirectoryView), Error(RemoteError)}`) have a 256 KiB
+cap. Decode/encode validation checks the declared length before allocation, version 1,
+`MeshDirectoryView::validate_structure` for offers/responses (64/64 caps, 64-byte signatures,
+mesh consistency, invitee == manifest node), delegation structure (invite structure, 64-byte
+invite signature, 64-byte proof) for `MeshAuth`/`SyncRequest`, `delegation.invite.mesh_id() ==
+offers.mesh_id`, and sanitized `RemoteError` rules. Time/signature verification runs in
+handlers/cache. `pack_mesh_view(view, required_member, fits)` preserves mesh id, inserts the
+first member matching `required_member` first (must fit, error propagates), then revocations,
+then remaining members, trimming optional records via the exact message encoder.
+
+Directory server (`IrohNode` mesh mode): read one `MeshDirectoryMessage` under `io_timeout`;
+wrong kind -> `Error(InvalidRequest, "expected a mesh directory sync request")`; require own
+membership valid at now (`Error(HandlerFailed, "mesh membership is revoked or expired")`);
+require `offers.mesh_id == local mesh` (`Error(InvalidRequest, "mesh id mismatch")`) before
+caller admission; verify caller delegation (`delegate == connection.remote_id()`, invite
+valid/unexpired, invite mesh == local, caller member/invite not revoked; else
+`Error(HandlerFailed, "mesh admission denied")`); merge offers (receiving
+`MeshMergeOutcome`, per-record rejections skipped); deny caller if outcome or updated cache
+revokes caller member/invite; deny own membership if outcome/updated cache revokes self;
+refresh own manifests from `ManifestSource` under `io_timeout`, filter own-node manifests,
+observe own member with pinned invite, re-check own membership + `pinned_member_active(now)`;
+snapshot cache, require own valid member present, pack with required own member, write
+`SyncResponse` under `io_timeout`, finish, wait `close_grace`. Unauthorized callers never
+mutate the cache; source/manifest/packing failures -> sanitized `Error(Internal, ...)`.
+
+Inference server (non-stream + stream): after accepting the bi-stream, read one `MeshAuth`
+frame and one bounded wire-v2 request frame under `io_timeout`; auth/request read/decode/timeout
+failures before a request id close the connection like the public path (protocol error / io
+timeout). After decoding the request, validate delegation + own membership; any failure writes
+exactly one terminal wire-v2 Error with the request id (`RemoteError::new(Some(request_id),
+HandlerFailed, "mesh admission denied" | "mesh membership is revoked or expired")`) and
+finishes without acquiring a limiter permit or calling the service. Own membership is
+re-checked before service in mesh mode. Passing requests use the unchanged wire-v2
+request/stream contract, timeouts, receipts and settlement. Mesh per-peer limiter key is the
+delegation invitee `NodeId` (multiple ephemeral delegates for one invitee share the cap);
+global limiter unchanged. Inference admission checks invite validity + revocation (not
+manifest expiry); directory serving requires both invite and manifest valid.
+
+Client (`IrohClient` mesh mode): bind with `MeshClientConfig { delegation,
+initial_revocations }`; `delegation.delegate` must equal the client endpoint node id,
+delegation verifies at now, initial revocations canonicalize/verify same mesh/cap, cache mesh
+id and pinned self must match the invite invitee/nonce (empty private cache is pinned), own
+revoked membership is rejected, endpoint advertises mesh ALPNs only. `directory_view`/
+`manifests`: require own membership valid at now (invite valid + cache not revoked invitee/
+invite nonce; else `Transport("mesh membership is revoked or expired")`); query all peers
+concurrently with existing connect/manifest/straggler/directory timeouts; per peer only
+`ALPN_DIRECTORY_MESH`, offer packed cache + own delegation, require `SyncResponse` mesh id
+match and a valid active member for the bootstrap node id, merge view via cache; after
+successes re-check own membership and return `DirectoryView { manifests: active member
+manifests, revocations: [] }` (mesh revocations remain in the mesh cache; no public fallback);
+0 successes -> transport error. `infer`/`infer_stream`: require own membership valid and target
+`is_active_member(target, now)` (else transport error before dialing), connect mesh inference
+ALPN, write `MeshAuth` then unchanged wire-v2 request; server errors surface as
+`NetError::Remote`. `add_mesh_revocation` verifies/observes into the mesh cache (mesh mode
+only; public client returns `IrohError::Mesh`). `MeshCacheHandle` from
+`IrohNode::mesh_cache_handle()` + `IrohClient::bind_mesh_with_cache` share one cache between
+node and client (CLI), so observations apply to both immediately; startup errors map to
+`IrohError::Mesh`.
+
+### Peer, revocation and mesh tokens
 
 A peer ticket is `tensornet-peer-v1:` followed by lowercase hex of `postcard(EndpointAddr)`
 (endpoint id + direct IP/relay addresses), max 8 KiB. Decoders validate prefix, hex length,
 postcard decoding (trailing bytes rejected) and Ed25519 endpoint id validity. A revocation
 token is `tensornet-revoke-v1:` followed by lowercase hex of
 `postcard(SignedRevocation)`, max 4 KiB; decoders validate prefix/hex/payload structure and
-signature length, and callers verify signature/time at current time.
+signature length, and callers verify signature/time at current time. Mesh invite/revocation
+tokens are described in the mesh section above (`tensornet-mesh-invite-v1:` /
+`tensornet-mesh-revoke-v1:`, max 4 KiB each).
 
 ### Inference RPC, timeouts, and limits
 
@@ -498,8 +634,10 @@ chains are already verified and tested; sharded execution produces them in M5.
 Before any settlement the coordinator fetches `Directory::directory_view()` and filters
 validly revoked nodes via `DirectoryView::verified_manifests_at(now)`; invalid/tampered/
 expired/future manifests are ignored and valid revocations remove their node before model
-selection. Revocations are self-signed in M4-D-1 (a stolen key cannot be revoked by a third
-party until private-mesh authority revocation lands in M4-D-2).
+selection. Public revocations are self-signed (a stolen public key cannot be revoked by a
+third party until M6 keystore/authority work); private-mesh members/invites have
+mesh-authority revocation from M4-D-2, enforced inside the mesh client/cache before the
+coordinator sees active member manifests.
 
 After receiving `InferResponse` from the selected `node` (selected from manifests whose
 signature and validity window verified at current time):
@@ -620,12 +758,12 @@ connection mid-stream, the delta receiver drops, generation is cancelled, and th
 not settled. The gateway always emits usage and `x_tensornet` on the finish chunk; client
 `stream_options` fields and `n>1` remain unsupported/ignored.
 
-## Open protocol items (M4-D-2+)
+## Open protocol items (M4-E+)
 
 - Connection reuse/pooling (still one QUIC connection per RPC); client SSE `stream_options`
   handling and `n>1` streaming (M4-E/M6).
-- Invitations/private meshes, mesh-scoped directory filtering, mesh-authority revocation
-  (M4-D-2); gossip transport addresses (not signed/carried in M4-D-1).
+- Gossip transport addresses (not signed/carried; tickets carry them), multi-mesh membership,
+  persisted directory/mesh/revocation floors and tombstones (M6).
 - Per-IP/per-key token-bucket rate limits, connection caps, directory request concurrency
   caps, streaming abort budgets (M4-E/M6).
 - Activation-level digests + full-activation audit replay with calibrated tolerances.

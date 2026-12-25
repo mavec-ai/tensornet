@@ -1,6 +1,106 @@
-# Architecture (M4-D-1)
+# Architecture (M4-D-2)
 
-## Scope of M4-D-1
+## Scope of M4-D-2
+
+M4-D-2 adds opt-in private meshes while keeping public M4-D-1 ALPNs/frames/caches, manifest
+schema 1, wire v2, streaming and the M2–M4-C trust loop unchanged:
+
+1. **Mesh records and cache (`tensornet-net::mesh`)**: `MeshId` is the mesh authority's
+   Ed25519 node id. Authority-signed `MeshInvite`/`SignedMeshInvite`
+   (`tensornet.mesh.invite.v1`: schema 1, `mesh_id`, `invitee`, `issued_unix_ms`,
+   `expires_unix_ms`, 16-byte non-zero `nonce`; TTL <= 30 days, 5 min future-skew, expiry)
+   and `MeshRevocation`/`SignedMeshRevocation` (`tensornet.mesh.revocation.v1`: schema 1,
+   `subject` = `Member(NodeId)` or `Invite([u8; 16])`, `issued_unix_ms`, `reason`; permanent,
+   frozen variant/field order) define membership and authority revocation.
+   `MeshDelegation` (`tensornet.mesh.delegate.v1`) is an invitee-signed proof binding an
+   ephemeral delegate endpoint id to the authority-signed invite. `MeshMember` pairs a signed
+   invite with the member's signed manifest (`invite.mesh_id == expected`, `invite.invitee ==
+   manifest.node_id`, both valid at `now`); `MeshDirectoryView` carries bounded members and
+   revocations with structural validation and `verified_members_at`/`verified_manifests_at`.
+   `canonicalize_mesh_revocations` verifies inputs, keeps the smallest `(issued_unix_ms,
+   signature)` per subject, accepts duplicates/canonical losers, rejects >64 distinct subjects,
+   and returns subject-sorted records.
+2. **Single-mesh bounded cache**: `MeshDirectoryCache` is constructed for one `MeshId` and
+   never mixes meshes (`merge_view` returns `MeshIdMismatch` without mutation).
+   `pin_self(node_id, invite_nonce)` (first-wins) reserves the local member slot, pins the
+   accepted invite nonce for that node (`PinnedInviteMismatch` rejects other nonces), and makes
+   `Member(node_id)`/`Invite(nonce)` self-subject revocations bypass capacity. Bounds:
+   64 remote members + 1 pinned own member; 64 remote full revocation records + pinned
+   self-subject records (max 66 stored) + up to 64 local revocation-subject tombstones for
+   valid remote revocations that could not be stored at capacity. Tombstones are local
+   enforcement only (not gossiped, no full record). `observe_member` applies deterministic
+   manifest freshness/tie-break (`(manifest.signature, invite.signature)`), drops revoked
+   nodes/invites, prunes expired remote members at capacity, and never prunes the pinned
+   member. `observe_revocation` keeps canonical earliest records per subject, removes the
+   matching member (by node or invite nonce) even at capacity, tombstones when room remains,
+   and returns `CapacityReached` when a remote full record cannot be stored.
+   `merge_view` applies revocations before members, skips every per-record rejection
+   (including pinned mismatch), returns `MeshMergeOutcome.revoked_subjects` containing every
+   valid revocation subject observed in the view (including capacity-rejected ones), and
+   skips members revoked by the outcome/cache/tombstones. `members_at`/`manifests_at` filter
+   valid non-revoked records sorted by `NodeId`; `revocations()` sorts by subject;
+   `directory_view_at` builds a `MeshDirectoryView`; `is_revoked` checks stored records +
+   tombstones; `is_active_member` and `pinned_member_active` support admission/serving.
+3. **Mesh wire protocol (`tensornet-iroh::mesh`)**: dedicated ALPNs
+   `tensornet.directory.mesh.v1`, `tensornet.infer.mesh.v1`,
+   `tensornet.infer.stream.mesh.v1` (public nodes advertise only the four public ALPNs; mesh
+   nodes advertise only the three mesh ALPNs). Version-1 frames reuse the shared internal
+   versioned framing helpers with a parameterized max size: auth frame `MeshAuth { delegation }`
+   maximum 8 KiB; directory frame `MeshDirectoryMessage::{SyncRequest(MeshSyncRequest {
+   delegation, offers }), SyncResponse(MeshDirectoryView), Error(RemoteError)}` maximum
+   256 KiB, caps 64 members/64 revocations. Validation uses `MeshDirectoryView::validate_structure`
+   plus delegation structural checks (invite structure, 64-byte invite signature, 64-byte
+   proof) for auth and sync messages and requires `delegation.invite.mesh_id() ==
+   offers.mesh_id`; time/signature verification runs in handlers/cache. `pack_mesh_view(view,
+   required_member, fits)` preserves mesh id, inserts the first member matching
+   `required_member` first (errors propagate), then revocations, then remaining members,
+   trimming optional records by exact encoder validation/frame budget.
+4. **Mesh runtime + shared cache (`tensornet-iroh::server`, `client`, `endpoint`)**:
+   `IrohNode::start_mesh` binds mesh-only ALPNs, validates invite (`invitee == node id`,
+   signed/unexpired), canonicalizes/seeds initial mesh revocations after `pin_self`, rejects
+   own revoked membership, observes its own `MeshMember` from `ManifestSource`, and serves
+   mesh directory + inference handlers. `MeshServerConfig`, `MeshClientConfig`,
+   `MeshCacheHandle` are public; `IrohNode::mesh_cache_handle()` returns an opaque shared cache
+   handle, and `IrohClient::bind_mesh_with_cache` binds a mesh client against it (CLI uses
+   this so node + coordinator client share observations); `bind_mesh` uses a private pinned
+   cache. Directory handler reads one request under `io_timeout`, checks own membership,
+   rejects foreign offers mesh id (`InvalidRequest, "mesh id mismatch"` before admission),
+   admits caller delegation (`delegate == connection.remote_id()`, invite valid/unexpired,
+   mesh match, caller member/invite not revoked; else `HandlerFailed, "mesh admission denied"`),
+   merges offers, denies callers revoked by the merge outcome/cache, re-checks own membership
+   with the outcome/cache, refreshes own source manifests (filters own node), observes own
+   member with pinned invite, requires `pinned_member_active`, packs with required own member,
+   and returns `SyncResponse` (source/packing failures `Internal`). Inference handlers (shared
+   with public mode) read a `MeshAuth` frame then one bounded wire-v2 request under
+   `io_timeout`; frame read/decode/timeout failures close like the public path; after a
+   decoded request, delegation/own-membership failures write one terminal wire-v2 Error with
+   the request id (`mesh admission denied` / `mesh membership is revoked or expired`) before
+   limiter/service; own membership is re-checked before service in mesh mode. Mesh limiter
+   keys on invitee node id (delegates for one invitee share the per-peer cap). Mesh client
+   directory queries use only `ALPN_DIRECTORY_MESH`, offer cache + delegation, require a
+   mesh-matching response containing the bootstrap's own valid active member, merge, re-check
+   own membership, and return active manifests + empty public revocations; mesh inference
+   requires own membership valid and target `is_active_member`, writes `MeshAuth` then the
+   unchanged wire-v2 request on mesh ALPNs (no public fallback). `add_mesh_revocation` seeds
+   a mesh client cache (public mode returns `IrohError::Mesh`).
+5. **Mesh tokens + CLI**: `tensornet-mesh-invite-v1:` / `tensornet-mesh-revoke-v1:` tokens
+   (lowercase hex postcard, max 4 KiB, structure/signature-length validation on decode,
+   crypto/time at use). CLI adds `tensornet id --identity-key <path>` (load/create worker key,
+   print full node id), `tensornet mesh init --mesh-key <path>` (load/create authority key,
+   print mesh id), `tensornet mesh invite --mesh-key <path> --invitee <node-id> [--ttl-hours
+   1..=720]` (existing authority key only, random non-zero nonce, prints token/mesh/invitee/
+   invite id/expiry/old-invite rotation hint), `tensornet mesh revoke --mesh-key <path>
+   (--member <node-id>|--invite-id <32-hex>) [--reason ...]` (existing key only; canonical
+   earliest reason), and `serve --p2p --mesh-invite <token>` (requires `--p2p`; manual
+   preflight requires existing `--identity-key` with dedicated help) plus repeatable
+   `--mesh-revocation <token>` (requires `--mesh-invite`). Preflight runs before bind/engine:
+   reject public `--revocation` mix, decode/verify invite + mesh revocations same mesh,
+   canonicalize/cap 64 distinct, reject own revoked member/invite, load existing worker key
+   only, require invitee match; then start mesh node and bind client with ephemeral key +
+   worker-signed delegation sharing the node cache; banner shows private-mesh tier, mesh id,
+   mesh revocation count; Ctrl-C cleanup unchanged.
+
+## Scope of M4-D-1 (delivered; public mode unchanged)
 
 M4-D-1 hardens directory discovery while keeping `NodeManifest` schema 1, directory protocol
 v1, wire v2, streaming, receipt schema, and ledger unchanged:
@@ -109,10 +209,11 @@ The M2/M3 local trust loop and the real llama.cpp worker are unchanged in behavi
   `demo`/`serve --identity-key` (`bench` is unchanged from M3). M4-C adds streaming through
   the gateway and coordinator while leaving non-streaming behavior unchanged.
 
-Still local/in-memory: ledger, audit lottery, directory freshness/revocation state (lost on
-restart), public tier only; no invitations/private meshes or mesh-authority revocation
-(M4-D-2), no connection pooling/reuse or abuse controls (M4-E/M6), no sharded ring (M5), no
-TEE/crypto tiers or OS sandbox (M6).
+Still local/in-memory: ledger, audit lottery, public directory freshness/revocation state and
+private-mesh member/revocation/tombstone state (lost on restart), public tier only for the
+gateway (private meshes are separate access-controlled groups, not TEE tiers); no multi-mesh
+membership per process, no connection pooling/reuse or abuse controls (M4-E/M6), no sharded
+ring (M5), no TEE/crypto tiers or OS sandbox (M6).
 
 ## Crate graph
 
@@ -125,11 +226,11 @@ tensornet-ledger        credits + stake + append-only journal (in-memory)
 tensornet-sched         fit-first whole-model ranking
 tensornet-engine        Engine trait (incl. streaming deltas) + deterministic MockEngine
 tensornet-llama         GGUF scanner, ModelManifest, Unix HTTP client (incl. incremental streaming), SSE engine, LlamaServerEngine
-tensornet-net           Directory/NodeTransport/NodeService/ManifestSource traits, DirectoryView/Cache, revocations, signed manifests, wire v2, LocalNetwork
-tensornet-iroh          iroh/QUIC transport: IrohNode server, IrohClient (Directory+NodeTransport), directory v1/v2, streaming ALPN, tickets/tokens
+tensornet-net           Directory/NodeTransport/NodeService/ManifestSource traits, DirectoryView/Cache, revocations, mesh records/views/cache, signed manifests, wire v2, LocalNetwork
+tensornet-iroh          iroh/QUIC transport: IrohNode server, IrohClient (Directory+NodeTransport), directory v1/v2, streaming ALPN, public + mesh ALPNs/messages, tickets/revocation/mesh tokens
 tensornet-node          Worker (sync + streaming), Coordinator (prepare/stream), LocalSwarm builders, build_coordinator helpers
 tensornet-gateway       axum router: /health, /v1/models, /v1/chat/completions (JSON + incremental SSE)
-tensornet-cli           `tensornet` binary: demo, serve (--p2p/--revocation), revoke, bench, --identity-key
+tensornet-cli           `tensornet` binary: demo, serve (--p2p/--revocation/--mesh-invite/--mesh-revocation), id, revoke, mesh init|invite|revoke, bench, --identity-key
 ```
 
 Rules:
@@ -695,7 +796,7 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
   the same filesystem view minus a scrubbed environment and a private cwd/HOME/TMPDIR. OS
   sandboxing (seccomp/Landlock/sandbox-exec) and resource limits are M6.
 - The socket lives in a `0700` directory owned by the process user; other OS users cannot
-  traverse it. Same-user processes can connect; the local operator is trusted in M4-D-1.
+  traverse it. Same-user processes can connect; the local operator is trusted in M4-D-2.
 - `llama-server` itself is third-party native code; the workspace `forbid(unsafe_code)` rule
   applies to TensorNet crates, not to this supervised child.
 - The GGUF scanner is a bounded metadata parser, not a full tensor validator or malware
@@ -740,38 +841,93 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
   the send stream to a writer task that owns the delta receiver; the handler keeps the permit
   until the terminal frame (or writer failure) completes.
 - `IrohClient` snapshots its `RwLock<BTreeMap<NodeId, EndpointAddr>>` peer map before awaiting
-  network I/O; `add_peer` is a brief synchronous write, and its `Mutex<DirectoryCache>` is held
-  only for synchronous cache reads/merges, never across `.await`.
+  network I/O; `add_peer` is a brief synchronous write, and its `Mutex<DirectoryCache>` /
+  shared `MeshCacheHandle` mutex are held only for synchronous cache reads/merges, never across
+  `.await`.
+- `MeshNodeState.cache` and `MeshClientState.cache` wrap `MeshDirectoryCache` in a short-lived
+  `std::sync::Mutex` (poison recovered); `MeshCacheHandle` is an opaque `Arc` clone shared by
+  the CLI mesh node and its delegated client so revocation/member observations apply to both
+  immediately. Mesh admission checks cache state before mutation, then re-checks caller/own
+  membership after merging offers; no cache lock is held across `.await` (source-manifest
+  refresh runs between short lock scopes).
 - `tensornet-gateway` streaming state owns the coordinator `JoinHandle` and delta receiver;
   dropping the SSE response drops the receiver, which cancels the coordinator request; the
   detached task exits after reporting consumer-disconnected without settling.
 
 ## Extension points (why this is reusable)
 
-| Trait / type | M4-D-1 implementation | Next implementation |
+| Trait / type | M4-D-2 implementation | Next implementation |
 |---|---|---|
 | `Engine` (`tensornet-engine`) | `MockEngine`, `LlamaServerEngine` + `generate_stream` bounded delta streaming | sharded layer adapter (M5) |
-| `Directory`, `DirectoryView`, `DirectoryCache` (`tensornet-net`) | `LocalNetwork` (loopback + revocations) and `IrohClient`/`IrohNode` (QUIC v2 gossip + v1 fallback, bounded freshness/revocation cache) | mesh-scoped directory filtering/authority revocation (M4-D-2) |
+| `Directory`, `DirectoryView`, `DirectoryCache` (`tensornet-net`) | `LocalNetwork` (loopback + revocations) and `IrohClient`/`IrohNode` (QUIC v2 gossip + v1 fallback, bounded freshness/revocation cache) | multi-mesh routing; persisted freshness/revocation state (M6) |
+| `MeshDirectoryCache`, `MeshDirectoryView`, `MeshDelegation`, `MeshCacheHandle` (`tensornet-net::mesh`, `tensornet-iroh`) | private-mesh admission, mesh-scoped gossip, shared node/client cache, authority revocation incl. bounded tombstone floor | multi-mesh membership; persisted mesh state / larger bounded stores (M6) |
 | `NodeTransport`, `NodeService` (`tensornet-net`) | `LocalNetwork` and `IrohClient`/`IrohNode` for non-streaming + streaming (`infer_stream`) with revoked-target refusal | connection pooling/reuse (M4-E/M6) |
-| `ManifestSource` (`tensornet-net`) | `Worker` signs fresh manifests; `IrohNode` caches/gossips them alongside revocations | mesh invitations/admission (M4-D-2) |
-| `Identity` store | `tensornet-identity` TNID key files + `TransportSecret`; CLI `--identity-key`/`revoke`; iroh key binding; self-revocation token | mesh authority keys / OS keystore (M4-D-2/M6) |
-| Node manifest + revocation | `SignedNodeManifest` and `SignedRevocation` verified at register, refresh, server send, gossip merge, client cache, and coordinator view filtering | mesh-authority revocation, persisted anti-rollback (M4-D-2/M6) |
-| Wire contract | framed v2 inference (non-stream + `StreamChunk`) + directory v2 snapshots over QUIC with v1 fallback; 64/64 caps, 256 KiB packing, timeouts, global/per-peer in-flight caps | connection reuse, token-bucket/connection caps, directory concurrency caps (M4-E/M6) |
+| `ManifestSource` (`tensornet-net`) | `Worker` signs fresh manifests; `IrohNode` caches/gossips them alongside revocations and refreshes own `MeshMember` in mesh mode | artifact provenance (M6) |
+| `Identity` store | `tensornet-identity` TNID key files + `TransportSecret`; CLI `--identity-key`/`revoke`/`id`/`mesh`; iroh key binding; public self-revocation and mesh authority invite/revocation tokens | OS keystore / device-bound identity, authority rotation/threshold (M6) |
+| Node manifest + revocation | `SignedNodeManifest`, `SignedRevocation` and `SignedMeshInvite`/`SignedMeshRevocation`/`MeshDelegation`/`MeshMember` verified at register/startup, refresh, server send, sync merge, client cache, admission, and coordinator view filtering | persisted anti-rollback/mesh floors (M6) |
+| Wire contract | framed v2 inference (non-stream + `StreamChunk`) + directory v1/v2 snapshots + version-1 mesh auth/directory frames over QUIC; 64/64 caps, 8 KiB auth / 256 KiB directory caps, packing, timeouts, global/per-peer in-flight caps (mesh keyed by invitee) | connection reuse, token-bucket/connection caps, directory concurrency caps (M4-E/M6) |
 | `Ledger` | in-memory map + journal | persistent ledger, global starter pool (M6) |
 | `AuditSelector` seed | deterministic demo seed from request id | public randomness beacon revealed after commitment (M6) |
 | `Placement` | whole-model fit-first | sharded ring planner (M5) |
 | `Tiers` | `Public` only at the gateway | Verified / Confidential / Private (M6) |
 | `ModelManifest` (`tensornet-llama`) | local GGUF scan + BLAKE3 pin; model digests advertised in signed node manifests | artifact fetch/provenance/allowlists (M6) |
 
-## M4-D-1 simplifications (explicit, not hidden)
+## M4-D-2 simplifications (explicit, not hidden)
+
+- **One mesh per process**: a node or client joins at most one private mesh; there is no
+  multi-mesh routing or public+mesh mode in one process. Separate processes are required for
+  another mesh or public operation.
+- **Identity-bound reusable invite**: invites bind one invitee node id and expire (<= 30 days)
+  but are not globally one-time-use; replay by the same identity is idempotent and the invitee
+  can mint delegations to ephemeral endpoints while valid. Issuing a new invite does not cancel
+  the old nonce until expiry or explicit `mesh revoke --invite-id`. No invite consumption
+  ledger; revoke old invite ids when rotating.
+- **Single authority trust root**: `MeshId` is the authority public key; no authority rotation,
+  chain, threshold signing, transparency log, or CRL. Rotating the authority creates a new mesh
+  id; authority key compromise controls that mesh (OS keystore/device binding M6). Raw authority
+  keys are TNID files like node keys; `mesh init`/`id` create them, `mesh invite`/`revoke` read
+  existing keys only.
+- **Bounded mesh caches + local-only tombstones**: 64 remote members + 1 pinned own member;
+  64 remote full revocation records + up to 2 pinned self-subject records; 64 local
+  revocation-subject tombstones. Tombstones are remembered locally but have no full record and
+  are not gossiped; valid authority revocations beyond 64 stored + 64 tombstone remote subjects
+  are forgotten after the offering merge (the merge outcome still honors them for that merge).
+  Crowding requires genuine authority-signed revocations (members cannot mint them); expired
+  remote member pruning can drop an issue floor under mixed TTLs (same class of residual as the
+  public cache); restart forgets membership/revocation/tombstone state until re-gossip/re-seed.
+  Persistence/larger bounded stores are M6.
+- **Revocation is propagated, not pushed**: a node that never receives a revocation (offline or
+  isolated) keeps operating locally; peers that know it deny and drop it. `--mesh-revocation`
+  seeds tokens and mesh sync offers propagate them; mesh gossip carries no dial addresses and
+  has no full eclipse/Sybil resistance.
+- **Inference admission vs manifest expiry**: mesh inference admission checks invite validity
+  and member/invite revocation (not manifest expiry); directory serving requires an active
+  pinned member record (invite + current manifest from `ManifestSource`). A running inference
+  stream is not aborted if own invite expires/revokes mid-stream; the next request fails
+  closed. Same class as public self-revocation mid-stream.
+- **Shared cache is opt-in API**: CLI uses `mesh_cache_handle()` + `bind_mesh_with_cache`, so
+  in-process server/client observations are shared. Standalone embedders binding separate
+  caches enforce only observations each has received/offered until records are exchanged.
+- **Mesh limiter key**: per-peer in-flight limiter keys on the delegation invitee id (so
+  ephemeral delegates for one invitee share the cap); a compromised invitee key can still open
+  many delegate endpoints, leaving only the global cap to bound it. No token buckets/connection
+  caps yet (M4-E/M6).
+- **Admission is access control/isolation, not anonymity**: QUIC encrypts payloads and
+  authenticates endpoints, but relays still observe connection metadata; mesh nodes are not
+  publicly discoverable and public nodes cannot answer mesh ALPNs.
+- **No public manifests in mesh**: mesh membership uses paired `MeshMember` records over mesh
+  ALPNs; `NodeManifest` schema 1 is unchanged, and mesh records never enter public
+  `DirectoryCache`/`DirectoryView`.
+
+## M4-D-1 simplifications (explicit, not hidden; public mode)
 
 - **In-memory freshness/revocation state**: `DirectoryCache` lives per process (server and
   client); a restart forgets manifest issue floors and revocations until peers re-gossip
   them. Manifest TTLs still bound staleness; persistence is deferred to M6.
-- **Self-revocation only**: M4-D-1 accepts only revocations signed by the revoked node key
-  itself. It supports honest retirement/rotation/key-compromise response while the owner
-  still holds the key; a thief holding a stolen key cannot be revoked by a third party until
-  private-mesh authority revocation (M4-D-2) / device-bound keystores (M6).
+- **Self-revocation only (public mode)**: public M4-D-1 accepts only revocations signed by the
+  revoked node key itself; a thief holding a stolen public key cannot be revoked by a third
+  party until device-bound keystores M6. Private-mesh members/invites have mesh-authority
+  revocation from M4-D-2 above.
 - **Bounded caches**: caches hold at most 64 remote manifests and 64 remote revocations plus
   a pinned own-identity slot for each (a running `IrohNode` pins itself, so its own manifest
   cannot be evicted by hostile manifest crowding and its own revocation always lands and is
@@ -780,7 +936,7 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
   capacity returns `CapacityReached` and is not stored (a cached manifest for the subject is
   still removed and same-merge manifest re-adds are blocked); `add_revocation`/startup report
   capacity errors, but long-term resurrection after capacity drops is possible and
-  self-generated revocations can crowd the remote cache until M4-D-2/M6 abuse controls/
+  self-generated revocations can crowd the remote cache until M4-E/M6 abuse controls/
   persistence.
 - **Expired-manifest pruning under mixed TTLs**: when the 64-remote manifest cache is full,
   expired remote entries are pruned to make room, which also drops their `issued_unix_ms`
@@ -795,8 +951,6 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
   direct discovery of newly gossiped nodes still requires peer tickets; old v1 peers neither
   understand nor propagate revocations (new clients still enforce locally known revocations
   against v1 responses), and there is no full eclipse/Sybil resistance yet.
-- **Invitations/private meshes are M4-D-2**: no mesh-scoped directory filtering, admission
-  control, or mesh-authority revocation in M4-D-1.
 - **One RPC per QUIC connection** (no pooling/multiplexing yet), for directory,
   non-streaming, and streaming RPCs. Streaming cancellation closes the connection. Pooling is
   deferred to M4-E/M6.
@@ -828,5 +982,6 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
   relay at startup; a ticket is a startup snapshot.
 - **Local demo**: without `--p2p`, identities/client swarms are ephemeral unless
   `--identity-key`, transport is in-process loopback, ledger is in-memory, single worker per
-  node, no OS sandbox for llama-server, no sharding/invitations/TEE/persistence. Gateway
+  node; private mesh requires `--p2p` + existing `--identity-key`, with no OS sandbox for
+  llama-server, no sharding/TEE/persistence. Gateway
   streaming goes through the same coordinator streaming path over loopback.
