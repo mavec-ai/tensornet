@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "TensorNet command-line interface (M2 local demo and gateway)"
+description = "TensorNet command-line interface (local demo, benchmark, gateway)"
 publish = false
 
 [lints]
@@ -22,6 +22,7 @@ serde_json.workspace = true
 tensornet-core = { path = "../tensornet-core" }
 tensornet-engine = { path = "../tensornet-engine" }
 tensornet-gateway = { path = "../tensornet-gateway" }
+tensornet-identity = { path = "../tensornet-identity" }
 tensornet-llama = { path = "../tensornet-llama" }
 tensornet-node = { path = "../tensornet-node" }
 thiserror.workspace = true

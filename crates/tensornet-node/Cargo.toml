@@ -21,6 +21,4 @@ tensornet-net = { path = "../tensornet-net" }
 tensornet-sched = { path = "../tensornet-sched" }
 tensornet-trust = { path = "../tensornet-trust" }
 thiserror.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true

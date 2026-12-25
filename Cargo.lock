@@ -1076,6 +1076,7 @@ dependencies = [
  "tensornet-core",
  "tensornet-engine",
  "tensornet-gateway",
+ "tensornet-identity",
  "tensornet-llama",
  "tensornet-node",
  "thiserror",

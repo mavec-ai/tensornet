@@ -14,10 +14,12 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use miette::Diagnostic;
 use tensornet_core::{ChatMessage, GenerateRequest, RequestId};
-use tensornet_engine::{Engine, EngineError};
+use tensornet_engine::{Engine, EngineError, MockEngine};
+use tensornet_identity::IdentityStoreError;
 use tensornet_llama::{LlamaConfig, LlamaError, LlamaServerEngine};
 use tensornet_node::local::{
-    LocalSwarm, build_local_swarm, build_swarm_with_engine, detected_device_profile,
+    LocalSwarm, build_local_swarm, build_swarm_with_engine, build_swarm_with_worker_identity,
+    default_device_profile, detected_device_profile,
 };
 use tensornet_node::{ChatOutcome, ChatRequest, NodeError};
 use thiserror::Error;
@@ -55,6 +57,9 @@ enum Command {
         /// Worker threads for llama-server
         #[arg(long, requires = "model")]
         threads: Option<u32>,
+        /// Persistent worker identity key file (load or create; 0600 in a private directory)
+        #[arg(long)]
+        identity_key: Option<PathBuf>,
     },
     /// Start an OpenAI-compatible gateway backed by the in-process swarm
     Serve {
@@ -70,6 +75,9 @@ enum Command {
         /// Worker threads for llama-server
         #[arg(long, requires = "model")]
         threads: Option<u32>,
+        /// Persistent worker identity key file (load or create; 0600 in a private directory)
+        #[arg(long)]
+        identity_key: Option<PathBuf>,
     },
     /// Benchmark greedy generation speed with a real GGUF model
     Bench {
@@ -191,6 +199,33 @@ impl CliError {
         }
     }
 
+    fn from_identity(error: IdentityStoreError) -> Self {
+        let help = match &error {
+            IdentityStoreError::InsecurePermissions { .. }
+            | IdentityStoreError::InsecureDirectory { .. }
+            | IdentityStoreError::WrongOwner { .. } => {
+                "Use a private directory owned by you (chmod 700 <dir>) and a 0600 key file (chmod 600 <path>)."
+            }
+            IdentityStoreError::InvalidFormat(_) => {
+                "The identity key file is malformed; restore it from backup or remove it to create a new identity."
+            }
+            IdentityStoreError::AlreadyExists(_) => {
+                "Pass --identity-key pointing at an existing key file or a new path."
+            }
+            IdentityStoreError::NotRegularFile(_) => {
+                "Pass --identity-key with a regular file path (not a symlink or directory)."
+            }
+            IdentityStoreError::MissingFileName(_) => {
+                "Pass --identity-key with a key file path that includes a file name."
+            }
+            _ => "Check that the --identity-key path and its parent directory are writable by you.",
+        };
+        Self {
+            message: error.to_string(),
+            help: help.to_owned(),
+        }
+    }
+
     fn io(message: String, help: &str) -> Self {
         Self {
             message,
@@ -210,13 +245,26 @@ async fn main() -> miette::Result<()> {
             model,
             llama_server,
             threads,
-        } => run_demo(&prompt, max_tokens, json, model, llama_server, threads).await,
+            identity_key,
+        } => {
+            run_demo(
+                &prompt,
+                max_tokens,
+                json,
+                model,
+                llama_server,
+                threads,
+                identity_key,
+            )
+            .await
+        }
         Command::Serve {
             addr,
             model,
             llama_server,
             threads,
-        } => run_serve(&addr, model, llama_server, threads).await,
+            identity_key,
+        } => run_serve(&addr, model, llama_server, threads, identity_key).await,
         Command::Bench {
             model,
             prompt,
@@ -262,19 +310,43 @@ async fn build_swarm(
     model: Option<PathBuf>,
     llama_server: Option<PathBuf>,
     threads: Option<u32>,
+    identity_key: Option<PathBuf>,
     audit_bps: u16,
 ) -> Result<(LocalSwarm, EngineKind), CliError> {
+    let worker_identity = match &identity_key {
+        Some(path) => Some(Arc::new(
+            tensornet_identity::load_or_create(path).map_err(CliError::from_identity)?,
+        )),
+        None => None,
+    };
     let Some(model_path) = model else {
-        let swarm = build_local_swarm(100_000, audit_bps)
-            .await
-            .map_err(CliError::from_node)?;
+        let swarm = match worker_identity {
+            Some(identity) => {
+                let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+                build_swarm_with_worker_identity(
+                    engine,
+                    identity,
+                    default_device_profile(),
+                    100_000,
+                    audit_bps,
+                )
+                .await
+            }
+            None => build_local_swarm(100_000, audit_bps).await,
+        }
+        .map_err(CliError::from_node)?;
         return Ok((swarm, EngineKind::Mock));
     };
     let engine = start_llama_engine(model_path, llama_server, threads).await?;
     let engine: Arc<dyn Engine> = Arc::new(engine);
-    let swarm = build_swarm_with_engine(engine, detected_device_profile(), 100_000, audit_bps)
-        .await
-        .map_err(CliError::from_node)?;
+    let device = detected_device_profile();
+    let swarm = match worker_identity {
+        Some(identity) => {
+            build_swarm_with_worker_identity(engine, identity, device, 100_000, audit_bps).await
+        }
+        None => build_swarm_with_engine(engine, device, 100_000, audit_bps).await,
+    }
+    .map_err(CliError::from_node)?;
     Ok((swarm, EngineKind::Llama))
 }
 
@@ -484,6 +556,7 @@ async fn run_demo(
     model: Option<PathBuf>,
     llama_server: Option<PathBuf>,
     threads: Option<u32>,
+    identity_key: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let max_allowed = tensornet_gateway::GATEWAY_MAX_TOKENS;
     if !(1..=max_allowed).contains(&max_tokens) {
@@ -492,7 +565,7 @@ async fn run_demo(
             "Pass --max-tokens 24 (the default) or any value up to 256.",
         ));
     }
-    let (swarm, engine) = build_swarm(model, llama_server, threads, 1_000).await?;
+    let (swarm, engine) = build_swarm(model, llama_server, threads, identity_key, 1_000).await?;
     let context_tokens = estimate_context_tokens(prompt);
     let started = Instant::now();
     let outcome = swarm
@@ -648,6 +721,7 @@ async fn run_serve(
     model: Option<PathBuf>,
     llama_server: Option<PathBuf>,
     threads: Option<u32>,
+    identity_key: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let parsed: SocketAddr = addr.parse().map_err(|_| {
         CliError::io(
@@ -655,7 +729,7 @@ async fn run_serve(
             "Use host:port, for example --addr 127.0.0.1:8080.",
         )
     })?;
-    let (swarm, engine) = build_swarm(model, llama_server, threads, 250).await?;
+    let (swarm, engine) = build_swarm(model, llama_server, threads, identity_key, 250).await?;
     let listener = tokio::net::TcpListener::bind(parsed)
         .await
         .map_err(|error| {
@@ -792,6 +866,58 @@ mod tests {
         assert_eq!(median(&mut [4.0, 1.0, 3.0, 2.0]), 2.5);
         assert_eq!(round_tenths(137.94), 137.9);
         assert_eq!(round_tenths(137.96), 138.0);
+    }
+
+    #[test]
+    fn identity_errors_map_to_actionable_help() {
+        let cases = [
+            (
+                IdentityStoreError::InsecurePermissions {
+                    path: PathBuf::from("/tmp/key"),
+                    mode: 0o644,
+                },
+                "chmod 600",
+            ),
+            (
+                IdentityStoreError::InsecureDirectory {
+                    path: PathBuf::from("/tmp"),
+                    reason: "shared".to_owned(),
+                },
+                "chmod 700",
+            ),
+            (
+                IdentityStoreError::WrongOwner {
+                    path: PathBuf::from("/tmp/key"),
+                    uid: 1,
+                    expected: 2,
+                },
+                "private directory",
+            ),
+            (
+                IdentityStoreError::InvalidFormat("bad".to_owned()),
+                "malformed",
+            ),
+            (
+                IdentityStoreError::AlreadyExists(PathBuf::from("/tmp/key")),
+                "--identity-key",
+            ),
+            (
+                IdentityStoreError::NotRegularFile(PathBuf::from("/tmp/key")),
+                "regular file",
+            ),
+            (
+                IdentityStoreError::MissingFileName(PathBuf::from("/")),
+                "includes a file name",
+            ),
+        ];
+        for (error, expected) in cases {
+            let mapped = CliError::from_identity(error);
+            assert!(
+                mapped.help.contains(expected),
+                "expected help to contain {expected:?}, got {:?}",
+                mapped.help
+            );
+        }
     }
 
     #[test]

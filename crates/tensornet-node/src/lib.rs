@@ -23,7 +23,9 @@ use tensornet_crypto::{Identity, SignedReceipt, digest, messages_digest, sign_re
 use tensornet_engine::Engine;
 use tensornet_ledger::{Account, Ledger, LedgerError};
 use tensornet_net::{
-    Directory, InferRequest, InferResponse, NetError, NodeManifest, NodeService, NodeTransport,
+    DEFAULT_MANIFEST_TTL_MS, Directory, InferRequest, InferResponse, MANIFEST_SCHEMA_V1,
+    ManifestError, NetError, NodeManifest, NodeService, NodeTransport, SignedNodeManifest,
+    unix_ms_now,
 };
 use tensornet_sched::SchedError;
 use tensornet_trust::{AuditSelector, TrustError, audit_seed_for, verify_chain};
@@ -81,15 +83,47 @@ impl Worker {
         }
     }
 
-    /// Manifest this worker registers with the directory.
-    #[must_use]
-    pub fn manifest(&self) -> NodeManifest {
-        NodeManifest {
+    /// Unsigned manifest body valid from `now_unix_ms` for the default TTL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError`] if the advertised engine/device/validity
+    /// fields are invalid (for example an engine offering no models).
+    pub fn manifest_body_at(&self, now_unix_ms: u64) -> Result<NodeManifest, ManifestError> {
+        let body = NodeManifest {
+            schema: MANIFEST_SCHEMA_V1,
             node_id: self.identity.node_id(),
             device: self.device.clone(),
             models: self.engine.models(),
             engine_digest: self.engine.engine_digest(),
-        }
+            issued_unix_ms: now_unix_ms,
+            expires_unix_ms: now_unix_ms.saturating_add(DEFAULT_MANIFEST_TTL_MS),
+        };
+        body.validate()?;
+        Ok(body)
+    }
+
+    /// Signs the worker manifest valid from `now_unix_ms` for the default TTL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError`] if the manifest is invalid or signing fails.
+    pub fn signed_manifest_at(
+        &self,
+        now_unix_ms: u64,
+    ) -> Result<SignedNodeManifest, ManifestError> {
+        SignedNodeManifest::sign(&self.identity, self.manifest_body_at(now_unix_ms)?)
+    }
+
+    /// Signs the worker manifest using the current wall-clock time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::InvalidManifest`] if the clock or manifest fields
+    /// are invalid.
+    pub fn signed_manifest(&self) -> Result<SignedNodeManifest, NetError> {
+        let now = unix_ms_now()?;
+        Ok(self.signed_manifest_at(now)?)
     }
 
     /// Serves one request and signs a receipt binding the work.
@@ -258,7 +292,9 @@ impl Coordinator {
     ///
     /// Returns transport errors or [`NodeError::ConflictingModelDigest`].
     pub async fn models(&self) -> Result<Vec<ModelProfile>, NodeError> {
-        let manifests = self.directory.manifests().await?;
+        let now = manifest_check_time()?;
+        let signed = self.directory.manifests().await?;
+        let manifests = verified_manifests_at(signed, now);
         let mut unique: BTreeMap<String, ModelProfile> = BTreeMap::new();
         for manifest in manifests {
             for model in manifest.models {
@@ -292,7 +328,9 @@ impl Coordinator {
             ));
         }
 
-        let manifests = self.directory.manifests().await?;
+        let now = manifest_check_time()?;
+        let signed = self.directory.manifests().await?;
+        let manifests = verified_manifests_at(signed, now);
         let Some(model) = find_unique_model(&manifests, &request.model)? else {
             return Err(NodeError::ModelNotHosted(request.model.clone()));
         };
@@ -442,6 +480,20 @@ impl Coordinator {
     }
 }
 
+fn manifest_check_time() -> Result<u64, NodeError> {
+    unix_ms_now().map_err(|err| NodeError::Transport(NetError::InvalidManifest(err)))
+}
+
+/// Keeps only signed manifests whose structure, validity window, and
+/// signature verify at `now_unix_ms`. Invalid entries from a directory are
+/// ignored so they cannot poison placement or produce bogus digest conflicts.
+fn verified_manifests_at(signed: Vec<SignedNodeManifest>, now_unix_ms: u64) -> Vec<NodeManifest> {
+    signed
+        .into_iter()
+        .filter_map(|signed| signed.verify_at(now_unix_ms).ok().map(|()| signed.manifest))
+        .collect()
+}
+
 fn find_unique_model(
     manifests: &[NodeManifest],
     model_id: &str,
@@ -469,7 +521,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use tensornet_core::{DeviceKind, RequestId};
+    use tensornet_core::{DeviceKind, Digest, RequestId};
     use tensornet_engine::{MOCK_MAX_TOKENS, MockEngine};
     use tensornet_net::{InferRequest, LocalNetwork, NetError, NodeService};
     use tensornet_trust::verify_chain;
@@ -483,6 +535,43 @@ mod tests {
             context_tokens: 32,
             max_tokens,
         }
+    }
+
+    fn signed_manifest_for(
+        identity: &Identity,
+        device: DeviceProfile,
+        model: ModelProfile,
+        engine_digest: Digest,
+        issued_unix_ms: u64,
+        expires_unix_ms: u64,
+    ) -> SignedNodeManifest {
+        let body = NodeManifest {
+            schema: MANIFEST_SCHEMA_V1,
+            node_id: identity.node_id(),
+            device,
+            models: vec![model],
+            engine_digest,
+            issued_unix_ms,
+            expires_unix_ms,
+        };
+        SignedNodeManifest::sign(identity, body).expect("sign test manifest")
+    }
+
+    fn signed_now(
+        identity: &Identity,
+        device: DeviceProfile,
+        model: ModelProfile,
+        engine_digest: Digest,
+    ) -> SignedNodeManifest {
+        let now = unix_ms_now().expect("clock");
+        signed_manifest_for(
+            identity,
+            device,
+            model,
+            engine_digest,
+            now,
+            now + DEFAULT_MANIFEST_TTL_MS,
+        )
     }
 
     #[tokio::test]
@@ -662,7 +751,7 @@ mod tests {
         ));
         network
             .register(
-                worker.manifest(),
+                worker.signed_manifest().expect("signed manifest"),
                 Arc::new(TamperingService {
                     inner: Arc::clone(&worker),
                 }),
@@ -723,12 +812,7 @@ mod tests {
                 reserve_mb: 512,
             },
         );
-        let mut failing_manifest = failing_worker.manifest();
-        failing_manifest.device = DeviceProfile {
-            kind: DeviceKind::Cpu,
-            memory_mb: 1_536,
-            reserve_mb: 512,
-        };
+        let failing_manifest = failing_worker.signed_manifest().expect("signed manifest");
         network
             .register(failing_manifest, Arc::new(FailingService))
             .await
@@ -744,7 +828,10 @@ mod tests {
             },
         ));
         network
-            .register(good_worker.manifest(), good_worker)
+            .register(
+                good_worker.signed_manifest().expect("signed manifest"),
+                good_worker,
+            )
             .await
             .expect("register good");
 
@@ -827,16 +914,16 @@ mod tests {
         let identity = Arc::new(Identity::from_seed([61u8; 32]));
         let engine = MockEngine::new();
         let model = engine.models()[0].clone();
-        let manifest = NodeManifest {
-            node_id: identity.node_id(),
-            device: DeviceProfile {
+        let manifest = signed_now(
+            &identity,
+            DeviceProfile {
                 kind: DeviceKind::Gpu,
                 memory_mb: 16_384,
                 reserve_mb: 2_048,
             },
-            models: vec![model.clone()],
-            engine_digest: engine.engine_digest(),
-        };
+            model.clone(),
+            engine.engine_digest(),
+        );
         network
             .register(
                 manifest,
@@ -925,16 +1012,16 @@ mod tests {
         let identity = Arc::new(Identity::from_seed([81u8; 32]));
         let engine = MockEngine::new();
         let model = engine.models()[0].clone();
-        let manifest = NodeManifest {
-            node_id: identity.node_id(),
-            device: DeviceProfile {
+        let manifest = signed_now(
+            &identity,
+            DeviceProfile {
                 kind: DeviceKind::Gpu,
                 memory_mb: 16_384,
                 reserve_mb: 2_048,
             },
-            models: vec![model.clone()],
-            engine_digest: engine.engine_digest(),
-        };
+            model.clone(),
+            engine.engine_digest(),
+        );
         network
             .register(
                 manifest,
@@ -1004,8 +1091,11 @@ mod tests {
                 reserve_mb: 2_048,
             },
         ));
-        let mut manifest = signer_worker.manifest();
+        let now = unix_ms_now().expect("clock");
+        let mut manifest = signer_worker.manifest_body_at(now).expect("manifest body");
         manifest.node_id = advertised.node_id();
+        let manifest =
+            SignedNodeManifest::sign(&advertised, manifest).expect("sign advertised manifest");
         network
             .register(
                 manifest,
@@ -1062,10 +1152,12 @@ mod tests {
                     reserve_mb: 2_048,
                 },
             ));
-            let mut manifest = worker.manifest();
+            let now = unix_ms_now().expect("clock");
+            let mut manifest = worker.manifest_body_at(now).expect("manifest body");
             if seed == 42 {
                 manifest.models[0].digest[0] ^= 0xff;
             }
+            let manifest = SignedNodeManifest::sign(&identity, manifest).expect("sign manifest");
             network.register(manifest, worker).await.expect("register");
         }
         let client = Arc::new(Identity::from_seed([43u8; 32]));
@@ -1085,6 +1177,110 @@ mod tests {
         assert!(matches!(
             coordinator.chat(request(8)).await,
             Err(NodeError::ConflictingModelDigest(_))
+        ));
+    }
+
+    struct StaticDirectory {
+        manifests: Vec<SignedNodeManifest>,
+    }
+
+    #[async_trait]
+    impl Directory for StaticDirectory {
+        async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError> {
+            Ok(self.manifests.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn malicious_directory_entries_are_filtered_before_selection() {
+        let engine = MockEngine::new();
+        let model = engine.models()[0].clone();
+        let device = DeviceProfile {
+            kind: DeviceKind::Cpu,
+            memory_mb: 4_096,
+            reserve_mb: 1_024,
+        };
+        let engine_digest = engine.engine_digest();
+        let now = unix_ms_now().expect("clock");
+
+        let good_id = Identity::from_seed([101u8; 32]);
+        let bad_id = Identity::from_seed([102u8; 32]);
+        let expired_id = Identity::from_seed([103u8; 32]);
+        let future_id = Identity::from_seed([104u8; 32]);
+
+        let valid = signed_now(&good_id, device.clone(), model.clone(), engine_digest);
+
+        // Tampered after signing; claims the same model id with a different digest.
+        let mut tampered = signed_now(&bad_id, device.clone(), model.clone(), engine_digest);
+        tampered.manifest.models[0].digest[0] ^= 0xff;
+
+        let expired = signed_manifest_for(
+            &expired_id,
+            device.clone(),
+            model.clone(),
+            engine_digest,
+            now - 10_000,
+            now - 5_000,
+        );
+        let future_issued = now + tensornet_net::MAX_MANIFEST_CLOCK_SKEW_MS + 60_000;
+        let future = signed_manifest_for(
+            &future_id,
+            device.clone(),
+            model.clone(),
+            engine_digest,
+            future_issued,
+            future_issued + 60_000,
+        );
+
+        // Pure filtering helper keeps only the valid entry.
+        let kept = verified_manifests_at(
+            vec![
+                valid.clone(),
+                tampered.clone(),
+                expired.clone(),
+                future.clone(),
+            ],
+            now,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].node_id, good_id.node_id());
+
+        // A tampered conflicting entry must not poison the model list.
+        let client = Arc::new(Identity::from_seed([105u8; 32]));
+        let directory = Arc::new(StaticDirectory {
+            manifests: vec![valid, tampered.clone(), expired.clone(), future],
+        });
+        let network = Arc::new(LocalNetwork::new());
+        let coordinator = Coordinator::new(
+            Arc::clone(&client),
+            directory,
+            network.clone(),
+            Ledger::new(),
+            AuditSelector::new(0).expect("selector"),
+            100_000,
+        )
+        .expect("coordinator");
+        let models = coordinator.models().await.expect("valid manifest wins");
+        assert_eq!(models, vec![model.clone()]);
+        assert_eq!(models[0].digest, model.digest);
+
+        // With only invalid entries there is no model and chat refuses locally.
+        let invalid_directory = Arc::new(StaticDirectory {
+            manifests: vec![tampered, expired],
+        });
+        let coordinator = Coordinator::new(
+            client,
+            invalid_directory,
+            network,
+            Ledger::new(),
+            AuditSelector::new(0).expect("selector"),
+            100_000,
+        )
+        .expect("coordinator");
+        assert!(coordinator.models().await.expect("models").is_empty());
+        assert!(matches!(
+            coordinator.chat(request(8)).await,
+            Err(NodeError::ModelNotHosted(model)) if model == "mock-tiny"
         ));
     }
 

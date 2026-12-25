@@ -1,19 +1,21 @@
 //! In-process loopback demo swarm used by the CLI and gateway tests.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use tensornet_core::{DeviceKind, DeviceProfile, ModelProfile, NodeId};
 use tensornet_crypto::Identity;
 use tensornet_engine::{Engine, MockEngine};
 use tensornet_ledger::Ledger;
-use tensornet_net::LocalNetwork;
+use tensornet_net::{DEFAULT_MANIFEST_TTL_MS, LocalNetwork};
 use tensornet_trust::AuditSelector;
 
 use crate::{Coordinator, NodeError, Worker};
 
 /// A ready-to-use local swarm: one worker, one coordinator, shared in-memory
-/// ledger and loopback network. Demo/test only: identities are fresh and
-/// never persisted.
+/// ledger and loopback network. Demo/test only. Identities are generated fresh
+/// unless the caller supplies them through [`build_swarm_with_identities`]
+/// (for example a worker identity loaded from a key file).
 pub struct LocalSwarm {
     pub coordinator: Arc<Coordinator>,
     pub worker_id: NodeId,
@@ -109,18 +111,111 @@ pub async fn build_swarm_with_engine(
         Arc::new(Identity::generate().map_err(|err| NodeError::Crypto(err.to_string()))?);
     let client_identity =
         Arc::new(Identity::generate().map_err(|err| NodeError::Crypto(err.to_string()))?);
+    build_swarm_with_identities(
+        engine,
+        worker_identity,
+        client_identity,
+        device,
+        starter_credit,
+        audit_bps,
+    )
+    .await
+}
+
+/// Builds a local swarm around any [`Engine`] with a caller-supplied worker
+/// identity and a fresh ephemeral client identity.
+///
+/// This is the ergonomic entry point for a persistent node identity loaded
+/// from a key file.
+///
+/// # Errors
+///
+/// Returns the same errors as [`build_swarm_with_identities`].
+pub async fn build_swarm_with_worker_identity(
+    engine: Arc<dyn Engine>,
+    worker_identity: Arc<Identity>,
+    device: DeviceProfile,
+    starter_credit: u64,
+    audit_bps: u16,
+) -> Result<LocalSwarm, NodeError> {
+    let client_identity =
+        Arc::new(Identity::generate().map_err(|err| NodeError::Crypto(err.to_string()))?);
+    build_swarm_with_identities(
+        engine,
+        worker_identity,
+        client_identity,
+        device,
+        starter_credit,
+        audit_bps,
+    )
+    .await
+}
+
+/// Interval at which a local swarm re-signs and refreshes its signed node
+/// manifest: half the default 24-hour TTL, leaving 12 hours of validity margin.
+pub const MANIFEST_REFRESH_INTERVAL: Duration = Duration::from_millis(DEFAULT_MANIFEST_TTL_MS / 2);
+
+/// Spawns a background manifest renewer that holds only weak references.
+///
+/// It exits once either the network or the worker is gone (or when the tokio
+/// runtime shuts down). Refresh failures are retried on the next tick.
+fn spawn_manifest_refresher(
+    network: Weak<LocalNetwork>,
+    worker: Weak<Worker>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let start = tokio::time::Instant::now() + interval;
+        let mut ticker = tokio::time::interval_at(start, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let (Some(network), Some(worker)) = (network.upgrade(), worker.upgrade()) else {
+                break;
+            };
+            if let Ok(manifest) = worker.signed_manifest() {
+                let _ = network.refresh_manifest(manifest).await;
+            }
+        }
+    })
+}
+
+/// Builds a local swarm around any [`Engine`] with caller-supplied identities.
+///
+/// Use this to keep a stable worker `NodeId` across restarts by passing an
+/// identity loaded from `tensornet-identity` (the client identity can stay
+/// ephemeral). The worker registers a freshly signed node manifest and a
+/// background task renews it at half the manifest TTL while the swarm lives.
+///
+/// # Errors
+///
+/// Returns an error if the engine offers no models, signing/registration
+/// fails, or audit selection/coordinator setup fails.
+pub async fn build_swarm_with_identities(
+    engine: Arc<dyn Engine>,
+    worker_identity: Arc<Identity>,
+    client_identity: Arc<Identity>,
+    device: DeviceProfile,
+    starter_credit: u64,
+    audit_bps: u16,
+) -> Result<LocalSwarm, NodeError> {
+    let models = engine.models();
+    let model = models.first().cloned().ok_or(NodeError::NoModelsOffered)?;
     let worker = Arc::new(Worker::new(Arc::clone(&worker_identity), engine, device));
-    let manifest = worker.manifest();
-    let model = manifest
-        .models
-        .first()
-        .cloned()
-        .ok_or(NodeError::NoModelsOffered)?;
+    let manifest = worker.signed_manifest().map_err(NodeError::Transport)?;
     let network = Arc::new(LocalNetwork::new());
+    let worker_weak = Arc::downgrade(&worker);
     network
         .register(manifest, worker)
         .await
         .map_err(NodeError::Transport)?;
+    // Detached task with weak references only: dropping the swarm/coordinator
+    // lets it exit on its next tick (or when the runtime shuts down).
+    let _refresh = spawn_manifest_refresher(
+        Arc::downgrade(&network),
+        worker_weak,
+        MANIFEST_REFRESH_INTERVAL,
+    );
     let ledger = Ledger::new();
     let audit = AuditSelector::new(audit_bps)?;
     let coordinator = Coordinator::new(
@@ -155,5 +250,81 @@ mod tests {
     #[test]
     fn default_profile_is_stable() {
         assert_eq!(default_device_profile().usable_memory_mb(), 6_144);
+    }
+
+    #[tokio::test]
+    async fn manifest_refresher_renews_registered_manifest() {
+        let network = Arc::new(LocalNetwork::new());
+        let identity = Arc::new(Identity::from_seed([93u8; 32]));
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let worker = Arc::new(Worker::new(
+            Arc::clone(&identity),
+            engine,
+            default_device_profile(),
+        ));
+        let service: Arc<dyn tensornet_net::NodeService> = worker.clone();
+        network
+            .register(worker.signed_manifest().expect("signed manifest"), service)
+            .await
+            .expect("register");
+        let first = network.list_manifests().await[0].clone();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let handle = spawn_manifest_refresher(
+            Arc::downgrade(&network),
+            Arc::downgrade(&worker),
+            Duration::from_millis(10),
+        );
+        let mut renewed = None;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let current = network.list_manifests().await[0].clone();
+            if current.manifest.issued_unix_ms > first.manifest.issued_unix_ms {
+                renewed = Some(current);
+                break;
+            }
+        }
+        handle.abort();
+
+        let renewed = renewed.expect("manifest should be renewed");
+        assert_eq!(renewed.manifest.node_id, identity.node_id());
+        assert!(renewed.manifest.issued_unix_ms > first.manifest.issued_unix_ms);
+        renewed
+            .verify_at(tensornet_net::unix_ms_now().expect("clock"))
+            .expect("renewed manifest verifies");
+    }
+
+    #[tokio::test]
+    async fn explicit_identities_are_preserved_across_builds() {
+        let worker_identity = Arc::new(Identity::from_seed([91u8; 32]));
+        let client_identity = Arc::new(Identity::from_seed([92u8; 32]));
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let swarm = build_swarm_with_identities(
+            engine,
+            Arc::clone(&worker_identity),
+            Arc::clone(&client_identity),
+            default_device_profile(),
+            100_000,
+            0,
+        )
+        .await
+        .expect("swarm");
+        assert_eq!(swarm.worker_id, worker_identity.node_id());
+        assert_eq!(swarm.client_id, client_identity.node_id());
+
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let second = build_swarm_with_identities(
+            engine,
+            worker_identity,
+            client_identity,
+            default_device_profile(),
+            100_000,
+            0,
+        )
+        .await
+        .expect("second swarm");
+        assert_eq!(second.worker_id, swarm.worker_id);
+        assert_eq!(second.client_id, swarm.client_id);
+        assert_eq!(second.model, swarm.model);
     }
 }
