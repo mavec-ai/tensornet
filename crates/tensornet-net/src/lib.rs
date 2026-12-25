@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tensornet_core::{ChatMessage, NodeId, RequestId};
 use tensornet_crypto::SignedReceipt;
 use thiserror::Error;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, mpsc};
 
 pub use manifest::{
     DEFAULT_MANIFEST_TTL_MS, MANIFEST_SCHEMA_V1, MANIFEST_SIGNING_DOMAIN,
@@ -29,6 +29,50 @@ pub use wire::{
     MAX_REQUEST_TOKENS, RemoteError, RemoteErrorCode, StreamChunk, WIRE_PROTOCOL_VERSION, WireBody,
     WireError, WireFrame, decode_frame, encode_frame, read_frame, write_frame,
 };
+
+/// Capacity of the bounded delta channel used by streaming inference.
+pub const STREAM_CHANNEL_CAPACITY: usize = 64;
+
+/// Sender side of the bounded delta channel used by streaming inference.
+pub type DeltaSender = mpsc::Sender<String>;
+
+/// Splits `text` into non-empty pieces of at most `max_bytes` bytes on UTF-8
+/// character boundaries. Returns an empty vector for empty input or
+/// `max_bytes == 0`. When `max_bytes` is smaller than one character's UTF-8
+/// encoding, that single character is yielded as its own chunk; production
+/// callers always use [`MAX_CHUNK_BYTES`].
+#[must_use]
+pub fn split_text_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
+    if text.is_empty() || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + max_bytes).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = text[start..]
+                .chars()
+                .next()
+                .map(|character| start + character.len_utf8())
+                .unwrap_or(text.len());
+        }
+        chunks.push(&text[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+async fn forward_text_deltas(deltas: &DeltaSender, text: &str) {
+    for chunk in split_text_chunks(text, MAX_CHUNK_BYTES) {
+        if deltas.send(chunk.to_owned()).await.is_err() {
+            return;
+        }
+    }
+}
 
 /// Inference request sent over the network.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +129,23 @@ pub trait Directory: Send + Sync {
 pub trait NodeTransport: Send + Sync {
     /// Sends `request` to `node` and waits for its response.
     async fn infer(&self, node: NodeId, request: InferRequest) -> Result<InferResponse, NetError>;
+
+    /// Sends `request` to `node`, forwarding non-empty text deltas to
+    /// `deltas` as they arrive, and returns the final response.
+    ///
+    /// The default implementation calls [`Self::infer`] and forwards the full
+    /// output in `<= MAX_CHUNK_BYTES` pieces; transports that can stream
+    /// should override it.
+    async fn infer_stream(
+        &self,
+        node: NodeId,
+        request: InferRequest,
+        deltas: DeltaSender,
+    ) -> Result<InferResponse, NetError> {
+        let response = self.infer(node, request).await?;
+        forward_text_deltas(&deltas, &response.output).await;
+        Ok(response)
+    }
 }
 
 /// Server side of a node: handles inference requests.
@@ -92,6 +153,23 @@ pub trait NodeTransport: Send + Sync {
 pub trait NodeService: Send + Sync {
     /// Serves one inference request.
     async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError>;
+
+    /// Serves one streaming inference request, forwarding deltas to `deltas`
+    /// as they are produced and returning the final response (whose signed
+    /// receipt binds the complete output).
+    ///
+    /// The default implementation calls [`Self::infer`] and forwards the full
+    /// output in `<= MAX_CHUNK_BYTES` pieces; services that can stream should
+    /// override it.
+    async fn infer_stream(
+        &self,
+        request: InferRequest,
+        deltas: DeltaSender,
+    ) -> Result<InferResponse, NetError> {
+        let response = self.infer(request).await?;
+        forward_text_deltas(&deltas, &response.output).await;
+        Ok(response)
+    }
 }
 
 /// Source of signed node manifests served to directory peers.
@@ -232,6 +310,144 @@ impl LocalNetwork {
             _ => Err(NetError::Decode("unexpected response frame".to_owned())),
         }
     }
+
+    /// Routes `request` to `node` while forwarding deltas as framed wire-v2
+    /// `StreamChunk` messages (each proven through `encode_frame`/
+    /// `decode_frame`) and returning the final framed response.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::UnknownNode`] for a missing node, wire/codec
+    /// errors as in [`Self::infer`], [`NetError::Remote`] when the handler
+    /// failed, or `NetError::Transport("stream consumer disconnected")` when
+    /// the caller dropped its delta receiver.
+    pub async fn infer_stream(
+        &self,
+        node: NodeId,
+        request: InferRequest,
+        deltas: DeltaSender,
+    ) -> Result<InferResponse, NetError> {
+        let service = {
+            let nodes = self.nodes.read().await;
+            nodes
+                .get(&node)
+                .map(|registered| Arc::clone(&registered.service))
+                .ok_or(NetError::UnknownNode(node))?
+        };
+        let request_frame = WireFrame::new(WireBody::Request(request));
+        let request_bytes = encode_frame(&request_frame).map_err(NetError::Wire)?;
+        let decoded = decode_frame(&request_bytes).map_err(NetError::Wire)?;
+        let WireBody::Request(request) = decoded.body else {
+            return Err(NetError::Decode("expected request frame".to_owned()));
+        };
+        let request_id = request.request_id.clone();
+        let (delta_tx, mut delta_rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+        let forward_request_id = request_id.clone();
+        let forward_deltas = deltas.clone();
+        let mut forwarder = tokio::spawn(async move {
+            let mut assembled = String::new();
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    () = forward_deltas.closed() => {
+                        return Err(NetError::Transport(
+                            "stream consumer disconnected".to_owned(),
+                        ));
+                    }
+                    delta = delta_rx.recv() => delta,
+                };
+                let Some(delta) = next else {
+                    break;
+                };
+                if delta.is_empty() {
+                    continue;
+                }
+                for piece in split_text_chunks(&delta, MAX_CHUNK_BYTES) {
+                    let total = assembled.len().checked_add(piece.len()).ok_or_else(|| {
+                        NetError::Transport("streamed output size overflow".to_owned())
+                    })?;
+                    if total > MAX_OUTPUT_BYTES {
+                        return Err(NetError::Transport(format!(
+                            "streamed output exceeds {MAX_OUTPUT_BYTES} bytes"
+                        )));
+                    }
+                    assembled.push_str(piece);
+                    let chunk_frame = WireFrame::new(WireBody::StreamChunk(StreamChunk {
+                        request_id: forward_request_id.clone(),
+                        delta: piece.to_owned(),
+                    }));
+                    let chunk_bytes = encode_frame(&chunk_frame).map_err(NetError::Wire)?;
+                    let decoded_chunk = decode_frame(&chunk_bytes).map_err(NetError::Wire)?;
+                    let WireBody::StreamChunk(chunk) = decoded_chunk.body else {
+                        return Err(NetError::Decode("expected stream chunk frame".to_owned()));
+                    };
+                    if forward_deltas.send(chunk.delta).await.is_err() {
+                        return Err(NetError::Transport(
+                            "stream consumer disconnected".to_owned(),
+                        ));
+                    }
+                }
+            }
+            if forward_deltas.is_closed() {
+                return Err(NetError::Transport(
+                    "stream consumer disconnected".to_owned(),
+                ));
+            }
+            Ok(assembled)
+        });
+        let mut service_future = service.infer_stream(request, delta_tx);
+        enum StreamRace {
+            Forwarded(Result<Result<String, NetError>, tokio::task::JoinError>),
+            Service(Box<Result<InferResponse, NetError>>),
+        }
+        let raced = tokio::select! {
+            biased;
+            forward_result = &mut forwarder => StreamRace::Forwarded(forward_result),
+            outcome_result = &mut service_future => StreamRace::Service(Box::new(outcome_result)),
+        };
+        let (outcome, assembled) = match raced {
+            StreamRace::Forwarded(forward_result) => {
+                let forward_result = forward_result.map_err(|err| {
+                    NetError::Transport(format!("stream forwarder task failed: {err}"))
+                })?;
+                match forward_result {
+                    Err(err) => return Err(err),
+                    Ok(assembled) => (service_future.await, assembled),
+                }
+            }
+            StreamRace::Service(outcome) => {
+                let assembled = forwarder.await.map_err(|err| {
+                    NetError::Transport(format!("stream forwarder task failed: {err}"))
+                })??;
+                (*outcome, assembled)
+            }
+        };
+        if let Ok(ref response) = outcome
+            && assembled != response.output
+        {
+            return Err(NetError::Transport(
+                "streamed chunks do not match final output".to_owned(),
+            ));
+        }
+        let body = match outcome {
+            Ok(response) => WireBody::Response(Box::new(response)),
+            Err(err) => {
+                let (code, message) = match err {
+                    NetError::Handler(message) => (RemoteErrorCode::HandlerFailed, message),
+                    other => (RemoteErrorCode::Internal, other.to_string()),
+                };
+                WireBody::Error(RemoteError::new(Some(request_id), code, message))
+            }
+        };
+        let response_frame = WireFrame::new(body);
+        let response_bytes = encode_frame(&response_frame).map_err(NetError::Wire)?;
+        let decoded = decode_frame(&response_bytes).map_err(NetError::Wire)?;
+        match decoded.body {
+            WireBody::Response(response) => Ok(*response),
+            WireBody::Error(error) => Err(NetError::Remote(error)),
+            _ => Err(NetError::Decode("unexpected response frame".to_owned())),
+        }
+    }
 }
 
 #[async_trait]
@@ -245,6 +461,15 @@ impl Directory for LocalNetwork {
 impl NodeTransport for LocalNetwork {
     async fn infer(&self, node: NodeId, request: InferRequest) -> Result<InferResponse, NetError> {
         LocalNetwork::infer(self, node, request).await
+    }
+
+    async fn infer_stream(
+        &self,
+        node: NodeId,
+        request: InferRequest,
+        deltas: DeltaSender,
+    ) -> Result<InferResponse, NetError> {
+        LocalNetwork::infer_stream(self, node, request, deltas).await
     }
 }
 
@@ -542,6 +767,434 @@ mod tests {
                 .await
                 .expect("list")
                 .is_empty()
+        );
+    }
+
+    fn signed_response(
+        identity: &Identity,
+        model_profile: &ModelProfile,
+        request_id: RequestId,
+        output: String,
+    ) -> InferResponse {
+        let receipt = sign_receipt(
+            identity,
+            ReceiptBody {
+                schema: RECEIPT_SCHEMA_V1,
+                request_id: request_id.clone(),
+                chunk: 0,
+                layer_lo: 0,
+                layer_hi: model_profile.layers,
+                model_digest: model_profile.digest,
+                engine_digest: [9u8; 32],
+                input_digest: [1u8; 32],
+                output_digest: [2u8; 32],
+                accepted_tokens: 1,
+                nonce: [0u8; 16],
+                issued_unix_ms: 1,
+            },
+        )
+        .expect("sign receipt");
+        InferResponse {
+            request_id,
+            output,
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            receipt,
+        }
+    }
+
+    struct BigOutputService {
+        identity: Identity,
+        model: ModelProfile,
+        output: String,
+    }
+
+    #[async_trait]
+    impl NodeService for BigOutputService {
+        async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+            Ok(signed_response(
+                &self.identity,
+                &self.model,
+                request.request_id,
+                self.output.clone(),
+            ))
+        }
+    }
+
+    struct DeltaService {
+        identity: Identity,
+        model: ModelProfile,
+        deltas: Vec<String>,
+    }
+
+    #[async_trait]
+    impl NodeService for DeltaService {
+        async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+            let output = self.deltas.concat();
+            Ok(signed_response(
+                &self.identity,
+                &self.model,
+                request.request_id,
+                output,
+            ))
+        }
+
+        async fn infer_stream(
+            &self,
+            request: InferRequest,
+            deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            for delta in &self.deltas {
+                if deltas.send(delta.clone()).await.is_err() {
+                    return Err(NetError::Handler("stream consumer closed".to_owned()));
+                }
+            }
+            self.infer(request).await
+        }
+    }
+
+    struct DirectTransport {
+        identity: Identity,
+        output: String,
+    }
+
+    #[async_trait]
+    impl NodeTransport for DirectTransport {
+        async fn infer(
+            &self,
+            _node: NodeId,
+            request: InferRequest,
+        ) -> Result<InferResponse, NetError> {
+            Ok(signed_response(
+                &self.identity,
+                &model(),
+                request.request_id,
+                self.output.clone(),
+            ))
+        }
+    }
+
+    async fn collect_stream(
+        network: &LocalNetwork,
+        node: NodeId,
+        request: InferRequest,
+    ) -> (Result<InferResponse, NetError>, Vec<String>) {
+        let (tx, mut rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+        let collect = tokio::spawn(async move {
+            let mut deltas = Vec::new();
+            while let Some(delta) = rx.recv().await {
+                assert!(!delta.is_empty());
+                assert!(delta.len() <= MAX_CHUNK_BYTES);
+                deltas.push(delta);
+            }
+            deltas
+        });
+        let result = NodeTransport::infer_stream(network, node, request, tx).await;
+        let deltas = collect.await.expect("collect");
+        (result, deltas)
+    }
+
+    #[test]
+    fn split_text_chunks_respects_utf8_boundaries_and_caps() {
+        assert!(split_text_chunks("", 64).is_empty());
+        assert!(split_text_chunks("abc", 0).is_empty());
+        assert_eq!(split_text_chunks("abcdef", 3), vec!["abc", "def"]);
+        assert_eq!(split_text_chunks("abc", 1), vec!["a", "b", "c"]);
+        assert_eq!(split_text_chunks("aé😀b", 2), vec!["a", "é", "😀", "b"]);
+        assert_eq!(split_text_chunks("aé😀b", 4), vec!["aé", "😀", "b"]);
+        let long = "x".repeat(200_000);
+        let chunks = split_text_chunks(&long, MAX_CHUNK_BYTES);
+        assert!(chunks.len() > 1);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| !chunk.is_empty() && chunk.len() <= MAX_CHUNK_BYTES)
+        );
+        assert_eq!(chunks.concat(), long);
+    }
+
+    #[tokio::test]
+    async fn default_service_stream_splits_large_output_into_wire_legal_chunks() {
+        let identity = Identity::from_seed([21u8; 32]);
+        let node_id = identity.node_id();
+        let network = Arc::new(LocalNetwork::new());
+        let output = format!("{}😀tail", "é".repeat(40_000));
+        assert!(output.len() > MAX_CHUNK_BYTES);
+        network
+            .register(
+                manifest(&identity),
+                Arc::new(BigOutputService {
+                    identity: identity.clone(),
+                    model: model(),
+                    output: output.clone(),
+                }),
+            )
+            .await
+            .expect("register");
+        let (result, deltas) = collect_stream(network.as_ref(), node_id, request("hi")).await;
+        let response = result.expect("stream response");
+        assert_eq!(response.output, output);
+        assert_eq!(response.receipt.signer, node_id);
+        assert!(deltas.len() > 1, "large output must span multiple chunks");
+        assert_eq!(deltas.concat(), output);
+    }
+
+    #[tokio::test]
+    async fn native_streaming_service_forwards_deltas_in_order() {
+        let identity = Identity::from_seed([22u8; 32]);
+        let node_id = identity.node_id();
+        let network = Arc::new(LocalNetwork::new());
+        let deltas_in = vec![
+            "The".to_owned(),
+            " capital".to_owned(),
+            String::new(),
+            " of France".to_owned(),
+            ".".to_owned(),
+        ];
+        network
+            .register(
+                manifest(&identity),
+                Arc::new(DeltaService {
+                    identity: identity.clone(),
+                    model: model(),
+                    deltas: deltas_in.clone(),
+                }),
+            )
+            .await
+            .expect("register");
+        let (result, deltas) = collect_stream(network.as_ref(), node_id, request("hi")).await;
+        let response = result.expect("stream response");
+        assert_eq!(response.output, "The capital of France.");
+        assert_eq!(deltas, vec!["The", " capital", " of France", "."]);
+        assert_eq!(response.receipt.signer, node_id);
+    }
+
+    #[tokio::test]
+    async fn caller_disconnect_mid_stream_returns_transport_error() {
+        let identity = Identity::from_seed([23u8; 32]);
+        let node_id = identity.node_id();
+        let network = Arc::new(LocalNetwork::new());
+        let deltas_in: Vec<String> = (0..8).map(|index| format!("d{index}")).collect();
+        network
+            .register(
+                manifest(&identity),
+                Arc::new(DeltaService {
+                    identity: identity.clone(),
+                    model: model(),
+                    deltas: deltas_in,
+                }),
+            )
+            .await
+            .expect("register");
+        let (tx, mut rx) = mpsc::channel::<String>(1);
+        let task = tokio::spawn({
+            let network = Arc::clone(&network);
+            async move {
+                NodeTransport::infer_stream(network.as_ref(), node_id, request("hi"), tx).await
+            }
+        });
+        let first = rx.recv().await.expect("first delta");
+        assert_eq!(first, "d0");
+        drop(rx);
+        let error = task
+            .await
+            .expect("join")
+            .expect_err("cancelled stream must fail");
+        assert!(
+            matches!(error, NetError::Transport(ref message) if message.contains("stream consumer disconnected")),
+            "got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_unknown_node_and_remote_errors_propagate() {
+        let (network, _, _) = setup().await;
+        let unknown = NodeId::new([255u8; 32]);
+        let (tx, _rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+        let error = NodeTransport::infer_stream(network.as_ref(), unknown, request("hi"), tx)
+            .await
+            .expect_err("unknown node");
+        assert!(matches!(error, NetError::UnknownNode(id) if id == unknown));
+
+        let node_id = Directory::manifests(network.as_ref()).await.expect("list")[0]
+            .manifest
+            .node_id;
+        let (result, deltas) = collect_stream(network.as_ref(), node_id, request("fail")).await;
+        assert!(deltas.is_empty());
+        assert!(matches!(
+            result,
+            Err(NetError::Remote(error))
+                if error.code == RemoteErrorCode::HandlerFailed
+                    && error.message == "synthetic failure"
+        ));
+    }
+
+    #[tokio::test]
+    async fn default_transport_stream_fallback_splits_large_output() {
+        let identity = Identity::from_seed([24u8; 32]);
+        let output = "z".repeat(150_000);
+        let transport = DirectTransport {
+            identity: identity.clone(),
+            output: output.clone(),
+        };
+        let (tx, mut rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+        let collect = tokio::spawn(async move {
+            let mut deltas = Vec::new();
+            while let Some(delta) = rx.recv().await {
+                deltas.push(delta);
+            }
+            deltas
+        });
+        let response =
+            NodeTransport::infer_stream(&transport, identity.node_id(), request("hi"), tx)
+                .await
+                .expect("default stream transport");
+        let deltas = collect.await.expect("collect");
+        assert_eq!(response.output, output);
+        assert!(deltas.len() > 1);
+        assert!(
+            deltas
+                .iter()
+                .all(|delta| !delta.is_empty() && delta.len() <= MAX_CHUNK_BYTES)
+        );
+        assert_eq!(deltas.concat(), output);
+    }
+
+    #[tokio::test]
+    async fn echo_stream_matches_non_stream_response() {
+        let (network, node_id, _) = setup().await;
+        let non_stream = NodeTransport::infer(network.as_ref(), node_id, request("hi"))
+            .await
+            .expect("infer");
+        let (result, deltas) = collect_stream(network.as_ref(), node_id, request("hi")).await;
+        let streamed = result.expect("stream");
+        assert_eq!(deltas, vec!["echo:hi".to_owned()]);
+        assert_eq!(streamed, non_stream);
+    }
+
+    struct PendingService {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl NodeService for PendingService {
+        async fn infer(&self, _request: InferRequest) -> Result<InferResponse, NetError> {
+            Err(NetError::Handler("must stream".to_owned()))
+        }
+
+        async fn infer_stream(
+            &self,
+            _request: InferRequest,
+            _deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            self.entered.notify_one();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Err(NetError::Handler("pending service timed out".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_disconnect_before_first_delta_cancels_pending_service() {
+        let identity = Identity::from_seed([25u8; 32]);
+        let node_id = identity.node_id();
+        let network = Arc::new(LocalNetwork::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        network
+            .register(
+                manifest(&identity),
+                Arc::new(PendingService {
+                    entered: Arc::clone(&entered),
+                }),
+            )
+            .await
+            .expect("register");
+        let (tx, rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+        let task = tokio::spawn({
+            let network = Arc::clone(&network);
+            async move {
+                NodeTransport::infer_stream(network.as_ref(), node_id, request("hi"), tx).await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("service entered");
+        drop(rx);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("cancellation must not wait for the pending service")
+            .expect("join");
+        let error = result.expect_err("disconnected caller must fail");
+        assert!(
+            matches!(error, NetError::Transport(ref message) if message.contains("stream consumer disconnected")),
+            "got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn already_closed_caller_gets_consumer_disconnected() {
+        let (network, node_id, _) = setup().await;
+        let (tx, rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+        drop(rx);
+        let error = NodeTransport::infer_stream(network.as_ref(), node_id, request("hi"), tx)
+            .await
+            .expect_err("closed caller must fail");
+        assert!(
+            matches!(error, NetError::Transport(ref message) if message.contains("stream consumer disconnected")),
+            "got {error:?}"
+        );
+    }
+
+    struct MismatchService {
+        identity: Identity,
+        model: ModelProfile,
+    }
+
+    #[async_trait]
+    impl NodeService for MismatchService {
+        async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+            Ok(signed_response(
+                &self.identity,
+                &self.model,
+                request.request_id,
+                "expected".to_owned(),
+            ))
+        }
+
+        async fn infer_stream(
+            &self,
+            request: InferRequest,
+            deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            if deltas.send("different".to_owned()).await.is_err() {
+                return Err(NetError::Transport(
+                    "stream consumer disconnected".to_owned(),
+                ));
+            }
+            self.infer(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn local_network_rejects_chunks_that_do_not_match_final_output() {
+        let identity = Identity::from_seed([26u8; 32]);
+        let node_id = identity.node_id();
+        let network = Arc::new(LocalNetwork::new());
+        network
+            .register(
+                manifest(&identity),
+                Arc::new(MismatchService {
+                    identity: identity.clone(),
+                    model: model(),
+                }),
+            )
+            .await
+            .expect("register");
+        let (result, deltas) = collect_stream(network.as_ref(), node_id, request("hi")).await;
+        assert_eq!(deltas, vec!["different".to_owned()]);
+        let error = result.expect_err("mismatched chunks must be rejected");
+        assert!(
+            matches!(error, NetError::Transport(ref message) if message.contains("streamed chunks do not match final output")),
+            "got {error:?}"
         );
     }
 }

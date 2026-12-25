@@ -11,25 +11,27 @@
 //! 6. it settles credits atomically and runs the audit lottery.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use tensornet_core::{
-    ChatMessage, DeviceProfile, GenerateRequest, ModelProfile, NodeId, RECEIPT_SCHEMA_V1,
+    ChatMessage, DeviceProfile, Digest, GenerateRequest, ModelProfile, NodeId, RECEIPT_SCHEMA_V1,
     ReceiptBody, RequestId, validate_messages, validate_model_id,
 };
 use tensornet_crypto::{Identity, SignedReceipt, digest, messages_digest, sign_receipt};
-use tensornet_engine::Engine;
+use tensornet_engine::{Engine, Generation};
 use tensornet_ledger::{Account, Ledger, LedgerError};
 use tensornet_net::{
-    DEFAULT_MANIFEST_TTL_MS, Directory, InferRequest, InferResponse, MANIFEST_SCHEMA_V1,
-    ManifestError, ManifestSource, NetError, NodeManifest, NodeService, NodeTransport,
-    SignedNodeManifest, unix_ms_now,
+    DEFAULT_MANIFEST_TTL_MS, DeltaSender, Directory, InferRequest, InferResponse,
+    MANIFEST_SCHEMA_V1, MAX_OUTPUT_BYTES, ManifestError, ManifestSource, NetError, NodeManifest,
+    NodeService, NodeTransport, STREAM_CHANNEL_CAPACITY, SignedNodeManifest, unix_ms_now,
 };
 use tensornet_sched::SchedError;
 use tensornet_trust::{AuditSelector, TrustError, audit_seed_for, verify_chain};
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 pub mod local;
 
@@ -126,35 +128,37 @@ impl Worker {
         Ok(self.signed_manifest_at(now)?)
     }
 
-    /// Serves one request and signs a receipt binding the work.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NetError::Handler`] when the model id is malformed or the
-    /// model is not offered, the engine rejects the request, the OS RNG or
-    /// clock fails, or signing fails.
-    pub async fn handle_infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+    fn prepare_request(
+        &self,
+        request: &InferRequest,
+    ) -> Result<(ModelProfile, Digest, GenerateRequest), NetError> {
         validate_model_id(&request.model).map_err(|err| NetError::Handler(err.to_string()))?;
         let models = self.engine.models();
         let model = models
             .iter()
             .find(|model| model.id == request.model)
+            .cloned()
             .ok_or_else(|| NetError::Handler(format!("model not offered: {}", request.model)))?;
         validate_messages(&request.messages).map_err(|err| NetError::Handler(err.to_string()))?;
         let input_digest = messages_digest(&request.messages)
             .map_err(|err| NetError::Handler(format!("input digest failed: {err}")))?;
-        let generation = self
-            .engine
-            .generate(&GenerateRequest {
-                request_id: request.request_id.clone(),
-                model: request.model.clone(),
-                messages: request.messages.clone(),
-                max_tokens: request.max_tokens,
-                context_tokens: request.context_tokens,
-            })
-            .await
-            .map_err(|err| NetError::Handler(err.to_string()))?;
+        let generate_request = GenerateRequest {
+            request_id: request.request_id.clone(),
+            model: request.model.clone(),
+            messages: request.messages.clone(),
+            max_tokens: request.max_tokens,
+            context_tokens: request.context_tokens,
+        };
+        Ok((model, input_digest, generate_request))
+    }
 
+    fn sign_response(
+        &self,
+        request: InferRequest,
+        model: &ModelProfile,
+        input_digest: Digest,
+        generation: Generation,
+    ) -> Result<InferResponse, NetError> {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce)
             .map_err(|err| NetError::Handler(format!("OS random source unavailable: {err}")))?;
@@ -188,12 +192,58 @@ impl Worker {
             receipt,
         })
     }
+
+    /// Serves one request and signs a receipt binding the work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::Handler`] when the model id is malformed or the
+    /// model is not offered, the engine rejects the request, the OS RNG or
+    /// clock fails, or signing fails.
+    pub async fn handle_infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+        let (model, input_digest, generate_request) = self.prepare_request(&request)?;
+        let generation = self
+            .engine
+            .generate(&generate_request)
+            .await
+            .map_err(|err| NetError::Handler(err.to_string()))?;
+        self.sign_response(request, &model, input_digest, generation)
+    }
+
+    /// Serves one streaming request: forwards engine deltas to `deltas` and
+    /// signs the same receipt as [`Self::handle_infer`] over the complete
+    /// assembled output and final token counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::handle_infer`].
+    pub async fn handle_infer_stream(
+        &self,
+        request: InferRequest,
+        deltas: DeltaSender,
+    ) -> Result<InferResponse, NetError> {
+        let (model, input_digest, generate_request) = self.prepare_request(&request)?;
+        let generation = self
+            .engine
+            .generate_stream(&generate_request, deltas)
+            .await
+            .map_err(|err| NetError::Handler(err.to_string()))?;
+        self.sign_response(request, &model, input_digest, generation)
+    }
 }
 
 #[async_trait]
 impl NodeService for Worker {
     async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
         self.handle_infer(request).await
+    }
+
+    async fn infer_stream(
+        &self,
+        request: InferRequest,
+        deltas: DeltaSender,
+    ) -> Result<InferResponse, NetError> {
+        self.handle_infer_stream(request, deltas).await
     }
 }
 
@@ -226,6 +276,40 @@ pub struct ChatOutcome {
     pub cost: u64,
     pub receipt: SignedReceipt,
     pub audit_selected: bool,
+}
+
+/// Fully validated, pre-authorized chat request ready for execution.
+///
+/// Built by [`Coordinator::prepare_chat`] without contacting any worker. It
+/// pins the request id, verified model, ranked candidate nodes, and verified
+/// manifests so it can be executed non-streaming
+/// ([`Coordinator::chat_prepared`]) or streaming
+/// ([`Coordinator::chat_prepared_stream`]).
+pub struct PreparedChat {
+    request: ChatRequest,
+    client: NodeId,
+    model: ModelProfile,
+    ranking: Vec<NodeId>,
+    manifests: BTreeMap<NodeId, NodeManifest>,
+    request_id: RequestId,
+}
+
+impl PreparedChat {
+    /// Request id sent to workers and bound by the signed receipt.
+    #[must_use]
+    pub fn request_id(&self) -> &RequestId {
+        &self.request_id
+    }
+
+    fn infer_request(&self) -> InferRequest {
+        InferRequest {
+            request_id: self.request_id.clone(),
+            model: self.model.id.clone(),
+            messages: self.request.messages.clone(),
+            max_tokens: self.request.max_tokens,
+            context_tokens: self.request.context_tokens,
+        }
+    }
 }
 
 struct FinishContext<'a> {
@@ -320,15 +404,16 @@ impl Coordinator {
         Ok(unique.into_values().collect())
     }
 
-    /// Runs one chat completion end to end with receipt verification and
-    /// credit settlement.
+    /// Validates `request`, fetches and verifies directory manifests, selects
+    /// placement, checks the client's credit pre-authorization, and ranks
+    /// candidate nodes — all without contacting any worker.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid requests, missing models, missing
-    /// placement, insufficient credits, exhausted node attempts, or failed
-    /// receipt verification.
-    pub async fn chat(&self, request: ChatRequest) -> Result<ChatOutcome, NodeError> {
+    /// Returns an error for invalid requests, missing or conflicting models,
+    /// missing placement, insufficient credits, or directory/manifest
+    /// failures.
+    pub async fn prepare_chat(&self, request: ChatRequest) -> Result<PreparedChat, NodeError> {
         validate_messages(&request.messages)
             .map_err(|err| NodeError::InvalidRequest(err.to_string()))?;
         validate_model_id(&request.model)
@@ -341,12 +426,25 @@ impl Coordinator {
 
         let now = manifest_check_time()?;
         let signed = self.directory.manifests().await?;
-        let manifests = verified_manifests_at(signed, now);
-        let Some(model) = find_unique_model(&manifests, &request.model)? else {
+        let verified = verified_manifests_at(signed, now);
+        let Some(model) = find_unique_model(&verified, &request.model)? else {
             return Err(NodeError::ModelNotHosted(request.model.clone()));
         };
+        // Deduplicate duplicate manifests for one node deterministically:
+        // newest `issued_unix_ms` wins; ties keep the first encountered, the
+        // same rule the iroh directory client uses.
+        let mut manifests: BTreeMap<NodeId, NodeManifest> = BTreeMap::new();
+        for manifest in verified {
+            let node_id = manifest.node_id;
+            match manifests.get(&node_id) {
+                Some(existing) if existing.issued_unix_ms >= manifest.issued_unix_ms => {}
+                _ => {
+                    manifests.insert(node_id, manifest);
+                }
+            }
+        }
         let candidates: Vec<(NodeId, DeviceProfile)> = manifests
-            .iter()
+            .values()
             .filter(|manifest| {
                 manifest
                     .models
@@ -377,35 +475,44 @@ impl Coordinator {
             &candidates,
         );
 
-        let request_id = RequestId::new_random();
+        Ok(PreparedChat {
+            request,
+            client,
+            model,
+            ranking,
+            manifests,
+            request_id: RequestId::new_random(),
+        })
+    }
+
+    /// Runs one chat completion end to end with receipt verification and
+    /// credit settlement.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid requests, missing models, missing
+    /// placement, insufficient credits, exhausted node attempts, or failed
+    /// receipt verification.
+    pub async fn chat(&self, request: ChatRequest) -> Result<ChatOutcome, NodeError> {
+        let prepared = self.prepare_chat(request).await?;
+        self.chat_prepared(&prepared).await
+    }
+
+    /// Executes a prepared chat non-streaming: tries ranked candidates in
+    /// order, verifies the receipt, settles credits, and runs the audit
+    /// lottery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError::NoHealthyNode`] when every candidate fails, or
+    /// verification/ledger/trust errors from the first response that arrives.
+    pub async fn chat_prepared(&self, prepared: &PreparedChat) -> Result<ChatOutcome, NodeError> {
         let mut last_error: Option<String> = None;
         let mut attempts = 0usize;
-        for node in ranking.into_iter().take(self.max_attempts) {
+        for node in prepared.ranking.iter().take(self.max_attempts) {
             attempts += 1;
-            let infer_request = InferRequest {
-                request_id: request_id.clone(),
-                model: model.id.clone(),
-                messages: request.messages.clone(),
-                max_tokens: request.max_tokens,
-                context_tokens: request.context_tokens,
-            };
-            match self.transport.infer(node, infer_request).await {
-                Ok(response) => {
-                    let manifest = manifests
-                        .iter()
-                        .find(|manifest| manifest.node_id == node)
-                        .ok_or(NodeError::ReceiptMismatch(
-                            "selected node vanished from directory",
-                        ))?;
-                    let context = FinishContext {
-                        client,
-                        node,
-                        model: &model,
-                        request: &request,
-                        manifest,
-                    };
-                    return self.finish_request(&context, request_id, response);
-                }
+            match self.transport.infer(*node, prepared.infer_request()).await {
+                Ok(response) => return self.finish_for(prepared, *node, response),
                 Err(err) => last_error = Some(err.to_string()),
             }
         }
@@ -413,6 +520,186 @@ impl Coordinator {
             attempts,
             last: last_error.unwrap_or_else(|| "no candidate nodes".to_owned()),
         })
+    }
+
+    /// Runs one streaming chat completion end to end with receipt
+    /// verification and credit settlement at completion.
+    ///
+    /// Deltas are forwarded to `deltas` as they arrive. The coordinator may
+    /// try the next candidate only while no delta has been forwarded to the
+    /// caller; once any delta reached the caller, a failure ends the request
+    /// without fallback or settlement.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::prepare_chat`], plus
+    /// [`NodeError::NoHealthyNode`] and `NodeError::Transport` with
+    /// `"stream consumer disconnected"` when the caller dropped its delta
+    /// receiver (no settlement occurs).
+    pub async fn chat_stream(
+        &self,
+        request: ChatRequest,
+        deltas: DeltaSender,
+    ) -> Result<ChatOutcome, NodeError> {
+        let prepared = self.prepare_chat(request).await?;
+        self.chat_prepared_stream(&prepared, deltas).await
+    }
+
+    /// Executes a prepared chat while forwarding deltas. Receipt
+    /// verification, settlement, and audit selection happen only after the
+    /// terminal response and all forwarded deltas arrive. The forwarded
+    /// deltas must assemble to the final signed `response.output`; a mismatch
+    /// or oversized stream fails verification without settlement.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::chat_prepared`], plus
+    /// `NodeError::Transport` with `"stream consumer disconnected"` when the
+    /// caller dropped its delta receiver. If a failure occurs after at least
+    /// one delta was forwarded, no other candidate is tried and no credits
+    /// move.
+    pub async fn chat_prepared_stream(
+        &self,
+        prepared: &PreparedChat,
+        deltas: DeltaSender,
+    ) -> Result<ChatOutcome, NodeError> {
+        let mut last_error: Option<String> = None;
+        let mut attempts = 0usize;
+        for node in prepared.ranking.iter().take(self.max_attempts) {
+            attempts += 1;
+            let (attempt_tx, mut attempt_rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+            let emitted = Arc::new(AtomicBool::new(false));
+            let mut forwarder = tokio::spawn({
+                let caller_deltas = deltas.clone();
+                let emitted = Arc::clone(&emitted);
+                async move {
+                    let mut assembled = String::new();
+                    loop {
+                        let next = tokio::select! {
+                            biased;
+                            () = caller_deltas.closed() => {
+                                return Err(ForwardFailure::ConsumerClosed);
+                            }
+                            delta = attempt_rx.recv() => delta,
+                        };
+                        let Some(delta) = next else {
+                            break;
+                        };
+                        if delta.is_empty() {
+                            continue;
+                        }
+                        let total = assembled
+                            .len()
+                            .checked_add(delta.len())
+                            .ok_or(ForwardFailure::TooLong)?;
+                        if total > MAX_OUTPUT_BYTES {
+                            return Err(ForwardFailure::TooLong);
+                        }
+                        assembled.push_str(&delta);
+                        emitted.store(true, Ordering::SeqCst);
+                        if caller_deltas.send(delta).await.is_err() {
+                            return Err(ForwardFailure::ConsumerClosed);
+                        }
+                    }
+                    if caller_deltas.is_closed() {
+                        return Err(ForwardFailure::ConsumerClosed);
+                    }
+                    Ok(assembled)
+                }
+            });
+            let mut attempt_future =
+                self.transport
+                    .infer_stream(*node, prepared.infer_request(), attempt_tx);
+            enum OutcomeRace {
+                Closed,
+                Forwarded(Result<Result<String, ForwardFailure>, tokio::task::JoinError>),
+                Outcome(Box<Result<InferResponse, NetError>>),
+            }
+            let raced = tokio::select! {
+                biased;
+                () = deltas.closed() => OutcomeRace::Closed,
+                forward_result = &mut forwarder => OutcomeRace::Forwarded(forward_result),
+                outcome_result = &mut attempt_future => OutcomeRace::Outcome(Box::new(outcome_result)),
+            };
+            let (outcome, assembled) = match raced {
+                OutcomeRace::Closed => {
+                    // The caller went away before the transport returned:
+                    // drop the attempt future (cancelling transports that
+                    // observe cancellation / drop) and let the forwarder
+                    // observe caller closure.
+                    let _ = forwarder.await;
+                    return Err(consumer_disconnected());
+                }
+                OutcomeRace::Forwarded(forward_result) => {
+                    let forward_result = forward_result.map_err(|err| {
+                        NodeError::Transport(NetError::Transport(format!(
+                            "stream forwarder task failed: {err}"
+                        )))
+                    })?;
+                    match forward_result {
+                        Err(failure) => return Err(forward_failure_error(failure)),
+                        Ok(assembled) => (attempt_future.await, Ok(assembled)),
+                    }
+                }
+                OutcomeRace::Outcome(outcome) => {
+                    let assembled = forwarder.await.map_err(|err| {
+                        NodeError::Transport(NetError::Transport(format!(
+                            "stream forwarder task failed: {err}"
+                        )))
+                    })?;
+                    (*outcome, assembled)
+                }
+            };
+            if deltas.is_closed() {
+                return Err(consumer_disconnected());
+            }
+            let assembled = assembled.map_err(forward_failure_error)?;
+            match outcome {
+                Ok(response) => {
+                    if assembled != response.output {
+                        return Err(NodeError::ReceiptMismatch(
+                            "streamed chunks do not match final output",
+                        ));
+                    }
+                    return self.finish_for(prepared, *node, response);
+                }
+                Err(err) => {
+                    if emitted.load(Ordering::SeqCst) {
+                        return Err(NodeError::NoHealthyNode {
+                            attempts,
+                            last: err.to_string(),
+                        });
+                    }
+                    last_error = Some(err.to_string());
+                }
+            }
+        }
+        Err(NodeError::NoHealthyNode {
+            attempts,
+            last: last_error.unwrap_or_else(|| "no candidate nodes".to_owned()),
+        })
+    }
+
+    fn finish_for(
+        &self,
+        prepared: &PreparedChat,
+        node: NodeId,
+        response: InferResponse,
+    ) -> Result<ChatOutcome, NodeError> {
+        let manifest = prepared
+            .manifests
+            .get(&node)
+            .ok_or(NodeError::ReceiptMismatch(
+                "selected node vanished from directory",
+            ))?;
+        let context = FinishContext {
+            client: prepared.client,
+            node,
+            model: &prepared.model,
+            request: &prepared.request,
+            manifest,
+        };
+        self.finish_request(&context, prepared.request_id.clone(), response)
     }
 
     fn finish_request(
@@ -491,6 +778,26 @@ impl Coordinator {
     }
 }
 
+enum ForwardFailure {
+    ConsumerClosed,
+    TooLong,
+}
+
+fn consumer_disconnected() -> NodeError {
+    NodeError::Transport(NetError::Transport(
+        "stream consumer disconnected".to_owned(),
+    ))
+}
+
+fn forward_failure_error(failure: ForwardFailure) -> NodeError {
+    match failure {
+        ForwardFailure::ConsumerClosed => consumer_disconnected(),
+        ForwardFailure::TooLong => {
+            NodeError::ReceiptMismatch("streamed output exceeds maximum size")
+        }
+    }
+}
+
 fn manifest_check_time() -> Result<u64, NodeError> {
     unix_ms_now().map_err(|err| NodeError::Transport(NetError::InvalidManifest(err)))
 }
@@ -533,9 +840,13 @@ mod tests {
     use std::sync::Arc;
 
     use tensornet_core::{DeviceKind, Digest, RequestId};
-    use tensornet_engine::{MOCK_MAX_TOKENS, MockEngine};
-    use tensornet_net::{InferRequest, LocalNetwork, NetError, NodeService};
+    use tensornet_engine::{DELTA_CHANNEL_CAPACITY, MOCK_MAX_TOKENS, MockEngine};
+    use tensornet_net::{
+        DeltaSender, InferRequest, LocalNetwork, NetError, NodeService, NodeTransport,
+        STREAM_CHANNEL_CAPACITY,
+    };
     use tensornet_trust::verify_chain;
+    use tokio::sync::{Notify, mpsc};
 
     use crate::local::build_local_swarm;
 
@@ -1374,5 +1685,792 @@ mod tests {
                 .expect_err("must reject malformed model id");
             assert!(matches!(error, NetError::Handler(message) if message.contains("model id")));
         });
+    }
+
+    fn collector_channel(capacity: usize) -> (DeltaSender, tokio::task::JoinHandle<Vec<String>>) {
+        let (tx, mut rx) = mpsc::channel::<String>(capacity);
+        let handle = tokio::spawn(async move {
+            let mut deltas = Vec::new();
+            while let Some(delta) = rx.recv().await {
+                assert!(!delta.is_empty());
+                deltas.push(delta);
+            }
+            deltas
+        });
+        (tx, handle)
+    }
+
+    #[tokio::test]
+    async fn worker_stream_forwards_deltas_and_signs_receipt_over_final_output() {
+        let identity = Arc::new(Identity::from_seed([110u8; 32]));
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let worker = Worker::new(
+            Arc::clone(&identity),
+            engine,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 4_096,
+                reserve_mb: 1_024,
+            },
+        );
+        let infer_request = InferRequest {
+            request_id: RequestId::parse("req-stream").expect("valid id"),
+            model: "mock-tiny".to_owned(),
+            messages: vec![ChatMessage::new("user", "hello tensornet")],
+            max_tokens: 12,
+            context_tokens: 32,
+        };
+        let (tx, collect) = collector_channel(DELTA_CHANNEL_CAPACITY);
+        let response = worker
+            .handle_infer_stream(infer_request.clone(), tx)
+            .await
+            .expect("stream");
+        let deltas = collect.await.expect("collect");
+        assert!(deltas.len() > 1, "expected token deltas, got {deltas:?}");
+        assert_eq!(deltas.concat(), response.output);
+        assert_eq!(response.completion_tokens, 12);
+        verify_chain(
+            &response.request_id,
+            std::slice::from_ref(&response.receipt),
+            Some(12),
+        )
+        .expect("receipt chain verifies");
+        let body = &response.receipt.body;
+        assert_eq!(body.output_digest, digest(response.output.as_bytes()));
+        assert_eq!(body.accepted_tokens, response.completion_tokens);
+        assert_eq!(
+            body.input_digest,
+            messages_digest(&infer_request.messages).expect("input digest")
+        );
+        assert_eq!(
+            body.model_digest,
+            worker.signed_manifest().expect("manifest").manifest.models[0].digest
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_chat_stream_settles_only_after_verified_completion() {
+        let swarm = build_local_swarm(100_000, 0).await.expect("build swarm");
+        let prepared = swarm
+            .coordinator
+            .prepare_chat(request(24))
+            .await
+            .expect("prepare");
+        let request_id = prepared.request_id().clone();
+        assert_eq!(
+            swarm
+                .coordinator
+                .balance(swarm.client_id)
+                .expect("balance")
+                .available(),
+            100_000,
+            "prepare_chat must not settle or pre-charge"
+        );
+        let (tx, collect) = collector_channel(DELTA_CHANNEL_CAPACITY);
+        let outcome = swarm
+            .coordinator
+            .chat_prepared_stream(&prepared, tx)
+            .await
+            .expect("stream chat");
+        let deltas = collect.await.expect("collect");
+        assert_eq!(outcome.request_id, request_id);
+        assert_eq!(deltas.concat(), outcome.output);
+        assert!(deltas.len() > 1, "mock engine should stream per word");
+        assert_eq!(outcome.node, swarm.worker_id);
+        assert_eq!(outcome.completion_tokens, 24);
+        assert_eq!(outcome.cost, 288);
+        verify_chain(
+            &outcome.request_id,
+            std::slice::from_ref(&outcome.receipt),
+            Some(12),
+        )
+        .expect("receipt verifies");
+        assert_eq!(
+            swarm
+                .coordinator
+                .balance(swarm.client_id)
+                .expect("balance")
+                .available(),
+            100_000 - 288
+        );
+        assert_eq!(
+            swarm
+                .coordinator
+                .balance(swarm.worker_id)
+                .expect("balance")
+                .earned,
+            288
+        );
+
+        // chat_prepared remains the non-streaming execution path.
+        let prepared = swarm
+            .coordinator
+            .prepare_chat(request(8))
+            .await
+            .expect("prepare second");
+        let outcome = swarm
+            .coordinator
+            .chat_prepared(&prepared)
+            .await
+            .expect("prepared non-stream chat");
+        assert_eq!(outcome.request_id, *prepared.request_id());
+        assert_eq!(outcome.cost, 96);
+    }
+
+    struct PanickingTransport;
+
+    #[async_trait]
+    impl NodeTransport for PanickingTransport {
+        async fn infer(
+            &self,
+            _node: NodeId,
+            _request: InferRequest,
+        ) -> Result<InferResponse, NetError> {
+            panic!("prepare_chat must not call transport.infer");
+        }
+
+        async fn infer_stream(
+            &self,
+            _node: NodeId,
+            _request: InferRequest,
+            _deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            panic!("prepare_chat must not call transport.infer_stream");
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_chat_runs_preflight_without_worker_rpc() {
+        let engine = MockEngine::new();
+        let model = engine.models()[0].clone();
+        let worker_identity = Identity::from_seed([120u8; 32]);
+        let manifest = signed_now(
+            &worker_identity,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 4_096,
+                reserve_mb: 1_024,
+            },
+            model,
+            engine.engine_digest(),
+        );
+        let directory = Arc::new(StaticDirectory {
+            manifests: vec![manifest],
+        });
+        let client = Arc::new(Identity::from_seed([121u8; 32]));
+        let coordinator = Coordinator::new(
+            Arc::clone(&client),
+            directory,
+            Arc::new(PanickingTransport),
+            Ledger::new(),
+            AuditSelector::new(0).expect("selector"),
+            100_000,
+        )
+        .expect("coordinator");
+
+        let prepared = coordinator
+            .prepare_chat(request(8))
+            .await
+            .expect("prepare without transport");
+        assert!(!prepared.request_id().as_str().is_empty());
+        assert_eq!(
+            coordinator
+                .balance(client.node_id())
+                .expect("balance")
+                .available(),
+            100_000
+        );
+
+        let mut empty_messages = request(8);
+        empty_messages.messages.clear();
+        assert!(matches!(
+            coordinator.prepare_chat(empty_messages).await,
+            Err(NodeError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            coordinator.prepare_chat(request(0)).await,
+            Err(NodeError::InvalidRequest(_))
+        ));
+        let missing = ChatRequest {
+            model: "nope".to_owned(),
+            ..request(8)
+        };
+        assert!(matches!(
+            coordinator.prepare_chat(missing).await,
+            Err(NodeError::ModelNotHosted(model)) if model == "nope"
+        ));
+
+        let poor_swarm = build_local_swarm(10, 0).await.expect("build swarm");
+        assert!(matches!(
+            poor_swarm.coordinator.prepare_chat(request(32)).await,
+            Err(NodeError::InsufficientCredits {
+                available: 10,
+                needed: 384
+            })
+        ));
+        assert_eq!(
+            poor_swarm
+                .coordinator
+                .balance(poor_swarm.client_id)
+                .expect("balance")
+                .available(),
+            10
+        );
+    }
+
+    struct EmitThenFailService;
+
+    #[async_trait]
+    impl NodeService for EmitThenFailService {
+        async fn infer(&self, _request: InferRequest) -> Result<InferResponse, NetError> {
+            Err(NetError::Handler("synthetic mid-stream failure".to_owned()))
+        }
+
+        async fn infer_stream(
+            &self,
+            _request: InferRequest,
+            deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            let _ = deltas.send("partial".to_owned()).await;
+            Err(NetError::Handler("synthetic mid-stream failure".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_falls_back_before_any_delta_but_not_after_emitting() {
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let model = engine.models()[0].clone();
+        let good_identity = Arc::new(Identity::from_seed([132u8; 32]));
+        let good_worker = Arc::new(Worker::new(
+            Arc::clone(&good_identity),
+            Arc::clone(&engine),
+            DeviceProfile {
+                kind: DeviceKind::AppleSilicon,
+                memory_mb: 8_192,
+                reserve_mb: 2_048,
+            },
+        ));
+        let good_manifest = good_worker.signed_manifest().expect("good manifest");
+
+        // (a) Zero-delta failure on the first-ranked node falls back.
+        let failing_identity = Arc::new(Identity::from_seed([131u8; 32]));
+        let failing_manifest = signed_now(
+            &failing_identity,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 1_536,
+                reserve_mb: 512,
+            },
+            model.clone(),
+            engine.engine_digest(),
+        );
+        let network = Arc::new(LocalNetwork::new());
+        network
+            .register(failing_manifest, Arc::new(FailingService))
+            .await
+            .expect("register failing");
+        network
+            .register(good_manifest.clone(), good_worker.clone())
+            .await
+            .expect("register good");
+        let client = Arc::new(Identity::from_seed([133u8; 32]));
+        let coordinator = Coordinator::new(
+            Arc::clone(&client),
+            network.clone(),
+            network,
+            Ledger::new(),
+            AuditSelector::new(0).expect("selector"),
+            100_000,
+        )
+        .expect("coordinator");
+        let (tx, collect) = collector_channel(DELTA_CHANNEL_CAPACITY);
+        let outcome = coordinator
+            .chat_stream(request(8), tx)
+            .await
+            .expect("fallback before delta succeeds");
+        let deltas = collect.await.expect("collect");
+        assert_eq!(outcome.node, good_identity.node_id());
+        assert_eq!(deltas.concat(), outcome.output);
+        assert_eq!(outcome.cost, 96);
+        assert_eq!(
+            coordinator
+                .balance(good_identity.node_id())
+                .expect("balance")
+                .earned,
+            96
+        );
+        assert_eq!(
+            coordinator
+                .balance(failing_identity.node_id())
+                .expect("balance")
+                .earned,
+            0
+        );
+
+        // (b) A failure after a forwarded delta must not fall back or settle.
+        let network = Arc::new(LocalNetwork::new());
+        let emitter_identity = Arc::new(Identity::from_seed([141u8; 32]));
+        let emitter_manifest = signed_now(
+            &emitter_identity,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 1_536,
+                reserve_mb: 512,
+            },
+            model,
+            engine.engine_digest(),
+        );
+        network
+            .register(emitter_manifest, Arc::new(EmitThenFailService))
+            .await
+            .expect("register emitter");
+        network
+            .register(good_manifest, good_worker)
+            .await
+            .expect("register good again");
+        let client = Arc::new(Identity::from_seed([142u8; 32]));
+        let coordinator = Coordinator::new(
+            Arc::clone(&client),
+            network.clone(),
+            network,
+            Ledger::new(),
+            AuditSelector::new(0).expect("selector"),
+            100_000,
+        )
+        .expect("coordinator");
+        let (tx, collect) = collector_channel(DELTA_CHANNEL_CAPACITY);
+        let error = coordinator
+            .chat_stream(request(8), tx)
+            .await
+            .expect_err("mid-stream failure must not fall back");
+        let deltas = collect.await.expect("collect");
+        assert_eq!(deltas, vec!["partial".to_owned()]);
+        assert!(
+            matches!(error, NodeError::NoHealthyNode { attempts: 1, ref last } if last.contains("synthetic mid-stream failure")),
+            "got {error:?}"
+        );
+        assert_eq!(
+            coordinator
+                .balance(client.node_id())
+                .expect("balance")
+                .available(),
+            100_000
+        );
+        assert_eq!(
+            coordinator
+                .balance(emitter_identity.node_id())
+                .expect("balance")
+                .earned,
+            0
+        );
+        assert_eq!(
+            coordinator
+                .balance(good_identity.node_id())
+                .expect("balance")
+                .earned,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_verification_failure_after_deltas_does_not_settle() {
+        let network = Arc::new(LocalNetwork::new());
+        let identity = Arc::new(Identity::from_seed([151u8; 32]));
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let worker = Arc::new(Worker::new(
+            Arc::clone(&identity),
+            engine,
+            DeviceProfile {
+                kind: DeviceKind::AppleSilicon,
+                memory_mb: 8_192,
+                reserve_mb: 2_048,
+            },
+        ));
+        network
+            .register(
+                worker.signed_manifest().expect("signed manifest"),
+                Arc::new(TamperingService {
+                    inner: Arc::clone(&worker),
+                }),
+            )
+            .await
+            .expect("register");
+        let client = Arc::new(Identity::from_seed([152u8; 32]));
+        let coordinator = Coordinator::new(
+            Arc::clone(&client),
+            network.clone(),
+            network,
+            Ledger::new(),
+            AuditSelector::new(0).expect("selector"),
+            100_000,
+        )
+        .expect("coordinator");
+        let (tx, collect) = collector_channel(DELTA_CHANNEL_CAPACITY);
+        let error = coordinator
+            .chat_stream(request(8), tx)
+            .await
+            .expect_err("tampered stream must be rejected");
+        let deltas = collect.await.expect("collect");
+        assert_eq!(deltas.len(), 1);
+        assert!(deltas[0].ends_with(" tampered"), "got {deltas:?}");
+        assert!(matches!(
+            error,
+            NodeError::ReceiptMismatch("output digest mismatch")
+        ));
+        assert_eq!(
+            coordinator
+                .balance(client.node_id())
+                .expect("balance")
+                .available(),
+            100_000
+        );
+        assert_eq!(
+            coordinator
+                .balance(identity.node_id())
+                .expect("balance")
+                .earned,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_consumer_disconnect_cancels_and_suppresses_settlement() {
+        let swarm = build_local_swarm(100_000, 0).await.expect("build swarm");
+        let coordinator = Arc::clone(&swarm.coordinator);
+        let (tx, mut rx) = mpsc::channel::<String>(1);
+        let task = tokio::spawn(async move { coordinator.chat_stream(request(24), tx).await });
+        let first = rx.recv().await.expect("first delta");
+        assert!(!first.is_empty());
+        drop(rx);
+        let error = task
+            .await
+            .expect("join")
+            .expect_err("disconnected stream must fail");
+        assert!(
+            matches!(
+                error,
+                NodeError::Transport(NetError::Transport(ref message))
+                    if message.contains("stream consumer disconnected")
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(
+            swarm
+                .coordinator
+                .balance(swarm.client_id)
+                .expect("balance")
+                .available(),
+            100_000
+        );
+        assert_eq!(
+            swarm
+                .coordinator
+                .balance(swarm.worker_id)
+                .expect("balance")
+                .earned,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_zero_token_completion_is_free_and_settles_nothing() {
+        let network = Arc::new(LocalNetwork::new());
+        let identity = Arc::new(Identity::from_seed([161u8; 32]));
+        let engine = MockEngine::new();
+        let model = engine.models()[0].clone();
+        let manifest = signed_now(
+            &identity,
+            DeviceProfile {
+                kind: DeviceKind::Gpu,
+                memory_mb: 16_384,
+                reserve_mb: 2_048,
+            },
+            model.clone(),
+            engine.engine_digest(),
+        );
+        network
+            .register(
+                manifest,
+                Arc::new(ZeroTokenService {
+                    identity: (*identity).clone(),
+                    model,
+                    engine_digest: engine.engine_digest(),
+                }),
+            )
+            .await
+            .expect("register");
+        let client = Arc::new(Identity::from_seed([162u8; 32]));
+        let coordinator = Coordinator::new(
+            Arc::clone(&client),
+            network.clone(),
+            network,
+            Ledger::new(),
+            AuditSelector::new(0).expect("selector"),
+            100,
+        )
+        .expect("coordinator");
+        let (tx, collect) = collector_channel(STREAM_CHANNEL_CAPACITY);
+        let outcome = coordinator
+            .chat_stream(request(8), tx)
+            .await
+            .expect("zero-token stream");
+        let deltas = collect.await.expect("collect");
+        assert!(deltas.is_empty());
+        assert_eq!(outcome.output, "");
+        assert_eq!(outcome.completion_tokens, 0);
+        assert_eq!(outcome.cost, 0);
+        assert_eq!(
+            coordinator
+                .balance(client.node_id())
+                .expect("balance")
+                .available(),
+            100
+        );
+        assert_eq!(
+            coordinator
+                .balance(identity.node_id())
+                .expect("balance")
+                .earned,
+            0
+        );
+    }
+
+    struct PendingTransport {
+        entered: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl NodeTransport for PendingTransport {
+        async fn infer(
+            &self,
+            _node: NodeId,
+            _request: InferRequest,
+        ) -> Result<InferResponse, NetError> {
+            panic!("streaming path must not call infer");
+        }
+
+        async fn infer_stream(
+            &self,
+            _node: NodeId,
+            _request: InferRequest,
+            _deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            self.entered.notify_one();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Err(NetError::Transport(
+                "pending transport timed out".to_owned(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_consumer_disconnect_before_first_delta_cancels_and_suppresses_settlement() {
+        let engine = MockEngine::new();
+        let model = engine.models()[0].clone();
+        let worker_identity = Identity::from_seed([171u8; 32]);
+        let manifest = signed_now(
+            &worker_identity,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 4_096,
+                reserve_mb: 1_024,
+            },
+            model,
+            engine.engine_digest(),
+        );
+        let directory = Arc::new(StaticDirectory {
+            manifests: vec![manifest],
+        });
+        let entered = Arc::new(Notify::new());
+        let client = Arc::new(Identity::from_seed([172u8; 32]));
+        let coordinator = Arc::new(
+            Coordinator::new(
+                Arc::clone(&client),
+                directory,
+                Arc::new(PendingTransport {
+                    entered: Arc::clone(&entered),
+                }),
+                Ledger::new(),
+                AuditSelector::new(0).expect("selector"),
+                100_000,
+            )
+            .expect("coordinator"),
+        );
+        let (tx, rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+        let task = tokio::spawn({
+            let coordinator = Arc::clone(&coordinator);
+            async move { coordinator.chat_stream(request(8), tx).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("transport entered");
+        drop(rx);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("cancellation must not wait for the pending transport")
+            .expect("join");
+        let error = result.expect_err("disconnected caller must fail");
+        assert!(
+            matches!(
+                error,
+                NodeError::Transport(NetError::Transport(ref message))
+                    if message.contains("stream consumer disconnected")
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(
+            coordinator
+                .balance(client.node_id())
+                .expect("balance")
+                .available(),
+            100_000
+        );
+        assert_eq!(
+            coordinator
+                .balance(worker_identity.node_id())
+                .expect("balance")
+                .earned,
+            0
+        );
+    }
+
+    struct MismatchTransport {
+        inner: Arc<Worker>,
+    }
+
+    #[async_trait]
+    impl NodeTransport for MismatchTransport {
+        async fn infer(
+            &self,
+            _node: NodeId,
+            request: InferRequest,
+        ) -> Result<InferResponse, NetError> {
+            self.inner.handle_infer(request).await
+        }
+
+        async fn infer_stream(
+            &self,
+            _node: NodeId,
+            request: InferRequest,
+            deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            let response = self.inner.handle_infer(request).await?;
+            if deltas.send("not the output".to_owned()).await.is_err() {
+                return Err(NetError::Transport(
+                    "stream consumer disconnected".to_owned(),
+                ));
+            }
+            Ok(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_mismatched_deltas_are_rejected_without_settlement() {
+        let worker_identity = Arc::new(Identity::from_seed([173u8; 32]));
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let worker = Arc::new(Worker::new(
+            Arc::clone(&worker_identity),
+            engine,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 4_096,
+                reserve_mb: 1_024,
+            },
+        ));
+        let manifest = worker.signed_manifest().expect("manifest");
+        let directory = Arc::new(StaticDirectory {
+            manifests: vec![manifest],
+        });
+        let client = Arc::new(Identity::from_seed([174u8; 32]));
+        let coordinator = Coordinator::new(
+            Arc::clone(&client),
+            directory,
+            Arc::new(MismatchTransport { inner: worker }),
+            Ledger::new(),
+            AuditSelector::new(0).expect("selector"),
+            100_000,
+        )
+        .expect("coordinator");
+        let (tx, collect) = collector_channel(STREAM_CHANNEL_CAPACITY);
+        let error = coordinator
+            .chat_stream(request(8), tx)
+            .await
+            .expect_err("mismatched chunks must fail");
+        let deltas = collect.await.expect("collect");
+        assert_eq!(deltas, vec!["not the output".to_owned()]);
+        assert!(matches!(
+            error,
+            NodeError::ReceiptMismatch("streamed chunks do not match final output")
+        ));
+        assert_eq!(
+            coordinator
+                .balance(client.node_id())
+                .expect("balance")
+                .available(),
+            100_000
+        );
+        assert_eq!(
+            coordinator
+                .balance(worker_identity.node_id())
+                .expect("balance")
+                .earned,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_manifests_for_one_node_keep_newest_issue_deterministically() {
+        let engine = MockEngine::new();
+        let model = engine.models()[0].clone();
+        let identity = Identity::from_seed([175u8; 32]);
+        let now = unix_ms_now().expect("clock");
+        let older = signed_manifest_for(
+            &identity,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 1_536,
+                reserve_mb: 512,
+            },
+            model.clone(),
+            engine.engine_digest(),
+            now - 1_000,
+            now + 60_000,
+        );
+        let newer = signed_manifest_for(
+            &identity,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 8_192,
+                reserve_mb: 2_048,
+            },
+            model,
+            engine.engine_digest(),
+            now,
+            now + 60_000,
+        );
+        for manifests in [
+            vec![older.clone(), newer.clone()],
+            vec![newer.clone(), older.clone()],
+        ] {
+            let directory = Arc::new(StaticDirectory { manifests });
+            let client = Arc::new(Identity::from_seed([176u8; 32]));
+            let coordinator = Coordinator::new(
+                Arc::clone(&client),
+                directory,
+                Arc::new(PanickingTransport),
+                Ledger::new(),
+                AuditSelector::new(0).expect("selector"),
+                100_000,
+            )
+            .expect("coordinator");
+            let prepared = coordinator.prepare_chat(request(8)).await.expect("prepare");
+            assert_eq!(prepared.ranking, vec![identity.node_id()]);
+            let manifest = prepared
+                .manifests
+                .get(&identity.node_id())
+                .expect("manifest");
+            assert_eq!(manifest.issued_unix_ms, now);
+            assert_eq!(manifest.device.memory_mb, 8_192);
+        }
     }
 }
