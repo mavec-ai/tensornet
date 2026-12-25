@@ -1,4 +1,4 @@
-# Protocol (M4-D-2)
+# Protocol (M4-E-1)
 
 ## Canonical encoding
 
@@ -543,16 +543,37 @@ failures plus unexpected frames, clean EOF, and request-id mismatch become
 | `close_grace` | 2 s | wait for peer close after response |
 | `online_timeout` | 15 s | wait for `endpoint.online()` when relays are enabled |
 | `max_in_flight_requests` | 8 | global concurrent inference requests |
-| `max_in_flight_per_peer` | 2 | concurrent inference requests per remote endpoint id |
+| `max_in_flight_per_peer` | 2 | concurrent inference requests per remote endpoint id/invitee |
+| `max_in_flight_per_ip` | 4 | concurrent inference requests per normalized observed IP |
+| `max_connections` | 64 | active protocol connections (global) |
+| `max_connections_per_ip` | 16 | active protocol connections per normalized observed IP |
+| `max_connections_per_key` | 8 | active protocol connections per remote endpoint id |
+| `max_directory_in_flight` / `_per_ip` / `_per_peer` | 16 / 8 / 4 | directory concurrency caps |
+| `max_mesh_auth_in_flight` / `_per_ip` / `_per_peer` | 16 / 8 / 4 | mesh-auth concurrency caps |
+| `max_tracked_rate_keys` | 4096 | bounded keys per rate/abort-budget limiter |
 
-Server inference flow: accept stream/read frame under `io_timeout`; require
-`WireBody::Request`; try a RAII limiter permit for the remote endpoint id (if unavailable →
-`Error(Overloaded, "too many in-flight requests")`); run the service under
-`request_timeout`; map `Ok(Response)` → `Response`, `NetError::Handler` → `HandlerFailed`,
-other errors → `Internal`, timeout → `GenerationFailed("inference request timed out")`; write
-under `io_timeout`, finish, wait `close_grace`, close. Wrong frame kinds yield
-`InvalidRequest`; undecodable/hostile frames close the connection with an application error
-code without allocating past wire limits. Permits are released on every path.
+Token-bucket/abort-budget defaults and exact gate order are listed in the M4-E-1 abuse-controls
+section below. New M4-E-1 limits live in `IrohServerConfig.abuse` (`AbuseConfig`); existing
+inference global/per-peer caps (`max_in_flight_requests`, `max_in_flight_per_peer`) and
+timeouts remain top-level `IrohServerConfig` fields.
+
+Server inference flow (M4-E-1): enforce the connection cap; for mesh ALPNs run the pre-auth
+mesh-auth gate (concurrency then rate) before stream/auth I/O; accept stream/read the optional
+mesh auth frame and request frame under `io_timeout`; wrong frame kinds yield `InvalidRequest`
+before any mesh admission crypto/metric; verify mesh admission and existing denial rules
+(unchanged messages); then take the inference gate in order **concurrency permit → abort-budget
+reservation → rate bucket** (concurrency denial → `Overloaded`, `"too many in-flight
+requests"`, no rate/abort tokens consumed; abort denial → `Overloaded`, `"inference abort budget
+exhausted"`, no rate token consumed; rate denial → `Overloaded`, `"inference rate limit
+exceeded"`, reservation refunded). Run the service under `request_timeout` while selecting on
+`connection.closed()`, latching `ClientClosed` / `TimedOut` / `ServiceDone`; map `Ok(Response)`
+→ `Response`, `NetError::Handler` → `HandlerFailed`, other errors → `Internal`, timeout →
+`GenerationFailed("inference request timed out")`. Write the terminal frame under `io_timeout`,
+finish, then release the inference permit and abort reservation (refund unless the request was
+aborted/timed out/terminal-write-failed), wait `close_grace`, close. A client close before
+service completion drops the service future immediately without a terminal frame. Undecodable/
+hostile frames close the connection with an application error code without allocating past
+wire limits. Only the connection permit spans `close_grace`.
 
 ### Streaming inference RPC (`tensornet.infer.stream.v1`, M4-C)
 
@@ -565,19 +586,27 @@ client ◄─ StreamChunk* ── server   (non-empty delta <= 64 KiB, request_i
 client ◄─ Response (request_id matches) | Error ── server (terminal)
 ```
 
-Server rules (`IrohNode` streaming handler): accept one stream/read one frame under
-`io_timeout`; wrong frame kind → sanitized `Error(InvalidRequest, "expected an inference
-request frame")`. Try a limiter permit (held for the whole attempt; unavailable →
-`Error(Overloaded)` with no chunks). Spawn a writer task owning the send stream: it reads
-deltas from a bounded channel (capacity 64, empty deltas skipped, oversized deltas split to
-`<= MAX_CHUNK_BYTES`), writes each as `StreamChunk { request_id, delta }` under `io_timeout`,
-and stops if the connection closes or a write fails (dropping the receiver, which cancels the
-service). Run `service.infer_stream(request, delta_tx)` under `request_timeout`; when it
-finishes/times out, `delta_tx` drops, the writer drains remaining chunks and returns the send
-stream, then the handler writes exactly one terminal frame (`Response` or mapped `Error`, with
-`GenerationFailed("inference request timed out")` on timeout) under `io_timeout`, finishes,
-waits `close_grace`, and closes. A writer write failure closes the connection without a
-terminal frame. Malformed/truncated requests close that connection only.
+Server rules (`IrohNode` streaming handler, M4-E-1): same connection/pre-auth/read/wrong-kind/
+admission/gate sequence as non-streaming (wrong frame kind returns sanitized
+`Error(InvalidRequest, "expected an inference request frame")` before mesh admission).
+Concurrency/abort/rate rejections emit one terminal `Error(Overloaded, ...)` with no chunks.
+Spawn a writer task owning the send stream: it reads deltas from a bounded channel (capacity
+64, empty deltas skipped, oversized deltas split to `<= MAX_CHUNK_BYTES`), writes each as
+`StreamChunk { request_id, delta }` under `io_timeout`, and stops on connection close or write
+failure; a write failure/timeout notifies the handler and returns `None`. The handler boxes
+the service future and selects (biased) `connection.closed()` → `ClientClosed`,
+writer-failure notification → `WriterFailed`, `timeout_at(request_timeout, service)` →
+`TimedOut` or `ServiceDone(result)`, latching the outcome at the select. `ClientClosed` drops
+the service future, aborts/awaits the writer, consumes the abort reservation and emits no
+terminal frame. `WriterFailed` does the same, increments write-failed, and closes the
+connection (`APP_CLOSE_PROTOCOL_ERROR`, "stream write failed") with no terminal frame.
+`TimedOut` latches timeout before any writer await/drain, marks the reservation unpaid, and
+maps to `GenerationFailed("inference request timed out")`. For `TimedOut`/`ServiceDone`, the
+service future is dropped (releasing `delta_tx`), the writer drains remaining chunks and returns
+the send stream (`None` → write-failed and close), one terminal frame is written under
+`io_timeout` and finished, then the inference permit/reservation are released (refund on
+delivered non-timeout terminal; timeout stays unpaid), followed by `close_grace` and close.
+Malformed/truncated requests close that connection only.
 
 Client rules (`IrohClient::infer_stream`): connect with `connect_timeout` on
 `tensornet.infer.stream.v1`, write one validated `Request`, finish the send side, then read
@@ -609,6 +638,81 @@ forwarded; after any delta reached the caller a failure ends the request (`NoHea
 SSE error event) with no fallback and no settlement. A caller disconnect — including before
 the first delta — cancels the pending generation/attempt and suppresses settlement.
 Empty-output (zero-delta) streams are valid. The receipt schema is unchanged.
+
+### Transport abuse controls, close codes and metrics (M4-E-1)
+
+No wire v2/mesh frame, ALPN or `RemoteErrorCode` variant changed in M4-E-1. Controls are
+configured by `IrohServerConfig.abuse: AbuseConfig` (`TokenBucketConfig { burst,
+refill_interval }`, `RateLimitConfig { ip, key }`; existing inference global/per-peer caps and
+timeouts remain top-level `IrohServerConfig` fields) and enforced at the iroh protocol handler
+after the QUIC/TLS handshake; `serve` enables documented defaults with no new CLI flags.
+
+Default controls:
+
+| Class | Per-IP rate bucket | Per-key rate bucket | Concurrency (global/per-IP/per-key) |
+|---|---|---|---|
+| Directory (public + mesh post-auth) | 64 burst, 1 per 125 ms | 32 burst, 1 per 250 ms | 16 / 8 / 4 |
+| Mesh auth (pre-auth) | 32 burst, 1 per 125 ms | 16 burst, 1 per 250 ms | 16 / 8 / 4 |
+| Inference (public + mesh post-auth) | 32 burst, 1 per 250 ms | 16 burst, 1 per 500 ms | 8 (`max_in_flight_requests`) / 4 (`max_in_flight_per_ip`) / 2 (`max_in_flight_per_peer`) |
+| Abort budget (inference) | 16 burst, 1 per 5 s | 8 burst, 1 per 10 s | — |
+| Connections | per-IP cap 16 | per-key cap 8 | global cap 64 |
+
+Keying and order:
+
+- Rate/abort buckets and concurrency limiters charge the observed IP (direct IP path;
+  selected path preferred, else first open IP path, captured at handler start) plus the key.
+  IPv4 is used as-is, IPv4-mapped IPv6 becomes IPv4, other IPv6 addresses are normalized to
+  `/64` (lower 64 bits zero). Relay-only connections expose no peer IP in iroh, so only key
+  buckets/limits apply; NATed clients share an IP bucket.
+- Token buckets are integer `burst` tokens refilled one per `refill_interval` from monotonic
+  time. Idle-full resets the refill clock (no banking); cap discards excess and resets at
+  `now`; partial progress is preserved across debits; debits do not reset `updated`. Multi-key
+  checks are atomic (refill/peek all, reject without debiting if any is zero, insert missing +
+  debit all or `TableFull`). Tables are bounded per limiter by `max_tracked_rate_keys` (4096):
+  full buckets are pruned excluding requested keys when space is needed; if still full,
+  `TableFull` fails closed and is counted as a rate/abort rejection. Refunds refill first,
+  cap/reset clock at full, and never insert a missing key.
+- Gate order per handler: connection cap (close `APP_CLOSE_OVERLOADED` 3, "connection limit") →
+  mesh pre-auth (concurrency first: close 3 "mesh auth overloaded"; then rate: close 4
+  `APP_CLOSE_RATE_LIMITED` "mesh auth rate limit") → frame reads (`io_timeout`/caps; wrong
+  inference frame kind → `InvalidRequest` before mesh admission; public malformed frames are not
+  charged to class buckets) → mesh admission (pre-auth permit dropped immediately) → directory
+  gate: concurrency then rate (overload message `"too many in-flight directory requests"`, rate
+  `"directory rate limit exceeded"`) → inference denial checks → inference gate: concurrency,
+  then abort reservation, then rate (`"too many in-flight requests"`, `"inference abort budget
+  exhausted"`, `"inference rate limit exceeded"`). Overload/abort rejection consumes no
+  rate/abort tokens; a rate rejection drops the permit and refunds the abort reservation.
+- App close reasons: `1` protocol error, `2` io timeout, `3` overloaded (connection cap or mesh
+  pre-auth concurrency), `4` rate limited (mesh pre-auth rate). Rejections before a request id
+  is available close the connection; peers see an ordinary transport closure. All other new
+  rejections happen after frame parsing and are `WireBody::Error(RemoteErrorCode::Overloaded,
+  <explicit message>)` without a request id for directory errors and with the request id for
+  inference errors.
+- Mesh specifics: `mesh_auth` attempts count every mesh handler connection past the connection
+  cap; `mesh_auth_denied_total` increments exactly once for (a) inference
+  `mesh_inference_admission` Err, (b) mesh directory admission HandlerFailed errors (invalid
+  own membership or delegation denial; not mesh-id mismatch/clock/internal errors), and (c)
+  post-merge caller/own-revocation denials in directory response processing. Mesh directory
+  admission is split from response processing so the post-auth directory gate runs before
+  `merge_view`; if that gate rejects, the request returns `Overloaded` instead of a later
+  offered-revocation denial and `mesh_auth_denied_total` is not incremented.
+- Abort budget: before service execution a started inference reserves one token from its IP
+  and key buckets. Delivered normal and service-error terminals refund it; client connection
+  close (`inference_aborted_by_client_total`), request timeout (`inference_timed_out_total`),
+  stream chunk-writer failure before completion, and terminal write/finish failure
+  (`inference_write_failed_total`) keep it consumed. A timeout latched at the select increments
+  `inference_timed_out_total` even if its terminal write later fails; a delivered timeout
+  terminal also increments `inference_responses_total`. Denial/rate/abort/overload rejections
+  start no service and consume no abort budget.
+- Metrics: `IrohNode::metrics() -> ServerMetricsSnapshot` (`Copy`, `Serialize`) exposes active
+  gauges (`connections_active`, `directory_active`, `mesh_auth_active`, `inference_active`)
+  and monotonic totals for connections accepted/rejected by reason, directory
+  started/rate-limited/overloaded, mesh-auth attempts/rate-limited/overloaded/denied, and
+  inference started/responses/rate-limited/abort-budget-rejected/overloaded/aborted-by-client/
+  timed-out/write-failed. At quiescence `inference_started_total ==
+  inference_responses_total + inference_aborted_by_client_total +
+  inference_write_failed_total`. Active class permits and abort reservations drop after
+  terminal I/O and before `finish_connection`; only the connection permit spans `close_grace`.
 
 ### Model digests in P2P
 
@@ -758,14 +862,15 @@ connection mid-stream, the delta receiver drops, generation is cancelled, and th
 not settled. The gateway always emits usage and `x_tensornet` on the finish chunk; client
 `stream_options` fields and `n>1` remain unsupported/ignored.
 
-## Open protocol items (M4-E+)
+## Open protocol items (M4-E-2+)
 
 - Connection reuse/pooling (still one QUIC connection per RPC); client SSE `stream_options`
-  handling and `n>1` streaming (M4-E/M6).
+  handling and `n>1` streaming (M4-E-2/M6); WAN/scale benchmarks.
 - Gossip transport addresses (not signed/carried; tickets carry them), multi-mesh membership,
-  persisted directory/mesh/revocation floors and tombstones (M6).
-- Per-IP/per-key token-bucket rate limits, connection caps, directory request concurrency
-  caps, streaming abort budgets (M4-E/M6).
+  persisted directory/mesh/revocation floors/tombstones, persisted rate/abort state (M6).
+- Partial billing/settlement or hard engine cancellation for aborted streams; pre-handshake
+  connection/rate filtering; per-IP visibility for relay-only peers; Sybil resistance beyond
+  bounded tables/per-IP caps (M6/future).
 - Activation-level digests + full-activation audit replay with calibrated tolerances.
 - Multi-stage receipt chains from sharded rings; canary probes.
 - Public randomness beacon for audits and ring assignment; VRF-based selection.

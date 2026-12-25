@@ -138,11 +138,12 @@ Deferred honestly during M4-B:
 - Manifest gossip, sequence/freshness rules, revocation → **M4-D-1** (delivered);
   invitations/private meshes and mesh-authority revocation → **M4-D-2** (delivered).
 - Token-by-token streaming + `StreamChunk` transport flow → **M4-C** (delivered); connection
-  pooling/reuse → **M4-E/M6**.
+  pooling/reuse → **M4-E-2/M6**.
 - GGUF artifact download/provenance verification → **M6** (signed node manifests carry model
   digests, verified before use and bound into receipts).
 - Per-IP/per-key token-bucket rate limits, max connection caps, directory concurrency caps →
-  **M4-E/M6**. Relay metadata visibility and bootstrap eclipse remain open risks.
+  **M4-E-1** (delivered). Relay metadata visibility and bootstrap eclipse remain open risks
+  (M4-E-2/M6 discovery).
 
 ### M4-C — true streaming with verification at completion (done)
 
@@ -194,7 +195,7 @@ Deferred honestly during M4-B:
 
 Deferred honestly during M4-C:
 
-- Connection pooling/reuse (still one QUIC connection per RPC) → **M4-E/M6**.
+- Connection pooling/reuse (still one QUIC connection per RPC) → **M4-E-2/M6**.
 - No SSE `stream_options` handling for clients, no `n>1` streaming, and CLI `demo`/`bench`
   still use full responses.
 - Streaming to an M4-B peer fails that attempt (no silent downgrade); non-streaming interop
@@ -267,13 +268,14 @@ Deferred honestly during M4-D-1:
   self-revocation spam can crowd the remote revocation cache; `add_revocation`/startup report
   capacity errors. A server pins its own identity so its own manifest cannot be evicted by
   hostile manifest crowding and its own revocation is never crowded out (still packed within
-  64 manifests/revocations per wire message); no per-key/global quotas yet (M4-E/M6).
-  Expired-manifest pruning under mixed TTLs can drop a remote issue floor (see threat model).
+  64 manifests/revocations per wire message); M4-E-1 adds transport rate/connection/concurrency
+  limits but not cache quotas; cache persistence is M6. Expired-manifest pruning under mixed
+  TTLs can drop a remote issue floor (see threat model).
 - Gossip carries manifests/revocations only (no dial addresses; offline direct discovery still
   needs tickets), single request/response per configured peer per query, no recursive fan-out,
   old v1 peers neither understand nor propagate revocations; no full eclipse/Sybil resistance.
-- Connection pooling/reuse, token-bucket/connection/directory concurrency caps, and streaming
-  abort budgets remain **M4-E/M6**.
+- M4-E-1 delivered token-bucket/connection/directory concurrency caps, mesh-auth gating and
+  streaming abort budgets; connection pooling/reuse and WAN benchmarks remain **M4-E-2/M6**.
 
 ### M4-D-2 — invitations, private meshes and mesh-authority revocation (done)
 
@@ -382,23 +384,95 @@ Deferred honestly during M4-D-2:
   honors them for that merge).
 - Revocation propagation: only nodes that receive it; isolated revoked node keeps operating
   locally; no push/offline delivery; mesh gossip continues to carry no dial addresses; no
-  full eclipse/Sybil resistance → M4-E/M6 operational/discovery controls.
+  full eclipse/Sybil resistance → M4-E-2/M6 operational/discovery controls.
 - Standalone embedders binding separate mesh node/client caches enforce only observations each
   received/offered; CLI uses shared `MeshCacheHandle`; public docs/API guidance.
 - Inference admission checks invite validity + revocation (not manifest expiry); active
   inference streams are not aborted on mid-stream expiry/revocation (next request fails
-  closed); no mesh auth/directory rate limits/connection caps; per-invitee limiter does not
-  stop a compromised invitee key from minting delegates (global cap only) → M4-E/M6.
+  closed); M4-E-1 delivered mesh pre-auth rate+concurrency gating, per-IP-aware
+  concurrency/connection caps, per-invitee rate/abort buckets and prompt client/writer/timeout
+  cancellation. Remaining: mid-stream expiry/revocation abort, an invite consumption ledger,
+  and stronger bounds against a compromised invitee key minting delegates (per-IP/global caps,
+  rate buckets and abort budgets bound it without an invite ledger) → future/M6.
 - Mesh admission is access control/isolation, not anonymity; relays see connection metadata;
   private-mesh workers see plaintext prompts → M6 privacy tiers.
 
-### M4-E — transport hardening and abuse controls (next)
+### M4-E-1 — abuse controls, connection caps, cancellation and metrics (done)
 
-- Per-IP/per-key token buckets, max connection caps, directory/mesh-auth request concurrency
-  caps, and streaming abort/unpaid-work budgets; persisted anti-rollback/revocation/mesh state
-  remains **M6**.
-- Connection reuse/pooling and WAN/scale benchmarks; multi-mesh membership/routing research
-  if prioritized; client SSE `stream_options`/`n>1` if prioritized.
+- `tensornet-iroh::abuse`: public `AbuseConfig`/`RateLimitConfig`/`TokenBucketConfig` and
+  documented default constants; `RateLimiter` and `AbortBudget` (bounded `BucketStore` with
+  4096 tracked keys, integer refill, idle-full clock reset/no banking, partial remainder
+  preserved across debits, atomic two-axis debit, requested-key-excluded full-bucket pruning,
+  fail-closed `TableFull`, refund refill/cap/no-reinsert); `ConnectionLimiter` global/per-IP/
+  per-key RAII permits; IPv4-mapped/IPv6 `/64` normalization; `Limiter` generalized to
+  global+per-IP+per-peer concurrency caps.
+- `tensornet-iroh::metrics`: atomic `ServerMetrics` + public `ServerMetricsSnapshot`
+  (`Copy`, `Serialize`) with limiter gauges and monotonic counters for connections
+  accepted/rejected-by-reason, directory started/rate-limited/overloaded, mesh-auth attempts/
+  rate-limited/overloaded/denied, and inference started/responses/rate-limited/
+  abort-budget-rejected/overloaded/aborted-by-client/timed-out/write-failed; `IrohNode::metrics()`.
+- `IrohServerConfig.abuse` validation before bind; CLI `serve` enables defaults with no new
+  flags. Defaults: connections 64/16/8; inference concurrency 8/4/2; directory 16/8/4;
+  mesh-auth 16/8/4; rate buckets directory ip 64@125ms key 32@250ms, mesh_auth ip 32@125ms
+  key 16@250ms, inference ip 32@250ms key 16@500ms; abort budget ip 16@5s key 8@10s.
+- `server.rs`: connection cap at handler entry; mesh pre-auth gate (concurrency then rate)
+  before stream/auth read and Ed25519 admission; wrong inference frame kind rejected before
+  admission; mesh directory admission split so post-auth directory gate precedes
+  `merge_view`/response work; directory/inference gates concurrency-first (inference then
+  abort budget then rate) so overload/abort rejections consume no rate/abort tokens; existing
+  denial/overload messages preserved; latch-based non-stream/stream cancellation
+  (`ClientClosed`/`WriterFailed`/`TimedOut`/`ServiceDone`) with writer-failure `Notify`,
+  prompt service-future drop, timeout latched before drain, write-failure/timeout accounting,
+  abort-budget reserve/refund (refund on delivered normal/service-error terminals; consumed on
+  client close, timeout, stream-writer failure and terminal write failure), class permits and
+  reservations released after terminal I/O and before `close_grace` (connection permit spans
+  grace). App close codes 3 (`APP_CLOSE_OVERLOADED`) / 4 (`APP_CLOSE_RATE_LIMITED`); post-parse
+  rejections reuse `RemoteErrorCode::Overloaded` with explicit messages; no wire/ALPN/
+  `RemoteErrorCode` changes.
+- Tests: iroh 53 unit (18 abuse + 2 metrics + 5 limiter incl. per-IP/IPv6 normalization),
+  15 new `tests/abuse.rs` integration tests, 21 mesh tests (5 new: pre-auth rate/per-IP
+  concurrency/rotating keys, per-invitee inference rate across delegates, denied-metric
+  enumeration incl. wrong-frame no-admission regression, directory overload precedence over
+  offered revocation), 31 transport tests; workspace **358 passed + 7 ignored**; env-gated real
+  tests 5/5 llama + 2/2 iroh `real_llama` (public + mesh) passed; public two-process and
+  private-mesh four-node CLI smokes re-ran clean with default abuse controls (B real Paris
+  answer over mesh, C seeded authority revocation dropped A with C HTTP 404, B dropped A, A
+  gateway HTTP 502 fail-closed, public P only `mock-tiny`, clean exit 0, no leftover
+  llama-server).
+- Gates at delivery: fmt, clippy `-D warnings`, workspace tests (`--locked`), rustdoc
+  `-D warnings`, env-gated real tests, public + mesh CLI smokes all clean; feature commit
+  `b82a7dd` CI green (run `51862169821`); docs commit follows with this record.
+
+Deferred honestly during M4-E-1:
+
+- Connection pooling/reuse, WAN/scale benchmarks and client SSE `stream_options`/`n>1` →
+  **M4-E-2/M6** (still one QUIC connection per RPC; no multiplexing/WAN tuning).
+- Partial billing/settlement for aborted streams and hard engine-level cancellation → **M6** /
+  future engine work. Local future/HTTP stream drop is prompt, but `llama-server` may keep
+  computing (notably pre-first-token prompt processing) until it observes the closed socket;
+  the abort budget bounds repeated client attempts, not that backend tail.
+- Pre-handshake connection/rate filtering → future/iroh transport (`ProtocolHandler::accept`
+  is post-handshake; pre-handshake IPs are unvalidated/spoofable and handshake floods rely on
+  iroh/noq bounds). Gateway HTTP rate limiting is not in scope.
+- Per-IP controls on relay-only connections (peer IP unobservable; per-key buckets still
+  apply), IPv6 `/64` and NAT-shared IP bucketing; distributed Sybil sources can still fill
+  bounded rate tables/spread load beyond per-IP/key caps (tables fail closed; Sybil resistance
+  M6). Metric/limiter state is in-memory/process-local (persistence M6).
+- Pre-start token semantics are fixed/documented: overload/abort-budget rejection consumes no
+  rate/abort tokens (rate rejections consume none either; only requests that pass the rate gate
+  consume rate tokens); aborts/timeouts/writer/terminal write failures consume abort budget;
+  delivered service errors/normal responses refund. Mesh pre-auth exhaustion closes the connection before auth (no structured denial);
+  mesh directory offered-revocation denials after `merge_view` can be replaced by `Overloaded`
+  under post-auth directory gate exhaustion. Active streams are still not aborted mid-stream on
+  invite expiry/revocation (next request fails closed); public/mesh cache caps/persistence
+  residuals from M4-D-1/D-2 are unchanged.
+
+### M4-E-2 — pooling, benchmarks and gateway options (next)
+
+- Connection reuse/pooling for directory, non-streaming and streaming RPCs; WAN/scale
+  benchmarks and timeout/backpressure tuning; client SSE `stream_options`/`n>1` if prioritized;
+  multi-mesh membership/routing research if prioritized. Persisted anti-rollback/revocation/
+  mesh/rate state and Sybil resistance remain **M6**.
 
 ## M5 — layer-sharded speculative ring
 
@@ -415,7 +489,7 @@ Deferred honestly during M4-D-2:
   dedicated service user where available.
 - Tiers: Verified (redundancy), Confidential (TEE), Confidential+ (masked offload),
   Crypto-2PC, Private; client-side sensitive-data guard.
-- Device-bound identities, global starter pool, PoW/attestation gates, abuse controls.
+- Device-bound identities, global starter pool, PoW/attestation gates, Sybil/PoW-gated abuse controls beyond M4-E-1 transport limits.
 - Signed model manifests with provenance, allowlists, deep model-artifact scanning.
 - Persisted directory freshness floors and revocation state (survive restarts).
 - Persistent replicated ledger, global credit economy, multi-mesh/private-tier economics and persisted mesh state, real TUI, SDK.
