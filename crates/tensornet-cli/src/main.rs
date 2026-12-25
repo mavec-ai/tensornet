@@ -7,21 +7,25 @@
 
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use miette::Diagnostic;
-use tensornet_core::{ChatMessage, GenerateRequest, RequestId};
+use tensornet_core::{ChatMessage, GenerateRequest, NodeId, RequestId};
 use tensornet_crypto::Identity;
 use tensornet_engine::{Engine, EngineError, MockEngine};
 use tensornet_identity::IdentityStoreError;
 use tensornet_iroh::{
     EndpointOptions, IrohClient, IrohClientConfig, IrohError, IrohNode, IrohServerConfig,
-    RelayMode, SecretKey, decode_peer_ticket, encode_peer_ticket,
+    RelayMode, SecretKey, decode_peer_ticket, decode_revocation_token, encode_peer_ticket,
+    encode_revocation_token,
 };
 use tensornet_llama::{LlamaConfig, LlamaError, LlamaServerEngine};
+use tensornet_net::{
+    REVOCATION_SCHEMA_V1, Revocation, RevocationReason, SignedRevocation, unix_ms_now,
+};
 use tensornet_node::local::{
     LocalSwarm, build_coordinator_from, build_local_swarm, build_swarm_with_engine,
     build_swarm_with_worker_identity, default_device_profile, detected_device_profile,
@@ -95,6 +99,18 @@ enum Command {
         /// In --p2p mode, bootstrap peer ticket (tensornet-peer-v1:...); repeatable
         #[arg(long = "peer", requires = "p2p")]
         peers: Vec<String>,
+        /// In --p2p mode, signed revocation token (tensornet-revoke-v1:...); repeatable
+        #[arg(long = "revocation", requires = "p2p")]
+        revocations: Vec<String>,
+    },
+    /// Sign a self-revocation token for an existing worker identity key
+    Revoke {
+        /// Existing identity key file (loaded only; never created by revoke)
+        #[arg(long)]
+        identity_key: PathBuf,
+        /// Reason recorded in the signed revocation
+        #[arg(long, value_enum, default_value_t = RevokeReasonArg::Retired)]
+        reason: RevokeReasonArg,
     },
     /// Benchmark greedy generation speed with a real GGUF model
     Bench {
@@ -120,6 +136,23 @@ enum Command {
         #[arg(long)]
         threads: Option<u32>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RevokeReasonArg {
+    Retired,
+    Compromised,
+    Superseded,
+}
+
+impl RevokeReasonArg {
+    fn revocation_reason(self) -> RevocationReason {
+        match self {
+            Self::Retired => RevocationReason::Retired,
+            Self::Compromised => RevocationReason::Compromised,
+            Self::Superseded => RevocationReason::Superseded,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +297,9 @@ impl CliError {
             IrohError::Manifest(_) | IrohError::Remote(_) => {
                 "The worker manifest or remote node failed; check node logs and keys."
             }
+            IrohError::Revocation(_) => {
+                "Pass --revocation with valid tensornet-revoke-v1:... tokens from `tensornet revoke` (signed, tamper-free, not future-dated, at most 64 distinct revocations); a token for this node's own identity cannot be seeded."
+            }
         };
         Self {
             message: error.to_string(),
@@ -290,6 +326,7 @@ struct ServeArgs {
     p2p_offline: bool,
     p2p_bind: Option<SocketAddr>,
     peers: Vec<String>,
+    revocations: Vec<String>,
 }
 
 #[tokio::main]
@@ -326,6 +363,7 @@ async fn main() -> miette::Result<()> {
             p2p_offline,
             p2p_bind,
             peers,
+            revocations,
         } => {
             run_serve(ServeArgs {
                 addr,
@@ -337,9 +375,14 @@ async fn main() -> miette::Result<()> {
                 p2p_offline,
                 p2p_bind,
                 peers,
+                revocations,
             })
             .await
         }
+        Command::Revoke {
+            identity_key,
+            reason,
+        } => run_revoke(&identity_key, reason),
         Command::Bench {
             model,
             prompt,
@@ -909,20 +952,143 @@ fn p2p_endpoint_options(
     (server, client)
 }
 
+fn run_revoke(identity_key: &Path, reason: RevokeReasonArg) -> Result<(), CliError> {
+    let node_key = tensornet_identity::load_node_key(identity_key).map_err(|error| {
+        if let IdentityStoreError::Io { source, .. } = &error
+            && source.kind() == std::io::ErrorKind::NotFound
+        {
+            return CliError {
+                message: error.to_string(),
+                help: "Pass --identity-key pointing at an existing key file; create one with `tensornet demo --identity-key <path>` or `serve --identity-key <path>`."
+                    .to_owned(),
+            };
+        }
+        CliError::from_identity(error)
+    })?;
+    let now = unix_ms_now().map_err(|err| {
+        CliError::io(
+            format!("system clock error: {err}"),
+            "Check the system clock.",
+        )
+    })?;
+    let revocation = Revocation {
+        schema: REVOCATION_SCHEMA_V1,
+        node_id: node_key.identity.node_id(),
+        issued_unix_ms: now,
+        reason: reason.revocation_reason(),
+    };
+    let signed = SignedRevocation::sign(&node_key.identity, revocation).map_err(|err| {
+        CliError::io(
+            format!("cannot sign revocation: {err}"),
+            "Check the system clock and OS random source.",
+        )
+    })?;
+    let token = encode_revocation_token(&signed).map_err(|err| {
+        CliError::io(
+            format!("cannot encode revocation token: {err}"),
+            "Regenerate the token with `tensornet revoke`.",
+        )
+    })?;
+    let color = colors_enabled();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(
+        out,
+        "  {:<16} {token}",
+        paint(color, "2", "revocation token")
+    );
+    let _ = writeln!(
+        out,
+        "  {:<16} {}",
+        paint(color, "2", "node"),
+        node_key.identity.node_id()
+    );
+    let _ = writeln!(
+        out,
+        "  {:<16} {}",
+        paint(color, "2", "reason"),
+        reason.revocation_reason()
+    );
+    let _ = writeln!(
+        out,
+        "  {:<16} pass it to `tensornet serve --p2p --revocation <token>`",
+        paint(color, "2", "publish")
+    );
+    let _ = out.flush();
+    Ok(())
+}
+
+fn canonicalize_revocations(revocations: Vec<SignedRevocation>) -> Vec<SignedRevocation> {
+    let mut by_node: std::collections::BTreeMap<NodeId, SignedRevocation> =
+        std::collections::BTreeMap::new();
+    for revocation in revocations {
+        let node_id = revocation.revocation.node_id;
+        match by_node.get(&node_id) {
+            Some(existing) => {
+                let existing_key = (
+                    existing.revocation.issued_unix_ms,
+                    existing.signature.as_slice(),
+                );
+                let incoming_key = (
+                    revocation.revocation.issued_unix_ms,
+                    revocation.signature.as_slice(),
+                );
+                if incoming_key < existing_key {
+                    by_node.insert(node_id, revocation);
+                }
+            }
+            None => {
+                by_node.insert(node_id, revocation);
+            }
+        }
+    }
+    by_node.into_values().collect()
+}
+
+fn check_self_revocation(
+    identity: NodeId,
+    revocations: &[SignedRevocation],
+) -> Result<(), CliError> {
+    if revocations
+        .iter()
+        .any(|revocation| revocation.revocation.node_id == identity)
+    {
+        return Err(CliError {
+            message: format!("revocation token revokes this node's own identity ({identity})"),
+            help: "Use a different --identity-key for this node, or publish this revocation from another node without starting the revoked identity.".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliError> {
-    // Parse every peer ticket before binding anything.
+    // Parse every peer ticket and revocation token before binding anything.
     let mut peer_addrs = Vec::with_capacity(args.peers.len());
     for ticket in &args.peers {
         peer_addrs.push(decode_peer_ticket(ticket).map_err(CliError::from_iroh)?);
     }
-    let listener = tokio::net::TcpListener::bind(parsed)
-        .await
-        .map_err(|error| {
+    let mut revocations = Vec::with_capacity(args.revocations.len());
+    for token in &args.revocations {
+        let revocation = decode_revocation_token(token).map_err(CliError::from_iroh)?;
+        let now = unix_ms_now().map_err(|err| {
             CliError::io(
-                format!("cannot bind {parsed}: {error}"),
-                "Pick another port with --addr 127.0.0.1:8081.",
+                format!("system clock error: {err}"),
+                "Check the system clock.",
             )
         })?;
+        revocation
+            .verify_at(now)
+            .map_err(|err| CliError::from_iroh(IrohError::Revocation(err.to_string())))?;
+        revocations.push(revocation);
+    }
+    let revocations = canonicalize_revocations(revocations);
+    if revocations.len() > tensornet_net::MAX_DIRECTORY_REVOCATIONS {
+        return Err(CliError::from_iroh(IrohError::Revocation(format!(
+            "too many distinct revocations ({}, max {})",
+            revocations.len(),
+            tensornet_net::MAX_DIRECTORY_REVOCATIONS
+        ))));
+    }
+    let revocation_count = revocations.len();
 
     let node_key = match &args.identity_key {
         Some(path) => {
@@ -935,6 +1101,16 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
         transport_secret,
     } = node_key;
     let worker_identity = Arc::new(identity);
+    check_self_revocation(worker_identity.node_id(), &revocations)?;
+
+    let listener = tokio::net::TcpListener::bind(parsed)
+        .await
+        .map_err(|error| {
+            CliError::io(
+                format!("cannot bind {parsed}: {error}"),
+                "Pick another port with --addr 127.0.0.1:8081.",
+            )
+        })?;
 
     let engine_is_llama = args.model.is_some();
     let engine: Arc<dyn Engine> = match args.model {
@@ -970,9 +1146,15 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
         ..IrohServerConfig::default()
     };
     let secret_key = SecretKey::from_bytes(transport_secret.as_bytes());
-    let iroh_node = IrohNode::start(secret_key, server_config, worker.clone(), worker.clone())
-        .await
-        .map_err(CliError::from_iroh)?;
+    let iroh_node = IrohNode::start_with_revocations(
+        secret_key,
+        server_config,
+        worker.clone(),
+        worker.clone(),
+        revocations.clone(),
+    )
+    .await
+    .map_err(CliError::from_iroh)?;
 
     let setup_result: Result<
         (Arc<IrohClient>, Arc<tensornet_node::Coordinator>, String),
@@ -990,6 +1172,11 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
                 .map_err(CliError::from_iroh)?,
         );
         let tail: Result<(Arc<tensornet_node::Coordinator>, String), CliError> = async {
+            for revocation in &revocations {
+                client
+                    .add_revocation(revocation.clone())
+                    .map_err(CliError::from_iroh)?;
+            }
             let client_identity = Arc::new(Identity::generate().map_err(|err| {
                 CliError::io(
                     format!("cannot generate client identity: {err}"),
@@ -1056,6 +1243,13 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
         "  {:<7} {peer_count} bootstrap peer(s)",
         paint(color, "2", "peers")
     );
+    if revocation_count > 0 {
+        let _ = writeln!(
+            out,
+            "  {:<9} {revocation_count} signed revocation(s)",
+            paint(color, "2", "revocations")
+        );
+    }
     let _ = writeln!(
         out,
         "  {:<7} OpenAI-compatible; point any client at the base URL:",
@@ -1230,6 +1424,7 @@ mod tests {
             (IrohError::Protocol("bad".to_owned()), "protocol"),
             (IrohError::InvalidPeer("bad".to_owned()), "--peer"),
             (IrohError::Manifest("bad".to_owned()), "manifest"),
+            (IrohError::Revocation("bad".to_owned()), "--revocation"),
         ];
         for (error, expected) in cases {
             let mapped = CliError::from_iroh(error);
@@ -1266,5 +1461,109 @@ mod tests {
         assert_eq!(EngineKind::Llama.tag(), "llama");
         assert_eq!(EngineKind::Mock.label(), "mock engine");
         assert_eq!(EngineKind::Llama.label(), "llama.cpp engine");
+    }
+
+    #[test]
+    fn revoke_reason_mapping() {
+        assert_eq!(
+            RevokeReasonArg::Retired.revocation_reason(),
+            RevocationReason::Retired
+        );
+        assert_eq!(
+            RevokeReasonArg::Compromised.revocation_reason(),
+            RevocationReason::Compromised
+        );
+        assert_eq!(
+            RevokeReasonArg::Superseded.revocation_reason(),
+            RevocationReason::Superseded
+        );
+    }
+
+    #[test]
+    fn revocation_canonicalization_and_self_check() {
+        let now = unix_ms_now().expect("clock");
+        let first = Identity::from_seed([201u8; 32]);
+        let second = Identity::from_seed([202u8; 32]);
+        let token_for = |identity: &Identity, issued: u64| {
+            SignedRevocation::sign(
+                identity,
+                Revocation {
+                    schema: REVOCATION_SCHEMA_V1,
+                    node_id: identity.node_id(),
+                    issued_unix_ms: issued,
+                    reason: RevocationReason::Retired,
+                },
+            )
+            .expect("sign revocation")
+        };
+        let first_old = token_for(&first, now.saturating_sub(10).max(1));
+        let first_new = token_for(&first, now);
+        let second_token = token_for(&second, now);
+        let canonical = canonicalize_revocations(vec![
+            first_new.clone(),
+            second_token.clone(),
+            first_old.clone(),
+            first_new.clone(),
+        ]);
+        assert_eq!(canonical.len(), 2, "duplicates collapse per node id");
+        assert!(canonical.contains(&first_old), "smallest issued wins");
+        assert!(canonical.contains(&second_token));
+
+        let error = check_self_revocation(first.node_id(), &canonical)
+            .expect_err("own identity token must be rejected");
+        assert!(error.message.contains("own identity"));
+        assert!(error.help.contains("--identity-key"));
+        check_self_revocation(NodeId::new([203u8; 32]), &canonical)
+            .expect("other identity is fine");
+    }
+
+    #[test]
+    fn revoke_and_revocation_flags_parse() {
+        let parsed = Cli::try_parse_from([
+            "tensornet",
+            "revoke",
+            "--identity-key",
+            "/tmp/worker.key",
+            "--reason",
+            "compromised",
+        ])
+        .expect("parse revoke");
+        match parsed.command {
+            Command::Revoke {
+                identity_key,
+                reason,
+            } => {
+                assert_eq!(identity_key, PathBuf::from("/tmp/worker.key"));
+                assert_eq!(reason, RevokeReasonArg::Compromised);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let error = Cli::try_parse_from([
+            "tensornet",
+            "serve",
+            "--revocation",
+            "tensornet-revoke-v1:00",
+        ])
+        .expect_err("--revocation requires --p2p");
+        assert!(error.to_string().contains("--p2p"), "{error}");
+
+        let parsed = Cli::try_parse_from([
+            "tensornet",
+            "serve",
+            "--p2p",
+            "--revocation",
+            "tensornet-revoke-v1:00",
+        ])
+        .expect("parse serve with revocation");
+        match parsed.command {
+            Command::Serve {
+                p2p, revocations, ..
+            } => {
+                assert!(p2p);
+                assert_eq!(revocations, vec!["tensornet-revoke-v1:00".to_owned()]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

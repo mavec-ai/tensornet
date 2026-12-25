@@ -3075,6 +3075,7 @@ dependencies = [
  "tensornet-identity",
  "tensornet-iroh",
  "tensornet-llama",
+ "tensornet-net",
  "tensornet-node",
  "thiserror 2.0.24",
  "tokio",

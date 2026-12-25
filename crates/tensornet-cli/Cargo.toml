@@ -26,6 +26,7 @@ tensornet-gateway = { path = "../tensornet-gateway" }
 tensornet-identity = { path = "../tensornet-identity" }
 tensornet-iroh = { path = "../tensornet-iroh" }
 tensornet-llama = { path = "../tensornet-llama" }
+tensornet-net = { path = "../tensornet-net" }
 tensornet-node = { path = "../tensornet-node" }
 thiserror.workspace = true
 tokio.workspace = true
