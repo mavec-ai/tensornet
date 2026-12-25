@@ -1,0 +1,19 @@
+[package]
+name = "tensornet-identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "File-backed Ed25519 identity store with atomic 0600 key creation"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom.workspace = true
+libc.workspace = true
+rustix.workspace = true
+tensornet-crypto = { path = "../tensornet-crypto" }
+thiserror.workspace = true
+uuid.workspace = true

@@ -14,8 +14,7 @@ use crate::gguf::{GgufScan, MAX_LAYERS, scan_gguf};
 
 /// Current manifest format version.
 pub const MODEL_MANIFEST_FORMAT: u16 = 1;
-/// Maximum model id length in bytes.
-pub const MAX_MODEL_ID_BYTES: usize = 64;
+pub use tensornet_core::MAX_MODEL_ID_BYTES;
 /// Maximum file name length in bytes.
 pub const MAX_FILE_NAME_BYTES: usize = 255;
 
@@ -37,25 +36,15 @@ pub struct ModelManifest {
 
 /// Validates a model id: 1..=64 ASCII bytes of `[A-Za-z0-9._-]`.
 ///
+/// Delegates to the protocol-wide rule in `tensornet-core` so GGUF manifests
+/// and signed node manifests agree by construction.
+///
 /// # Errors
 ///
 /// Returns [`LlamaError::Manifest`] when the id is empty, too long, or has
 /// disallowed characters.
 pub fn validate_model_id(id: &str) -> Result<(), LlamaError> {
-    if id.is_empty() || id.len() > MAX_MODEL_ID_BYTES {
-        return Err(LlamaError::Manifest(format!(
-            "model id must be 1..={MAX_MODEL_ID_BYTES} bytes"
-        )));
-    }
-    if !id
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
-        return Err(LlamaError::Manifest(format!(
-            "model id has disallowed characters: {id:?}"
-        )));
-    }
-    Ok(())
+    tensornet_core::validate_model_id(id).map_err(|err| LlamaError::Manifest(err.to_string()))
 }
 
 fn validate_file_name(file_name: &str) -> Result<(), LlamaError> {

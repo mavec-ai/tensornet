@@ -12,6 +12,7 @@ members = [
     "crates/tensornet-gateway",
     "crates/tensornet-cli",
     "crates/tensornet-llama",
+    "crates/tensornet-identity",
 ]
 
 [workspace.package]
@@ -35,8 +36,10 @@ futures-util = "0.3.34"
 getrandom = "0.3"
 hex = "0.4.3"
 http-body-util = "0.1.5"
+libc = "0.2"
 miette = { version = "7.6.0", features = ["fancy"] }
 postcard = { version = "1.2.0", features = ["alloc"] }
+rustix = { version = "1.1.7", features = ["process"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.24"

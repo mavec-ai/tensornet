@@ -1133,6 +1133,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensornet-identity"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "libc",
+ "rustix",
+ "tensornet-crypto",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "tensornet-ledger"
 version = "0.1.0"
 dependencies = [

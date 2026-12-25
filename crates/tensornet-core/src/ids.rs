@@ -1,6 +1,6 @@
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::error::CoreError;
@@ -40,8 +40,18 @@ impl fmt::Display for NodeId {
 }
 
 /// Opaque request identifier: 1..=128 ASCII bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+///
+/// Deserialization is validating: an encoded empty, overlong, or non-ASCII
+/// request id is rejected instead of producing an invalid value.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct RequestId(String);
+
+impl<'de> Deserialize<'de> for RequestId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl RequestId {
     /// Parses a request id, validating length and ASCII.
@@ -51,11 +61,22 @@ impl RequestId {
     /// Returns [`CoreError::InvalidRequestId`] when the value is empty,
     /// longer than 128 bytes, or contains non-ASCII bytes.
     pub fn parse(value: impl Into<String>) -> Result<Self, CoreError> {
-        let value = value.into();
-        if value.is_empty() || value.len() > 128 || !value.is_ascii() {
+        let request_id = Self(value.into());
+        request_id.validate()?;
+        Ok(request_id)
+    }
+
+    /// Re-checks the 1..=128 ASCII byte invariant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRequestId`] when the value is empty,
+    /// longer than 128 bytes, or contains non-ASCII bytes.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.0.is_empty() || self.0.len() > 128 || !self.0.is_ascii() {
             return Err(CoreError::InvalidRequestId);
         }
-        Ok(Self(value))
+        Ok(())
     }
 
     #[must_use]

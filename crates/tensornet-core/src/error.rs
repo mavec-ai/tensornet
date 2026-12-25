@@ -13,4 +13,6 @@ pub enum CoreError {
     InvalidRequestId,
     #[error("invalid messages: {0}")]
     InvalidMessages(String),
+    #[error("invalid model id: {0}")]
+    InvalidModelId(String),
 }

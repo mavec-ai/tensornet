@@ -16,7 +16,10 @@ pub mod tier;
 pub use error::CoreError;
 pub use ids::{Digest, NodeId, RequestId};
 pub use model::{DeviceKind, DeviceProfile, ModelProfile};
-pub use protocol::{ChatMessage, GenerateRequest, validate_messages};
+pub use protocol::{
+    ChatMessage, GenerateRequest, MAX_MESSAGE_CONTENT_BYTES, MAX_MESSAGES, MAX_MODEL_ID_BYTES,
+    MAX_TOTAL_CONTENT_BYTES, validate_messages, validate_model_id,
+};
 pub use receipt::{RECEIPT_SCHEMA_V1, ReceiptBody};
 pub use tier::Tier;
 
@@ -124,6 +127,72 @@ mod tests {
                 assert!(message.contains("messages[1].content"));
             }
             other => panic!("expected invalid messages, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn message_limits_are_enforced_at_exact_boundaries() {
+        let exact_messages: Vec<ChatMessage> = (0..MAX_MESSAGES)
+            .map(|index| ChatMessage::new("user", format!("m{index}")))
+            .collect();
+        assert!(validate_messages(&exact_messages).is_ok());
+        let mut too_many = exact_messages.clone();
+        too_many.push(ChatMessage::new("user", "one more"));
+        assert!(matches!(
+            validate_messages(&too_many),
+            Err(CoreError::InvalidMessages(message)) if message.contains("at most 64")
+        ));
+
+        let exact_content = "a".repeat(MAX_MESSAGE_CONTENT_BYTES);
+        assert!(validate_messages(&[ChatMessage::new("user", exact_content.clone())]).is_ok());
+        let oversized = "a".repeat(MAX_MESSAGE_CONTENT_BYTES + 1);
+        assert!(matches!(
+            validate_messages(&[ChatMessage::new("user", oversized)]),
+            Err(CoreError::InvalidMessages(message)) if message.contains("messages[0].content")
+        ));
+
+        let full_requests: Vec<ChatMessage> = (0..4)
+            .map(|_| ChatMessage::new("user", exact_content.clone()))
+            .collect();
+        assert!(validate_messages(&full_requests).is_ok());
+        let mut over_total = full_requests;
+        over_total.push(ChatMessage::new("user", "a"));
+        assert!(matches!(
+            validate_messages(&over_total),
+            Err(CoreError::InvalidMessages(message)) if message.contains("total message content")
+        ));
+    }
+
+    #[test]
+    fn model_id_validation_is_shared_and_strict() {
+        assert!(validate_model_id("mock-tiny").is_ok());
+        assert!(validate_model_id("SmolLM2-135M-Instruct-Q4_K_M").is_ok());
+        assert!(validate_model_id(&"a".repeat(MAX_MODEL_ID_BYTES)).is_ok());
+        for bad in [
+            "",
+            "has space",
+            "slash/path",
+            "dot.dot/..",
+            "tidak-ascii-é",
+            &"a".repeat(MAX_MODEL_ID_BYTES + 1),
+        ] {
+            assert!(validate_model_id(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn request_id_deserialization_rejects_invalid_values() {
+        let valid = RequestId::parse("req-123").expect("valid");
+        valid.validate().expect("valid");
+        let encoded = codec::encode(&valid).expect("encode");
+        assert_eq!(codec::decode::<RequestId>(&encoded).expect("decode"), valid);
+
+        for bad in ["", "tidak-ascii-é", &"x".repeat(129)] {
+            let encoded = codec::encode(&bad.to_owned()).expect("encode");
+            assert!(
+                codec::decode::<RequestId>(&encoded).is_err(),
+                "{bad:?} must not deserialize into RequestId"
+            );
         }
     }
 
