@@ -1,0 +1,19 @@
+[package]
+name = "tensornet-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Ed25519 identities, BLAKE3 digests, and signed receipts for TensorNet"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+tensornet-core = { path = "../tensornet-core" }
+thiserror.workspace = true

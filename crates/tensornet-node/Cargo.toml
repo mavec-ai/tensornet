@@ -1,0 +1,26 @@
+[package]
+name = "tensornet-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Worker and coordinator orchestration for TensorNet's fit-first whole-model path"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+getrandom.workspace = true
+tensornet-core = { path = "../tensornet-core" }
+tensornet-crypto = { path = "../tensornet-crypto" }
+tensornet-engine = { path = "../tensornet-engine" }
+tensornet-ledger = { path = "../tensornet-ledger" }
+tensornet-net = { path = "../tensornet-net" }
+tensornet-sched = { path = "../tensornet-sched" }
+tensornet-trust = { path = "../tensornet-trust" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

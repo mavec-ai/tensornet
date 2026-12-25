@@ -1,0 +1,18 @@
+[package]
+name = "tensornet-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core protocol types, canonical codec, and receipts for TensorNet"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+hex.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "tensornet-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Engine trait and deterministic mock engine for TensorNet"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+tensornet-core = { path = "../tensornet-core" }
+tensornet-crypto = { path = "../tensornet-crypto" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "tensornet-trust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Receipt-chain verification and audit selection for TensorNet"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+tensornet-core = { path = "../tensornet-core" }
+tensornet-crypto = { path = "../tensornet-crypto" }
+thiserror.workspace = true

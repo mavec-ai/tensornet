@@ -1,0 +1,15 @@
+[package]
+name = "tensornet-sched"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Fit-first whole-model placement for TensorNet"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tensornet-core = { path = "../tensornet-core" }
+thiserror.workspace = true

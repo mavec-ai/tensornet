@@ -1,0 +1,15 @@
+[package]
+name = "tensornet-ledger"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "In-memory credit and stake ledger for TensorNet (M2 local swarm)"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tensornet-core = { path = "../tensornet-core" }
+thiserror.workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "tensornet-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OpenAI-compatible HTTP gateway for TensorNet"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensornet-core = { path = "../tensornet-core" }
+tensornet-node = { path = "../tensornet-node" }
+tokio.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true

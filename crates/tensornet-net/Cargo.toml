@@ -1,0 +1,19 @@
+[package]
+name = "tensornet-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Transport traits and in-process loopback network for TensorNet (M2)"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+tensornet-core = { path = "../tensornet-core" }
+tensornet-crypto = { path = "../tensornet-crypto" }
+thiserror.workspace = true
+tokio.workspace = true
