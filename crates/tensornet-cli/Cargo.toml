@@ -20,9 +20,11 @@ hex.workspace = true
 miette.workspace = true
 serde_json.workspace = true
 tensornet-core = { path = "../tensornet-core" }
+tensornet-crypto = { path = "../tensornet-crypto" }
 tensornet-engine = { path = "../tensornet-engine" }
 tensornet-gateway = { path = "../tensornet-gateway" }
 tensornet-identity = { path = "../tensornet-identity" }
+tensornet-iroh = { path = "../tensornet-iroh" }
 tensornet-llama = { path = "../tensornet-llama" }
 tensornet-node = { path = "../tensornet-node" }
 thiserror.workspace = true

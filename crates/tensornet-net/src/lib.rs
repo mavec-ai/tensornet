@@ -94,6 +94,16 @@ pub trait NodeService: Send + Sync {
     async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError>;
 }
 
+/// Source of signed node manifests served to directory peers.
+///
+/// Implementations should return currently valid manifests including the
+/// node's own manifest (signed by its identity) at current time.
+#[async_trait]
+pub trait ManifestSource: Send + Sync {
+    /// Returns the signed manifests this node can serve.
+    async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError>;
+}
+
 #[derive(Clone)]
 struct RegisteredNode {
     manifest: SignedNodeManifest,

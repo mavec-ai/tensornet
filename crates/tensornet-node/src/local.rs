@@ -7,7 +7,7 @@ use tensornet_core::{DeviceKind, DeviceProfile, ModelProfile, NodeId};
 use tensornet_crypto::Identity;
 use tensornet_engine::{Engine, MockEngine};
 use tensornet_ledger::Ledger;
-use tensornet_net::{DEFAULT_MANIFEST_TTL_MS, LocalNetwork};
+use tensornet_net::{DEFAULT_MANIFEST_TTL_MS, Directory, LocalNetwork, NodeTransport};
 use tensornet_trust::AuditSelector;
 
 use crate::{Coordinator, NodeError, Worker};
@@ -18,6 +18,7 @@ use crate::{Coordinator, NodeError, Worker};
 /// (for example a worker identity loaded from a key file).
 pub struct LocalSwarm {
     pub coordinator: Arc<Coordinator>,
+    pub worker: Arc<Worker>,
     pub worker_id: NodeId,
     pub client_id: NodeId,
     pub model: ModelProfile,
@@ -180,6 +181,57 @@ fn spawn_manifest_refresher(
     })
 }
 
+/// Builds a coordinator over an arbitrary [`Directory`] and [`NodeTransport`]
+/// (for example the iroh P2P transport) with a fresh in-memory ledger and audit
+/// selector.
+///
+/// # Errors
+///
+/// Returns an error if the audit selector configuration is invalid or
+/// coordinator setup fails.
+pub fn build_coordinator(
+    client_identity: Arc<Identity>,
+    directory: Arc<dyn Directory>,
+    transport: Arc<dyn NodeTransport>,
+    starter_credit: u64,
+    audit_bps: u16,
+) -> Result<Coordinator, NodeError> {
+    Coordinator::new(
+        client_identity,
+        directory,
+        transport,
+        Ledger::new(),
+        AuditSelector::new(audit_bps)?,
+        starter_credit,
+    )
+}
+
+/// Builds a coordinator from one type implementing both [`Directory`] and
+/// [`NodeTransport`] (for example `IrohClient` or a shared loopback network).
+///
+/// # Errors
+///
+/// Returns the same errors as [`build_coordinator`].
+pub fn build_coordinator_from<T>(
+    client: Arc<T>,
+    client_identity: Arc<Identity>,
+    starter_credit: u64,
+    audit_bps: u16,
+) -> Result<Coordinator, NodeError>
+where
+    T: Directory + NodeTransport + 'static,
+{
+    let directory: Arc<dyn Directory> = client.clone();
+    let transport: Arc<dyn NodeTransport> = client;
+    build_coordinator(
+        client_identity,
+        directory,
+        transport,
+        starter_credit,
+        audit_bps,
+    )
+}
+
 /// Builds a local swarm around any [`Engine`] with caller-supplied identities.
 ///
 /// Use this to keep a stable worker `NodeId` across restarts by passing an
@@ -212,8 +264,9 @@ pub async fn build_swarm_with_identities(
         .ok_or(NodeError::NoModelsOffered)?;
     let network = Arc::new(LocalNetwork::new());
     let worker_weak = Arc::downgrade(&worker);
+    let service: Arc<dyn tensornet_net::NodeService> = worker.clone();
     network
-        .register(manifest, worker)
+        .register(manifest, service)
         .await
         .map_err(NodeError::Transport)?;
     // Detached task with weak references only: dropping the swarm/coordinator
@@ -235,6 +288,7 @@ pub async fn build_swarm_with_identities(
     )?;
     Ok(LocalSwarm {
         coordinator: Arc::new(coordinator),
+        worker,
         worker_id: worker_identity.node_id(),
         client_id: client_identity.node_id(),
         model,
@@ -318,6 +372,15 @@ mod tests {
         .expect("swarm");
         assert_eq!(swarm.worker_id, worker_identity.node_id());
         assert_eq!(swarm.client_id, client_identity.node_id());
+        assert_eq!(
+            swarm
+                .worker
+                .signed_manifest()
+                .expect("signed manifest")
+                .manifest
+                .node_id,
+            swarm.worker_id
+        );
 
         let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
         let second = build_swarm_with_identities(

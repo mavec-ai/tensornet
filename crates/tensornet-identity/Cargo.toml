@@ -17,3 +17,4 @@ rustix.workspace = true
 tensornet-crypto = { path = "../tensornet-crypto" }
 thiserror.workspace = true
 uuid.workspace = true
+zeroize.workspace = true

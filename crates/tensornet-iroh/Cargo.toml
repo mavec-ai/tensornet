@@ -1,0 +1,31 @@
+[package]
+name = "tensornet-iroh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "iroh/QUIC P2P transport: signed directory bootstrap and wire v2 inference"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+iroh.workspace = true
+postcard.workspace = true
+serde.workspace = true
+tensornet-core = { path = "../tensornet-core" }
+tensornet-net = { path = "../tensornet-net" }
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tensornet-crypto = { path = "../tensornet-crypto" }
+tensornet-engine = { path = "../tensornet-engine" }
+tensornet-ledger = { path = "../tensornet-ledger" }
+tensornet-llama = { path = "../tensornet-llama" }
+tensornet-node = { path = "../tensornet-node" }
+tensornet-trust = { path = "../tensornet-trust" }

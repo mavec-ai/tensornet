@@ -14,14 +14,19 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use miette::Diagnostic;
 use tensornet_core::{ChatMessage, GenerateRequest, RequestId};
+use tensornet_crypto::Identity;
 use tensornet_engine::{Engine, EngineError, MockEngine};
 use tensornet_identity::IdentityStoreError;
+use tensornet_iroh::{
+    EndpointOptions, IrohClient, IrohClientConfig, IrohError, IrohNode, IrohServerConfig,
+    RelayMode, SecretKey, decode_peer_ticket, encode_peer_ticket,
+};
 use tensornet_llama::{LlamaConfig, LlamaError, LlamaServerEngine};
 use tensornet_node::local::{
-    LocalSwarm, build_local_swarm, build_swarm_with_engine, build_swarm_with_worker_identity,
-    default_device_profile, detected_device_profile,
+    LocalSwarm, build_coordinator_from, build_local_swarm, build_swarm_with_engine,
+    build_swarm_with_worker_identity, default_device_profile, detected_device_profile,
 };
-use tensornet_node::{ChatOutcome, ChatRequest, NodeError};
+use tensornet_node::{ChatOutcome, ChatRequest, NodeError, Worker};
 use thiserror::Error;
 
 #[derive(Debug, Parser)]
@@ -78,6 +83,18 @@ enum Command {
         /// Persistent worker identity key file (load or create; 0600 in a private directory)
         #[arg(long)]
         identity_key: Option<PathBuf>,
+        /// Serve and coordinate over real iroh/QUIC P2P transport (default: local loopback)
+        #[arg(long)]
+        p2p: bool,
+        /// In --p2p mode, use direct-only mode (no relays/DNS; peers need tickets)
+        #[arg(long, requires = "p2p")]
+        p2p_offline: bool,
+        /// In --p2p mode, optional UDP bind address (e.g. 127.0.0.1:0 or 0.0.0.0:0)
+        #[arg(long, requires = "p2p")]
+        p2p_bind: Option<SocketAddr>,
+        /// In --p2p mode, bootstrap peer ticket (tensornet-peer-v1:...); repeatable
+        #[arg(long = "peer", requires = "p2p")]
+        peers: Vec<String>,
     },
     /// Benchmark greedy generation speed with a real GGUF model
     Bench {
@@ -226,12 +243,53 @@ impl CliError {
         }
     }
 
+    fn from_iroh(error: IrohError) -> Self {
+        let help = match &error {
+            IrohError::Config(_) => "Check the P2P settings, identity key, and --p2p-bind address.",
+            IrohError::Bind(_) => {
+                "Check --p2p-bind (for example 127.0.0.1:0 or 0.0.0.0:0) and UDP firewall settings."
+            }
+            IrohError::Connect(_) | IrohError::Io(_) => {
+                "Check peer tickets and network connectivity, or use --p2p-offline for direct connections."
+            }
+            IrohError::Timeout(_) => {
+                "Check relay/DNS/network access; for local or LAN tests use --p2p-offline with --peer <ticket>."
+            }
+            IrohError::Protocol(_) => {
+                "The peer violated the protocol; update both nodes or check the peer ticket."
+            }
+            IrohError::InvalidPeer(_) => {
+                "Pass --peer with a valid tensornet-peer-v1:... ticket printed by the other node."
+            }
+            IrohError::Manifest(_) | IrohError::Remote(_) => {
+                "The worker manifest or remote node failed; check node logs and keys."
+            }
+        };
+        Self {
+            message: error.to_string(),
+            help: help.to_owned(),
+        }
+    }
+
     fn io(message: String, help: &str) -> Self {
         Self {
             message,
             help: help.to_owned(),
         }
     }
+}
+
+#[derive(Debug)]
+struct ServeArgs {
+    addr: String,
+    model: Option<PathBuf>,
+    llama_server: Option<PathBuf>,
+    threads: Option<u32>,
+    identity_key: Option<PathBuf>,
+    p2p: bool,
+    p2p_offline: bool,
+    p2p_bind: Option<SocketAddr>,
+    peers: Vec<String>,
 }
 
 #[tokio::main]
@@ -264,7 +322,24 @@ async fn main() -> miette::Result<()> {
             llama_server,
             threads,
             identity_key,
-        } => run_serve(&addr, model, llama_server, threads, identity_key).await,
+            p2p,
+            p2p_offline,
+            p2p_bind,
+            peers,
+        } => {
+            run_serve(ServeArgs {
+                addr,
+                model,
+                llama_server,
+                threads,
+                identity_key,
+                p2p,
+                p2p_offline,
+                p2p_bind,
+                peers,
+            })
+            .await
+        }
         Command::Bench {
             model,
             prompt,
@@ -716,20 +791,24 @@ fn receipt_line(outcome: &ChatOutcome) -> String {
     )
 }
 
-async fn run_serve(
-    addr: &str,
-    model: Option<PathBuf>,
-    llama_server: Option<PathBuf>,
-    threads: Option<u32>,
-    identity_key: Option<PathBuf>,
-) -> Result<(), CliError> {
-    let parsed: SocketAddr = addr.parse().map_err(|_| {
+async fn run_serve(args: ServeArgs) -> Result<(), CliError> {
+    let parsed: SocketAddr = args.addr.parse().map_err(|_| {
         CliError::io(
-            format!("invalid bind address: {addr}"),
+            format!("invalid bind address: {}", args.addr),
             "Use host:port, for example --addr 127.0.0.1:8080.",
         )
     })?;
-    let (swarm, engine) = build_swarm(model, llama_server, threads, identity_key, 250).await?;
+    if args.p2p {
+        return run_serve_p2p(args, parsed).await;
+    }
+    let (swarm, engine) = build_swarm(
+        args.model,
+        args.llama_server,
+        args.threads,
+        args.identity_key,
+        250,
+    )
+    .await?;
     let listener = tokio::net::TcpListener::bind(parsed)
         .await
         .map_err(|error| {
@@ -792,6 +871,227 @@ async fn run_serve(
     // Drops the engine, which stops llama-server and removes its runtime dir.
     drop(swarm);
     result
+}
+
+/// Builds server and client endpoint options. `--p2p-bind` applies only to
+/// the server endpoint so the client does not collide on the same fixed UDP
+/// port in the same process.
+fn p2p_endpoint_options(
+    offline: bool,
+    bind: Option<SocketAddr>,
+) -> (EndpointOptions, EndpointOptions) {
+    let base = if offline {
+        EndpointOptions {
+            relay_mode: RelayMode::Disabled,
+            use_n0_discovery: false,
+            ..EndpointOptions::offline_direct()
+        }
+    } else {
+        EndpointOptions::default()
+    };
+    let server = EndpointOptions {
+        bind_addr: bind,
+        ..base
+    };
+    // In offline mode with an explicit bind, keep the client on the same
+    // interface with an ephemeral port so a loopback server bind confines both
+    // sockets (no wildcard IPv4/IPv6 sockets). Online mode needs wildcard
+    // sockets to reach relays.
+    let client_bind = if offline {
+        bind.map(|addr| SocketAddr::new(addr.ip(), 0))
+    } else {
+        None
+    };
+    let client = EndpointOptions {
+        bind_addr: client_bind,
+        ..server.clone()
+    };
+    (server, client)
+}
+
+async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliError> {
+    // Parse every peer ticket before binding anything.
+    let mut peer_addrs = Vec::with_capacity(args.peers.len());
+    for ticket in &args.peers {
+        peer_addrs.push(decode_peer_ticket(ticket).map_err(CliError::from_iroh)?);
+    }
+    let listener = tokio::net::TcpListener::bind(parsed)
+        .await
+        .map_err(|error| {
+            CliError::io(
+                format!("cannot bind {parsed}: {error}"),
+                "Pick another port with --addr 127.0.0.1:8081.",
+            )
+        })?;
+
+    let node_key = match &args.identity_key {
+        Some(path) => {
+            tensornet_identity::load_or_create_node_key(path).map_err(CliError::from_identity)?
+        }
+        None => tensornet_identity::generate_node_key().map_err(CliError::from_identity)?,
+    };
+    let tensornet_identity::NodeKey {
+        identity,
+        transport_secret,
+    } = node_key;
+    let worker_identity = Arc::new(identity);
+
+    let engine_is_llama = args.model.is_some();
+    let engine: Arc<dyn Engine> = match args.model {
+        Some(path) => Arc::new(start_llama_engine(path, args.llama_server, args.threads).await?),
+        None => Arc::new(MockEngine::new()),
+    };
+    let device = if engine_is_llama {
+        detected_device_profile()
+    } else {
+        default_device_profile()
+    };
+    let engine_kind = if engine_is_llama {
+        EngineKind::Llama
+    } else {
+        EngineKind::Mock
+    };
+    let worker = Arc::new(Worker::new(Arc::clone(&worker_identity), engine, device));
+    let worker_manifest = worker
+        .signed_manifest()
+        .map_err(|err| CliError::from_node(NodeError::Transport(err)))?;
+    let model_id = worker_manifest
+        .manifest
+        .models
+        .first()
+        .map(|model| model.id.clone())
+        .ok_or_else(|| {
+            CliError::from_iroh(IrohError::Manifest("worker offers no models".to_owned()))
+        })?;
+
+    let (server_endpoint, client_endpoint) = p2p_endpoint_options(args.p2p_offline, args.p2p_bind);
+    let server_config = IrohServerConfig {
+        endpoint: server_endpoint,
+        ..IrohServerConfig::default()
+    };
+    let secret_key = SecretKey::from_bytes(transport_secret.as_bytes());
+    let iroh_node = IrohNode::start(secret_key, server_config, worker.clone(), worker.clone())
+        .await
+        .map_err(CliError::from_iroh)?;
+
+    let setup_result: Result<
+        (Arc<IrohClient>, Arc<tensornet_node::Coordinator>, String),
+        CliError,
+    > = async {
+        let mut bootstraps = vec![iroh_node.addr()];
+        bootstraps.extend(peer_addrs);
+        let client_config = IrohClientConfig {
+            endpoint: client_endpoint,
+            ..IrohClientConfig::default()
+        };
+        let client = Arc::new(
+            IrohClient::bind(SecretKey::generate(), client_config, bootstraps)
+                .await
+                .map_err(CliError::from_iroh)?,
+        );
+        let tail: Result<(Arc<tensornet_node::Coordinator>, String), CliError> = async {
+            let client_identity = Arc::new(Identity::generate().map_err(|err| {
+                CliError::io(
+                    format!("cannot generate client identity: {err}"),
+                    "Check the OS random source.",
+                )
+            })?);
+            let coordinator = Arc::new(
+                build_coordinator_from(Arc::clone(&client), client_identity, 100_000, 250)
+                    .map_err(CliError::from_node)?,
+            );
+            let ticket = encode_peer_ticket(&iroh_node.addr()).map_err(CliError::from_iroh)?;
+            Ok((coordinator, ticket))
+        }
+        .await;
+        match tail {
+            Ok((coordinator, ticket)) => Ok((client, coordinator, ticket)),
+            Err(error) => {
+                client.close().await;
+                Err(error)
+            }
+        }
+    }
+    .await;
+    let (client, coordinator, ticket) = match setup_result {
+        Ok(setup) => setup,
+        Err(error) => {
+            let _ = iroh_node.shutdown().await;
+            drop(worker);
+            return Err(error);
+        }
+    };
+    let peer_count = args.peers.len();
+    let transport_label = if args.p2p_offline {
+        "iroh P2P (offline direct)"
+    } else {
+        "iroh P2P (online)"
+    };
+
+    let color = colors_enabled();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(
+        out,
+        "{}  {}",
+        paint(color, "1", "TensorNet gateway"),
+        paint(color, "36", &format!("http://{parsed}/v1"))
+    );
+    let _ = writeln!(
+        out,
+        "  {:<7} {} · public tier · {} · {transport_label}",
+        paint(color, "2", "model"),
+        model_id,
+        engine_kind.label()
+    );
+    let _ = writeln!(
+        out,
+        "  {:<7} {} · endpoint {}",
+        paint(color, "2", "worker"),
+        short_id(&iroh_node.node_id().to_string()),
+        short_id(&iroh_node.endpoint_id().to_string())
+    );
+    let _ = writeln!(out, "  {:<7} {ticket}", paint(color, "2", "ticket"));
+    let _ = writeln!(
+        out,
+        "  {:<7} {peer_count} bootstrap peer(s)",
+        paint(color, "2", "peers")
+    );
+    let _ = writeln!(
+        out,
+        "  {:<7} OpenAI-compatible; point any client at the base URL:",
+        paint(color, "2", "usage")
+    );
+    let _ = writeln!(out, "          export OPENAI_BASE_URL=http://{parsed}/v1");
+    let _ = writeln!(out, "  {:<7} Ctrl-C", paint(color, "2", "stop"));
+    let _ = out.flush();
+
+    let result = tokio::select! {
+        served = tensornet_gateway::serve(listener, Arc::clone(&coordinator)) => served.map_err(|error| {
+            CliError::io(
+                format!("gateway stopped unexpectedly: {error}"),
+                "Check the terminal output above and restart `tensornet serve`.",
+            )
+        }),
+        signal = tokio::signal::ctrl_c() => match signal {
+            Ok(()) => {
+                let _ = writeln!(out, "  {:<7} shutting down", paint(color, "2", "stop"));
+                let _ = out.flush();
+                Ok(())
+            }
+            Err(error) => Err(CliError::io(
+                format!("cannot listen for Ctrl-C: {error}"),
+                "Stop the process with SIGTERM instead.",
+            )),
+        },
+    };
+
+    drop(coordinator);
+    drop(out);
+    client.close().await;
+    let shutdown_result = iroh_node.shutdown().await.map_err(CliError::from_iroh);
+    drop(worker);
+    result?;
+    shutdown_result
 }
 
 fn estimate_context_tokens(prompt: &str) -> u32 {
@@ -918,6 +1218,46 @@ mod tests {
                 mapped.help
             );
         }
+    }
+
+    #[test]
+    fn iroh_errors_map_to_actionable_help() {
+        let cases = [
+            (IrohError::Config("bad".to_owned()), "P2P settings"),
+            (IrohError::Bind("bad".to_owned()), "--p2p-bind"),
+            (IrohError::Connect("bad".to_owned()), "peer tickets"),
+            (IrohError::Timeout("bad".to_owned()), "--p2p-offline"),
+            (IrohError::Protocol("bad".to_owned()), "protocol"),
+            (IrohError::InvalidPeer("bad".to_owned()), "--peer"),
+            (IrohError::Manifest("bad".to_owned()), "manifest"),
+        ];
+        for (error, expected) in cases {
+            let mapped = CliError::from_iroh(error);
+            assert!(
+                mapped.help.contains(expected),
+                "expected help to contain {expected:?}, got {:?}",
+                mapped.help
+            );
+        }
+    }
+
+    #[test]
+    fn p2p_bind_applies_only_to_server_endpoint() {
+        let bind: SocketAddr = "127.0.0.1:45678".parse().expect("socket addr");
+        let (server, client) = p2p_endpoint_options(true, Some(bind));
+        assert_eq!(server.bind_addr, Some(bind));
+        assert_eq!(
+            client.bind_addr,
+            Some("127.0.0.1:0".parse().expect("loopback ephemeral")),
+            "offline client stays on loopback with an ephemeral port"
+        );
+        assert!(matches!(server.relay_mode, RelayMode::Disabled));
+        assert!(!client.use_n0_discovery);
+
+        let (server, client) = p2p_endpoint_options(false, Some(bind));
+        assert_eq!(server.bind_addr, Some(bind));
+        assert_eq!(client.bind_addr, None);
+        assert!(client.use_n0_discovery);
     }
 
     #[test]

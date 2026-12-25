@@ -24,8 +24,8 @@ use tensornet_engine::Engine;
 use tensornet_ledger::{Account, Ledger, LedgerError};
 use tensornet_net::{
     DEFAULT_MANIFEST_TTL_MS, Directory, InferRequest, InferResponse, MANIFEST_SCHEMA_V1,
-    ManifestError, NetError, NodeManifest, NodeService, NodeTransport, SignedNodeManifest,
-    unix_ms_now,
+    ManifestError, ManifestSource, NetError, NodeManifest, NodeService, NodeTransport,
+    SignedNodeManifest, unix_ms_now,
 };
 use tensornet_sched::SchedError;
 use tensornet_trust::{AuditSelector, TrustError, audit_seed_for, verify_chain};
@@ -194,6 +194,13 @@ impl Worker {
 impl NodeService for Worker {
     async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
         self.handle_infer(request).await
+    }
+}
+
+#[async_trait]
+impl ManifestSource for Worker {
+    async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError> {
+        Ok(vec![self.signed_manifest()?])
     }
 }
 
@@ -576,6 +583,35 @@ mod tests {
             now,
             now + DEFAULT_MANIFEST_TTL_MS,
         )
+    }
+
+    #[tokio::test]
+    async fn worker_manifest_source_returns_current_valid_manifest() {
+        let identity = Arc::new(Identity::from_seed([111u8; 32]));
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let worker = Worker::new(
+            Arc::clone(&identity),
+            engine,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 4_096,
+                reserve_mb: 1_024,
+            },
+        );
+        let manifests = ManifestSource::manifests(&worker)
+            .await
+            .expect("manifest source");
+        assert_eq!(manifests.len(), 1);
+        let now = unix_ms_now().expect("clock");
+        manifests[0].verify_at(now).expect("manifest verifies");
+        assert_eq!(manifests[0].manifest.node_id, identity.node_id());
+        assert!(
+            manifests[0]
+                .manifest
+                .models
+                .iter()
+                .any(|model| model.id == "mock-tiny")
+        );
     }
 
     #[tokio::test]

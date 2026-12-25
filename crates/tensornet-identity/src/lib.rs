@@ -16,12 +16,14 @@
 //! key instead of overwriting each other. The seed is never included in
 //! errors or `Debug` output.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use tensornet_crypto::Identity;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Magic bytes at the start of every identity key file.
 pub const KEY_FILE_MAGIC: [u8; 4] = *b"TNID";
@@ -29,6 +31,51 @@ pub const KEY_FILE_MAGIC: [u8; 4] = *b"TNID";
 pub const KEY_FILE_VERSION: u16 = 1;
 /// Exact size of an identity key file in bytes.
 pub const KEY_FILE_BYTES: usize = 4 + 2 + 32;
+
+/// Opaque 32-byte secret for binding the node identity to a transport
+/// endpoint (for example an iroh `SecretKey`).
+///
+/// This is the same Ed25519 seed stored in the key file. It is exposed only
+/// through this zeroizing, redacted wrapper; `Identity` itself never exposes
+/// its seed. `Debug` never prints secret bytes and dropping zeroizes them.
+pub struct TransportSecret(Zeroizing<[u8; 32]>);
+
+impl TransportSecret {
+    /// Raw 32 bytes for constructing a transport key.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for TransportSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TransportSecret(..)")
+    }
+}
+
+/// Signing identity plus the transport-bound view of the same Ed25519 seed.
+pub struct NodeKey {
+    pub identity: Identity,
+    pub transport_secret: TransportSecret,
+}
+
+impl fmt::Debug for NodeKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let node_id = self.identity.node_id().to_string();
+        f.debug_struct("NodeKey")
+            .field("node_id", &node_id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn node_key_from_seed(seed: Zeroizing<[u8; 32]>) -> NodeKey {
+    let identity = Identity::from_seed(*seed);
+    NodeKey {
+        identity,
+        transport_secret: TransportSecret(seed),
+    }
+}
 
 /// Errors from loading or creating identity key files.
 #[derive(Debug, Error)]
@@ -70,15 +117,15 @@ fn io_error(path: &Path, source: std::io::Error) -> IdentityStoreError {
     }
 }
 
-fn encode_seed(seed: &[u8; 32]) -> [u8; KEY_FILE_BYTES] {
-    let mut out = [0u8; KEY_FILE_BYTES];
+fn encode_seed(seed: &[u8; 32]) -> Zeroizing<[u8; KEY_FILE_BYTES]> {
+    let mut out = Zeroizing::new([0u8; KEY_FILE_BYTES]);
     out[..4].copy_from_slice(&KEY_FILE_MAGIC);
     out[4..6].copy_from_slice(&KEY_FILE_VERSION.to_be_bytes());
     out[6..].copy_from_slice(seed);
     out
 }
 
-fn decode_seed(bytes: &[u8]) -> Result<[u8; 32], IdentityStoreError> {
+fn decode_seed(bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, IdentityStoreError> {
     if bytes.len() != KEY_FILE_BYTES {
         return Err(IdentityStoreError::InvalidFormat(format!(
             "expected {KEY_FILE_BYTES} bytes, got {}",
@@ -96,7 +143,7 @@ fn decode_seed(bytes: &[u8]) -> Result<[u8; 32], IdentityStoreError> {
             "unsupported identity file version {version} (expected {KEY_FILE_VERSION})"
         )));
     }
-    let mut seed = [0u8; 32];
+    let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(&bytes[6..]);
     Ok(seed)
 }
@@ -215,6 +262,16 @@ fn check_parent_directory(path: &Path) -> Result<PathBuf, IdentityStoreError> {
 /// [`IdentityStoreError::InsecurePermissions`], or
 /// [`IdentityStoreError::InvalidFormat`].
 pub fn load(path: &Path) -> Result<Identity, IdentityStoreError> {
+    load_node_key(path).map(|key| key.identity)
+}
+
+/// Loads an existing key file and returns both the signing identity and the
+/// transport-bound secret for the same seed.
+///
+/// # Errors
+///
+/// Returns the same errors as [`load`].
+pub fn load_node_key(path: &Path) -> Result<NodeKey, IdentityStoreError> {
     let metadata = fs::symlink_metadata(path).map_err(|err| io_error(path, err))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(IdentityStoreError::NotRegularFile(path.to_path_buf()));
@@ -256,7 +313,7 @@ pub fn load(path: &Path) -> Result<Identity, IdentityStoreError> {
     check_permissions(path, &handle_metadata)?;
     check_owner(path, &handle_metadata)?;
 
-    let mut bytes = Vec::with_capacity(KEY_FILE_BYTES + 1);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(KEY_FILE_BYTES + 1));
     file.take((KEY_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|err| io_error(path, err))?;
@@ -266,7 +323,7 @@ pub fn load(path: &Path) -> Result<Identity, IdentityStoreError> {
         )));
     }
     let seed = decode_seed(&bytes)?;
-    Ok(Identity::from_seed(seed))
+    Ok(node_key_from_seed(seed))
 }
 
 fn ensure_parent_dir(parent: &Path) -> Result<(), IdentityStoreError> {
@@ -333,11 +390,7 @@ fn create_temp_file(parent: &Path) -> Result<(PathBuf, File), IdentityStoreError
     })
 }
 
-fn write_new_key_file(
-    mut file: File,
-    path: &Path,
-    bytes: &[u8; KEY_FILE_BYTES],
-) -> Result<(), IdentityStoreError> {
+fn write_new_key_file(mut file: File, path: &Path, bytes: &[u8]) -> Result<(), IdentityStoreError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -361,6 +414,16 @@ fn write_new_key_file(
 /// Returns [`IdentityStoreError::AlreadyExists`], [`IdentityStoreError::Random`],
 /// or an I/O/format error.
 pub fn create(path: &Path) -> Result<Identity, IdentityStoreError> {
+    create_node_key(path).map(|key| key.identity)
+}
+
+/// Creates a new key file and returns both the signing identity and the
+/// transport-bound secret for the same seed.
+///
+/// # Errors
+///
+/// Returns the same errors as [`create`].
+pub fn create_node_key(path: &Path) -> Result<NodeKey, IdentityStoreError> {
     if path.file_name().is_none() {
         return Err(IdentityStoreError::MissingFileName(path.to_path_buf()));
     }
@@ -372,22 +435,23 @@ pub fn create(path: &Path) -> Result<Identity, IdentityStoreError> {
     let parent = parent_dir(path)?;
     ensure_parent_dir(&parent)?;
 
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|err| IdentityStoreError::Random(err.to_string()))?;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut seed[..]).map_err(|err| IdentityStoreError::Random(err.to_string()))?;
     let bytes = encode_seed(&seed);
     let (tmp_path, file) = create_temp_file(&parent)?;
-    let result = write_new_key_file(file, &tmp_path, &bytes).and_then(|()| {
-        match fs::hard_link(&tmp_path, path) {
-            Ok(()) => {
-                let _ = File::open(&parent).and_then(|dir| dir.sync_all());
-                Ok(Identity::from_seed(seed))
+    let result =
+        write_new_key_file(file, &tmp_path, &bytes[..]).and_then(|()| {
+            match fs::hard_link(&tmp_path, path) {
+                Ok(()) => {
+                    let _ = File::open(&parent).and_then(|dir| dir.sync_all());
+                    Ok(node_key_from_seed(seed))
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    Err(IdentityStoreError::AlreadyExists(path.to_path_buf()))
+                }
+                Err(err) => Err(io_error(path, err)),
             }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                Err(IdentityStoreError::AlreadyExists(path.to_path_buf()))
-            }
-            Err(err) => Err(io_error(path, err)),
-        }
-    });
+        });
     let _ = fs::remove_file(&tmp_path);
     result
 }
@@ -402,17 +466,39 @@ pub fn create(path: &Path) -> Result<Identity, IdentityStoreError> {
 /// Returns the same errors as [`load`] and [`create`]; existing files are
 /// never overwritten or permission-repaired.
 pub fn load_or_create(path: &Path) -> Result<Identity, IdentityStoreError> {
-    match load(path) {
-        Ok(identity) => Ok(identity),
+    load_or_create_node_key(path).map(|key| key.identity)
+}
+
+/// Loads or creates a key file, returning both the signing identity and the
+/// transport-bound secret for the same seed.
+///
+/// # Errors
+///
+/// Returns the same errors as [`load_or_create`].
+pub fn load_or_create_node_key(path: &Path) -> Result<NodeKey, IdentityStoreError> {
+    match load_node_key(path) {
+        Ok(key) => Ok(key),
         Err(IdentityStoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            match create(path) {
-                Ok(identity) => Ok(identity),
-                Err(IdentityStoreError::AlreadyExists(_)) => load(path),
+            match create_node_key(path) {
+                Ok(key) => Ok(key),
+                Err(IdentityStoreError::AlreadyExists(_)) => load_node_key(path),
                 Err(err) => Err(err),
             }
         }
         Err(err) => Err(err),
     }
+}
+
+/// Generates a fresh ephemeral key pair (signing identity + transport secret)
+/// without touching the filesystem.
+///
+/// # Errors
+///
+/// Returns [`IdentityStoreError::Random`] when the OS random source fails.
+pub fn generate_node_key() -> Result<NodeKey, IdentityStoreError> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut seed[..]).map_err(|err| IdentityStoreError::Random(err.to_string()))?;
+    Ok(node_key_from_seed(seed))
 }
 
 #[cfg(test)]
@@ -572,16 +658,16 @@ mod tests {
         let valid = encode_seed(&[7u8; 32]);
         assert_eq!(Identity::from_seed([7u8; 32]).node_id(), identity.node_id());
 
-        let mut wrong_magic = valid;
+        let mut wrong_magic = valid.clone();
         wrong_magic[0] = b'X';
-        let mut wrong_version = valid;
+        let mut wrong_version = valid.clone();
         wrong_version[4..6].copy_from_slice(&2u16.to_be_bytes());
         let mut too_long = valid.to_vec();
         too_long.push(0);
 
         let cases: [(&str, &[u8]); 5] = [
-            ("wrong-magic", &wrong_magic),
-            ("wrong-version", &wrong_version),
+            ("wrong-magic", &wrong_magic[..]),
+            ("wrong-version", &wrong_version[..]),
             ("truncated", &valid[..KEY_FILE_BYTES - 1]),
             ("too-long", &too_long),
             ("empty", &[]),
@@ -606,7 +692,7 @@ mod tests {
         let dir = TempDir::new();
         let seed = [0xABu8; 32];
         let path = dir.path.join("identity.key");
-        write_raw(&path, &encode_seed(&seed));
+        write_raw(&path, &encode_seed(&seed)[..]);
         let identity = load(&path).expect("load");
         let seed_hex = hex(&seed);
         let debug = format!("{identity:?}");
@@ -621,7 +707,7 @@ mod tests {
         let mut wrong_version = encode_seed(&seed);
         wrong_version[4..6].copy_from_slice(&2u16.to_be_bytes());
         let bad = dir.path.join("bad.key");
-        write_raw(&bad, &wrong_version);
+        write_raw(&bad, &wrong_version[..]);
         let error = load(&bad).expect_err("wrong version must fail");
         let rendered = format!("{error} {error:?}");
         assert!(
@@ -681,7 +767,7 @@ mod tests {
             // Even a pre-existing 0600 key is rejected when the parent is
             // shared, because another user could have planted or swap it.
             let planted = shared.join("planted.key");
-            write_raw(&planted, &encode_seed(&[5u8; 32]));
+            write_raw(&planted, &encode_seed(&[5u8; 32])[..]);
             let error = load(&planted).expect_err("shared parent load must fail");
             assert!(
                 matches!(error, IdentityStoreError::InsecureDirectory { .. }),
@@ -711,5 +797,70 @@ mod tests {
     fn missing_file_name_is_reported() {
         let error = create(Path::new("/")).expect_err("must fail");
         assert!(matches!(error, IdentityStoreError::MissingFileName(_)));
+    }
+
+    #[test]
+    fn node_key_shares_seed_with_transport_secret() {
+        let dir = TempDir::new();
+        let path = dir.path.join("node.key");
+        let key = create_node_key(&path).expect("create node key");
+        let bytes = fs::read(&path).expect("read key file");
+        assert_eq!(bytes.len(), KEY_FILE_BYTES);
+        assert_eq!(&bytes[..4], &KEY_FILE_MAGIC);
+        assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), KEY_FILE_VERSION);
+        assert_eq!(
+            key.transport_secret.as_bytes().as_slice(),
+            &bytes[6..],
+            "transport secret must be the same seed stored in the file"
+        );
+
+        let loaded = load_node_key(&path).expect("load node key");
+        assert_eq!(loaded.identity.node_id(), key.identity.node_id());
+        assert_eq!(
+            loaded.transport_secret.as_bytes(),
+            key.transport_secret.as_bytes()
+        );
+        assert_eq!(
+            load(&path).expect("load identity").node_id(),
+            key.identity.node_id()
+        );
+        assert_eq!(
+            load_or_create_node_key(&path)
+                .expect("load or create")
+                .identity
+                .node_id(),
+            key.identity.node_id()
+        );
+    }
+
+    #[test]
+    fn node_key_debug_redacts_secret() {
+        let dir = TempDir::new();
+        let path = dir.path.join("node.key");
+        let key = create_node_key(&path).expect("create node key");
+        let seed_hex: String = key
+            .transport_secret
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let key_debug = format!("{key:?}");
+        assert!(key_debug.contains(&key.identity.node_id().to_string()));
+        assert!(!key_debug.contains(&seed_hex));
+        assert_eq!(format!("{:?}", key.transport_secret), "TransportSecret(..)");
+    }
+
+    #[test]
+    fn generate_node_key_is_random_and_valid() {
+        let first = generate_node_key().expect("generate first");
+        let second = generate_node_key().expect("generate second");
+        assert_ne!(first.identity.node_id(), second.identity.node_id());
+        assert_ne!(
+            first.transport_secret.as_bytes(),
+            second.transport_secret.as_bytes()
+        );
+        let debug = format!("{first:?}");
+        assert!(debug.contains(&first.identity.node_id().to_string()));
+        assert!(!debug.contains("TransportSecret"));
     }
 }

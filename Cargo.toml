@@ -13,12 +13,13 @@ members = [
     "crates/tensornet-cli",
     "crates/tensornet-llama",
     "crates/tensornet-identity",
+    "crates/tensornet-iroh",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.91"
 license = "Apache-2.0"
 description = "TensorNet: fit-first, verifiable, credit-reciprocal P2P inference swarm"
 publish = false
@@ -36,6 +37,7 @@ futures-util = "0.3.34"
 getrandom = "0.3"
 hex = "0.4.3"
 http-body-util = "0.1.5"
+iroh = { version = "1.7.0", default-features = false, features = ["tls-ring"] }
 libc = "0.2"
 miette = { version = "7.6.0", features = ["fancy"] }
 postcard = { version = "1.2.0", features = ["alloc"] }
@@ -46,3 +48,4 @@ thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "net", "time", "process", "io-util", "signal"] }
 tower = { version = "0.5.3", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }
+zeroize = "1.9.2"
