@@ -1,7 +1,7 @@
 //! iroh client implementing `Directory` and `NodeTransport`.
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -9,25 +9,31 @@ use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tensornet_core::NodeId;
 use tensornet_net::{
-    DeltaSender, Directory, InferRequest, InferResponse, MAX_OUTPUT_BYTES, NetError, NodeTransport,
-    SignedNodeManifest, WireBody, WireError, WireFrame, read_frame, unix_ms_now, write_frame,
+    DeltaSender, Directory, DirectoryCache, DirectoryView, InferRequest, InferResponse,
+    MAX_OUTPUT_BYTES, NetError, NodeTransport, ObserveOutcome, SignedNodeManifest,
+    SignedRevocation, WireBody, WireError, WireFrame, read_frame, unix_ms_now, write_frame,
 };
 
 use crate::directory::{
-    DirectoryMessage, MAX_MANIFESTS_PER_RESPONSE, read_directory_frame, write_directory_frame,
+    DirectoryMessage, DirectoryMessageV2, MAX_MANIFESTS_PER_RESPONSE, encode_directory_v2_frame,
+    pack_directory_view, read_directory_frame, read_directory_v2_frame, write_directory_frame,
+    write_directory_v2_frame,
 };
 use crate::endpoint::{IrohClientConfig, bind_endpoint};
-use crate::{ALPN_DIRECTORY, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, IrohError};
+use crate::{ALPN_DIRECTORY, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, IrohError};
 
 /// An iroh-backed directory and inference transport for a TensorNet coordinator.
 ///
 /// The client's `peers` map is both the bootstrap directory set (queried by
-/// [`Directory::manifests`]) and the dial address book (used by
-/// [`NodeTransport::infer`]); [`Self::add_peer`] updates both.
+/// [`Directory::manifests`]/[`Directory::directory_view`]) and the dial
+/// address book (used by [`NodeTransport::infer`]); [`Self::add_peer`] updates
+/// both. A bounded [`DirectoryCache`] persists freshness and revocation state
+/// across directory queries.
 pub struct IrohClient {
     endpoint: Endpoint,
     config: IrohClientConfig,
     peers: RwLock<BTreeMap<NodeId, EndpointAddr>>,
+    directory: Mutex<DirectoryCache>,
 }
 
 fn endpoint_id_of(node: NodeId) -> Result<EndpointId, NetError> {
@@ -64,6 +70,12 @@ fn lock_peers(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn lock_directory(directory: &Mutex<DirectoryCache>) -> std::sync::MutexGuard<'_, DirectoryCache> {
+    directory
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl IrohClient {
     /// Binds a client endpoint with `secret_key` and registers `bootstraps` as
     /// initial directory/dial peers.
@@ -88,6 +100,7 @@ impl IrohClient {
             endpoint,
             config,
             peers: RwLock::new(peers),
+            directory: Mutex::new(DirectoryCache::new()),
         })
     }
 
@@ -111,6 +124,26 @@ impl IrohClient {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(node, addr);
+    }
+
+    /// Verifies and seeds a signed revocation into the client directory cache.
+    ///
+    /// Seeded revocations are excluded from directory views, refused as
+    /// inference targets, and offered to peers during v2 directory sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrohError::Revocation`] when the revocation is invalid,
+    /// future-dated, has a bad signature, or the revocation cache is full.
+    pub fn add_revocation(&self, revocation: SignedRevocation) -> Result<(), IrohError> {
+        let now = unix_ms_now().map_err(|err| IrohError::Revocation(err.to_string()))?;
+        match lock_directory(&self.directory).observe_revocation(revocation, now) {
+            Ok(ObserveOutcome::CapacityReached) => {
+                Err(IrohError::Revocation("revocation cache is full".to_owned()))
+            }
+            Ok(_) => Ok(()),
+            Err(err) => Err(IrohError::Revocation(err.to_string())),
+        }
     }
 
     /// Closes the client endpoint (idempotent; safe even while other clones
@@ -139,10 +172,78 @@ impl IrohClient {
         }
     }
 
-    async fn fetch_manifests_from(
+    async fn sync_v2_on_connection(
         &self,
-        bootstrap: &EndpointAddr,
-    ) -> Result<Vec<SignedNodeManifest>, IrohError> {
+        connection: Connection,
+        bootstrap_node: NodeId,
+    ) -> Result<(), IrohError> {
+        let work = async {
+            let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
+            let offers = {
+                let cache = lock_directory(&self.directory);
+                cache.directory_view_at(now)
+            };
+            let offers = pack_directory_view(offers, None, |candidate| {
+                encode_directory_v2_frame(&DirectoryMessageV2::SyncRequest(candidate.clone()))
+                    .map(|_| ())
+            })
+            .map_err(|err| {
+                IrohError::Protocol(format!("could not pack directory sync request: {err}"))
+            })?;
+            let (mut send, mut recv) = connection
+                .open_bi()
+                .await
+                .map_err(|err| IrohError::Io(format!("open directory stream failed: {err}")))?;
+            write_directory_v2_frame(&mut send, &DirectoryMessageV2::SyncRequest(offers))
+                .await
+                .map_err(map_directory_wire)?;
+            send.finish()
+                .map_err(|err| IrohError::Io(format!("finish directory stream failed: {err}")))?;
+            let message = read_directory_v2_frame(&mut recv)
+                .await
+                .map_err(map_directory_wire)?;
+            match message {
+                Some(DirectoryMessageV2::SyncResponse(view)) => {
+                    let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
+                    let own_manifest = view.manifests.iter().any(|manifest| {
+                        manifest.manifest.node_id == bootstrap_node
+                            && manifest.verify_at(now).is_ok()
+                    });
+                    let own_revocation = view.revocations.iter().any(|revocation| {
+                        revocation.revocation.node_id == bootstrap_node
+                            && revocation.verify_at(now).is_ok()
+                    });
+                    if !own_manifest && !own_revocation {
+                        return Err(IrohError::Protocol(
+                            "bootstrap response did not include its own valid signed manifest or revocation"
+                                .to_owned(),
+                        ));
+                    }
+                    lock_directory(&self.directory).merge_records(view, now);
+                    Ok(())
+                }
+                Some(DirectoryMessageV2::Error(remote)) => Err(IrohError::Remote(remote)),
+                Some(DirectoryMessageV2::SyncRequest(_)) => Err(IrohError::Protocol(
+                    "peer answered a directory sync request with a directory sync request"
+                        .to_owned(),
+                )),
+                None => Err(IrohError::Protocol(
+                    "connection closed before directory sync response".to_owned(),
+                )),
+            }
+        };
+        let outcome = tokio::time::timeout(self.config.manifest_timeout, work).await;
+        connection.close(0u32.into(), b"done");
+        match outcome {
+            Ok(result) => result,
+            Err(_) => Err(IrohError::Timeout(format!(
+                "directory sync timed out after {:?}",
+                self.config.manifest_timeout
+            ))),
+        }
+    }
+
+    async fn sync_v1_from(&self, bootstrap: &EndpointAddr) -> Result<(), IrohError> {
         let connection = self.connect_peer(bootstrap, ALPN_DIRECTORY).await?;
         let work = async {
             let (mut send, mut recv) = connection
@@ -179,21 +280,24 @@ impl IrohClient {
             }
             let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
             let bootstrap_node = NodeId::new(*bootstrap.id.as_bytes());
-            let mut valid = Vec::with_capacity(manifests.len());
-            for manifest in manifests {
-                if manifest.verify_at(now).is_ok() {
-                    valid.push(manifest);
-                }
+            let mut cache = lock_directory(&self.directory);
+            if cache.is_revoked(bootstrap_node) {
+                return Err(IrohError::Protocol(
+                    "bootstrap node identity is revoked".to_owned(),
+                ));
             }
-            if !valid
-                .iter()
-                .any(|manifest| manifest.manifest.node_id == bootstrap_node)
-            {
+            let own_valid = manifests.iter().any(|manifest| {
+                manifest.manifest.node_id == bootstrap_node && manifest.verify_at(now).is_ok()
+            });
+            if !own_valid {
                 return Err(IrohError::Protocol(
                     "bootstrap response did not include its own valid signed manifest".to_owned(),
                 ));
             }
-            Ok(valid)
+            for manifest in manifests {
+                let _ = cache.observe_manifest(manifest, now);
+            }
+            Ok(())
         };
         let outcome = tokio::time::timeout(self.config.manifest_timeout, work).await;
         connection.close(0u32.into(), b"done");
@@ -205,11 +309,28 @@ impl IrohClient {
             ))),
         }
     }
+
+    async fn fetch_directory_from(&self, bootstrap: &EndpointAddr) -> Result<(), IrohError> {
+        let bootstrap_node = NodeId::new(*bootstrap.id.as_bytes());
+        match self.connect_peer(bootstrap, ALPN_DIRECTORY_V2).await {
+            Ok(connection) => self.sync_v2_on_connection(connection, bootstrap_node).await,
+            Err(v2_error) => match self.sync_v1_from(bootstrap).await {
+                Ok(()) => Ok(()),
+                Err(v1_error) => Err(IrohError::Connect(format!(
+                    "v2 directory: {v2_error}; v1 fallback: {v1_error}"
+                ))),
+            },
+        }
+    }
 }
 
 #[async_trait]
 impl Directory for IrohClient {
     async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError> {
+        Ok(self.directory_view().await?.manifests)
+    }
+
+    async fn directory_view(&self) -> Result<DirectoryView, NetError> {
         let peers: Vec<EndpointAddr> = lock_peers(&self.peers).values().cloned().collect();
         if peers.is_empty() {
             return Err(NetError::Transport(
@@ -218,9 +339,8 @@ impl Directory for IrohClient {
         }
         let mut pending = FuturesUnordered::new();
         for addr in &peers {
-            pending.push(self.fetch_manifests_from(addr));
+            pending.push(self.fetch_directory_from(addr));
         }
-        let mut merged: BTreeMap<NodeId, SignedNodeManifest> = BTreeMap::new();
         let mut errors = Vec::new();
         let mut successes = 0usize;
         let mut grace_deadline: Option<tokio::time::Instant> = None;
@@ -238,19 +358,8 @@ impl Directory for IrohClient {
                 break;
             };
             match result {
-                Ok(manifests) => {
+                Ok(()) => {
                     successes += 1;
-                    for manifest in manifests {
-                        let node_id = manifest.manifest.node_id;
-                        match merged.get(&node_id) {
-                            Some(existing)
-                                if existing.manifest.issued_unix_ms
-                                    >= manifest.manifest.issued_unix_ms => {}
-                            _ => {
-                                merged.insert(node_id, manifest);
-                            }
-                        }
-                    }
                     if grace_deadline.is_none() {
                         grace_deadline =
                             Some(tokio::time::Instant::now() + self.config.straggler_grace);
@@ -272,13 +381,18 @@ impl Directory for IrohClient {
                 "all bootstrap peers failed: {detail}"
             )));
         }
-        Ok(merged.into_values().collect())
+        let now = unix_ms_now().map_err(NetError::InvalidManifest)?;
+        let cache = lock_directory(&self.directory);
+        Ok(cache.directory_view_at(now))
     }
 }
 
 #[async_trait]
 impl NodeTransport for IrohClient {
     async fn infer(&self, node: NodeId, request: InferRequest) -> Result<InferResponse, NetError> {
+        if lock_directory(&self.directory).is_revoked(node) {
+            return Err(NetError::Transport("node identity is revoked".to_owned()));
+        }
         let endpoint_id = endpoint_id_of(node)?;
         let addr = lock_peers(&self.peers)
             .get(&node)
@@ -345,6 +459,9 @@ impl NodeTransport for IrohClient {
         request: InferRequest,
         deltas: DeltaSender,
     ) -> Result<InferResponse, NetError> {
+        if lock_directory(&self.directory).is_revoked(node) {
+            return Err(NetError::Transport("node identity is revoked".to_owned()));
+        }
         let endpoint_id = endpoint_id_of(node)?;
         let addr = lock_peers(&self.peers)
             .get(&node)

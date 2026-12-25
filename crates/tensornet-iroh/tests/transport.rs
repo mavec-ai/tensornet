@@ -2,7 +2,7 @@
 //! no relays/DNS, no external network).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,17 +14,22 @@ use tensornet_core::{
 };
 use tensornet_crypto::Identity;
 use tensornet_engine::{Engine, EngineError, Generation, MockEngine, mock_model};
-use tensornet_iroh::directory::{DirectoryMessage, read_directory_frame, write_directory_frame};
+use tensornet_iroh::directory::{
+    DirectoryMessage, DirectoryMessageV2, read_directory_frame, read_directory_v2_frame,
+    write_directory_frame, write_directory_v2_frame,
+};
 use tensornet_iroh::{
-    ALPN_DIRECTORY, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, EndpointAddr, EndpointOptions,
-    IrohClient, IrohClientConfig, IrohNode, IrohServerConfig, SecretKey,
+    ALPN_DIRECTORY, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, EndpointAddr,
+    EndpointOptions, IrohClient, IrohClientConfig, IrohError, IrohNode, IrohServerConfig,
+    SecretKey,
 };
 use tensornet_ledger::Ledger;
 use tensornet_net::{
-    DEFAULT_MANIFEST_TTL_MS, DeltaSender, Directory, InferRequest, InferResponse,
+    DEFAULT_MANIFEST_TTL_MS, DeltaSender, Directory, DirectoryView, InferRequest, InferResponse,
     MANIFEST_SCHEMA_V1, MAX_CHUNK_BYTES, NetError, NodeManifest, NodeService, NodeTransport,
-    RemoteError, RemoteErrorCode, STREAM_CHANNEL_CAPACITY, SignedNodeManifest, StreamChunk,
-    WireBody, WireFrame, read_frame, unix_ms_now, write_frame,
+    REVOCATION_SCHEMA_V1, RemoteError, RemoteErrorCode, Revocation, RevocationReason,
+    STREAM_CHANNEL_CAPACITY, SignedNodeManifest, SignedRevocation, StreamChunk, WireBody,
+    WireFrame, read_frame, unix_ms_now, write_frame,
 };
 use tensornet_node::{ChatRequest, Coordinator, Worker};
 use tensornet_trust::AuditSelector;
@@ -454,6 +459,62 @@ async fn raw_endpoint(seed: u8, alpns: Vec<Vec<u8>>) -> Endpoint {
         )
         .expect("valid bind addr");
     builder.bind().await.expect("bind raw endpoint")
+}
+
+fn signed_revocation(seed: u8, issued_unix_ms: u64) -> SignedRevocation {
+    let identity = Identity::from_seed([seed; 32]);
+    SignedRevocation::sign(
+        &identity,
+        Revocation {
+            schema: REVOCATION_SCHEMA_V1,
+            node_id: identity.node_id(),
+            issued_unix_ms,
+            reason: RevocationReason::Retired,
+        },
+    )
+    .expect("sign revocation")
+}
+
+struct RawDirectoryV2Handler {
+    response: Arc<dyn Fn() -> DirectoryMessageV2 + Send + Sync>,
+}
+
+impl std::fmt::Debug for RawDirectoryV2Handler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RawDirectoryV2Handler")
+    }
+}
+
+impl ProtocolHandler for RawDirectoryV2Handler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+            return Ok(());
+        };
+        let _ = read_directory_v2_frame(&mut recv).await;
+        let message = (self.response)();
+        if write_directory_v2_frame(&mut send, &message).await.is_ok() {
+            let _ = send.finish();
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(200), connection.closed()).await;
+        Ok(())
+    }
+}
+
+async fn start_raw_directory_v2_server(
+    seed: u8,
+    response: impl Fn() -> DirectoryMessageV2 + Send + Sync + 'static,
+) -> RawDirectoryServer {
+    let endpoint = raw_endpoint(seed, vec![ALPN_DIRECTORY_V2.to_vec()]).await;
+    let addr = endpoint.addr();
+    let router = Router::builder(endpoint)
+        .accept(
+            ALPN_DIRECTORY_V2,
+            RawDirectoryV2Handler {
+                response: Arc::new(response),
+            },
+        )
+        .spawn();
+    RawDirectoryServer { router, addr }
 }
 
 #[tokio::test]
@@ -1646,4 +1707,767 @@ async fn old_peer_without_streaming_alpn_fails_stream_and_keeps_non_stream() {
 
     client.close().await;
     router.shutdown().await.expect("shutdown old-style server");
+}
+
+#[tokio::test]
+async fn new_node_still_serves_legacy_v1_directory_requests() {
+    let (node, _worker) = start_worker_node(150, device(4_096, 1_024)).await;
+    let raw = raw_endpoint(151, Vec::new()).await;
+    let connection = raw
+        .connect(node.addr(), ALPN_DIRECTORY)
+        .await
+        .expect("connect v1 directory");
+    let (mut send, mut recv) = connection.open_bi().await.expect("open bi");
+    write_directory_frame(&mut send, &DirectoryMessage::ManifestRequest)
+        .await
+        .expect("write manifest request");
+    let _ = send.finish();
+    let reply = tokio::time::timeout(Duration::from_secs(2), read_directory_frame(&mut recv))
+        .await
+        .expect("reply timeout")
+        .expect("frame read")
+        .expect("frame");
+    match reply {
+        DirectoryMessage::ManifestResponse(manifests) => {
+            let own = manifests
+                .iter()
+                .find(|manifest| manifest.manifest.node_id == node.node_id())
+                .expect("own manifest in v1 response");
+            own.verify_at(unix_ms_now().expect("clock"))
+                .expect("own manifest verifies");
+        }
+        other => panic!("expected manifest response, got {other:?}"),
+    }
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn directory_v2_sync_gossips_manifests_transitively() {
+    let (node_a, _worker_a) = start_worker_node(152, device(4_096, 1_024)).await;
+    let (node_b, _worker_b) = start_worker_node(153, device(4_096, 1_024)).await;
+    let id_a = node_a.node_id();
+    let id_b = node_b.node_id();
+
+    let client1 = client_with(
+        154,
+        vec![node_a.addr(), node_b.addr()],
+        offline_client_config(),
+    )
+    .await;
+    let first = client1.manifests().await.expect("first sync");
+    assert_eq!(first.len(), 2);
+    // A second query offers client1's cache to both servers, seeding A with B.
+    let second = client1.manifests().await.expect("second sync offers cache");
+    assert_eq!(second.len(), 2);
+    assert!(second.iter().any(|m| m.manifest.node_id == id_a));
+    assert!(second.iter().any(|m| m.manifest.node_id == id_b));
+
+    // A fresh client bootstrapping only A discovers B's signed manifest via
+    // A's gossip cache.
+    let client2 = client_with(155, vec![node_a.addr()], offline_client_config()).await;
+    let gossiped = client2.manifests().await.expect("gossip from A");
+    let ids: Vec<NodeId> = gossiped
+        .iter()
+        .map(|manifest| manifest.manifest.node_id)
+        .collect();
+    assert_eq!(ids.len(), 2, "expected A and B from one bootstrap: {ids:?}");
+    assert!(ids.contains(&id_a));
+    assert!(ids.contains(&id_b));
+    let now = unix_ms_now().expect("clock");
+    for manifest in &gossiped {
+        manifest.verify_at(now).expect("gossiped manifest verifies");
+    }
+
+    client1.close().await;
+    client2.close().await;
+    node_a.shutdown().await.expect("shutdown a");
+    node_b.shutdown().await.expect("shutdown b");
+}
+
+#[tokio::test]
+async fn revocation_propagates_and_running_self_revoked_node_fails_closed() {
+    let (node_a, _worker_a) = start_worker_node(156, device(4_096, 1_024)).await;
+    let id_a = node_a.node_id();
+    let addr_a = node_a.addr();
+    let now = unix_ms_now().expect("clock");
+    let identity_a = Identity::from_seed([156u8; 32]);
+    let revocation = SignedRevocation::sign(
+        &identity_a,
+        Revocation {
+            schema: REVOCATION_SCHEMA_V1,
+            node_id: id_a,
+            issued_unix_ms: now,
+            reason: RevocationReason::Compromised,
+        },
+    )
+    .expect("sign revocation");
+
+    // A client seeded with the revocation offers it to A during sync; A
+    // observes its own revocation and answers with its revocation only.
+    let client1 = client_with(157, vec![addr_a.clone()], offline_client_config()).await;
+    client1
+        .add_revocation(revocation.clone())
+        .expect("seed revocation");
+    let view1 = client1
+        .directory_view()
+        .await
+        .expect("sync revocation to A");
+    assert!(view1.manifests.is_empty());
+    assert_eq!(view1.revocations, vec![revocation.clone()]);
+
+    // A fresh client learns the revocation from the revoked node itself and
+    // refuses to route inference to it.
+    let client2 = client_with(158, vec![addr_a.clone()], offline_client_config()).await;
+    let view2 = client2
+        .directory_view()
+        .await
+        .expect("revoked node serves own revocation");
+    assert!(view2.manifests.is_empty());
+    assert!(
+        view2
+            .revocations
+            .iter()
+            .any(|r| r.revocation.node_id == id_a && r.verify_at(now).is_ok())
+    );
+    let error = client2
+        .infer(id_a, infer_request("hi", 4))
+        .await
+        .expect_err("known-revoked target must be refused");
+    assert!(
+        matches!(error, NetError::Transport(ref message) if message.contains("revoked")),
+        "got {error:?}"
+    );
+
+    // Even a client that never synced the directory is rejected server-side.
+    let client3 = client_with(159, vec![addr_a.clone()], offline_client_config()).await;
+    match client3.infer(id_a, infer_request("hi", 4)).await {
+        Err(NetError::Remote(remote)) => {
+            assert_eq!(remote.code, RemoteErrorCode::HandlerFailed);
+            assert!(remote.message.contains("revoked"), "{}", remote.message);
+        }
+        other => panic!("expected revoked HandlerFailed error, got {other:?}"),
+    }
+    // Streaming inference is rejected before any deltas are emitted.
+    let (tx, collect) = collect_channel(STREAM_CHANNEL_CAPACITY);
+    match client3.infer_stream(id_a, infer_request("hi", 4), tx).await {
+        Err(NetError::Remote(remote)) => {
+            assert_eq!(remote.code, RemoteErrorCode::HandlerFailed);
+            assert!(remote.message.contains("revoked"), "{}", remote.message);
+        }
+        other => panic!("expected revoked streaming HandlerFailed error, got {other:?}"),
+    }
+    assert!(
+        collect.await.expect("collect stream").is_empty(),
+        "revoked node must not emit deltas"
+    );
+
+    // Legacy v1 directory requests also fail closed for a revoked node.
+    let raw = raw_endpoint(160, Vec::new()).await;
+    let connection = raw
+        .connect(addr_a.clone(), ALPN_DIRECTORY)
+        .await
+        .expect("connect v1 directory");
+    let (mut send, mut recv) = connection.open_bi().await.expect("open bi");
+    write_directory_frame(&mut send, &DirectoryMessage::ManifestRequest)
+        .await
+        .expect("write manifest request");
+    let _ = send.finish();
+    match tokio::time::timeout(Duration::from_secs(2), read_directory_frame(&mut recv))
+        .await
+        .expect("reply timeout")
+        .expect("frame read")
+        .expect("frame")
+    {
+        DirectoryMessage::Error(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::Internal);
+            assert!(remote.message.contains("revoked"), "{}", remote.message);
+        }
+        other => panic!("expected revoked error, got {other:?}"),
+    }
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
+
+    client1.close().await;
+    client2.close().await;
+    client3.close().await;
+    node_a.shutdown().await.expect("shutdown a");
+}
+
+#[tokio::test]
+async fn startup_rejects_bad_or_self_revocations_and_accepts_other_revocations() {
+    let now = unix_ms_now().expect("clock");
+
+    // Own identity revoked in the initial list -> Revocation error.
+    let own_worker = mock_worker(161, device(4_096, 1_024));
+    let own_identity = Identity::from_seed([161u8; 32]);
+    let self_revocation = SignedRevocation::sign(
+        &own_identity,
+        Revocation {
+            schema: REVOCATION_SCHEMA_V1,
+            node_id: own_identity.node_id(),
+            issued_unix_ms: now,
+            reason: RevocationReason::Retired,
+        },
+    )
+    .expect("sign self revocation");
+    let result = IrohNode::start_with_revocations(
+        secret(161),
+        offline_server_config(),
+        own_worker.clone(),
+        own_worker,
+        vec![self_revocation],
+    )
+    .await;
+    match result {
+        Err(IrohError::Revocation(message)) => {
+            assert!(message.contains("own identity is revoked"), "{message}");
+        }
+        Err(other) => panic!("expected Revocation error, got {other:?}"),
+        Ok(node) => {
+            node.shutdown().await.expect("shutdown");
+            panic!("own revocation must fail startup");
+        }
+    }
+
+    // Tampered revocation -> Revocation error.
+    let mut tampered = signed_revocation(162, now);
+    tampered.revocation.reason = RevocationReason::Compromised;
+    let worker_162 = mock_worker(162, device(4_096, 1_024));
+    let result = IrohNode::start_with_revocations(
+        secret(162),
+        offline_server_config(),
+        worker_162.clone(),
+        worker_162,
+        vec![tampered],
+    )
+    .await;
+    assert!(
+        matches!(result, Err(IrohError::Revocation(_))),
+        "tampered revocation must be rejected"
+    );
+
+    // Future-dated revocation -> Revocation error.
+    let future = signed_revocation(
+        163,
+        now + tensornet_net::MAX_REVOCATION_CLOCK_SKEW_MS + 5_000,
+    );
+    let worker_163 = mock_worker(163, device(4_096, 1_024));
+    let result = IrohNode::start_with_revocations(
+        secret(163),
+        offline_server_config(),
+        worker_163.clone(),
+        worker_163,
+        vec![future],
+    )
+    .await;
+    assert!(
+        matches!(result, Err(IrohError::Revocation(_))),
+        "future revocation must be rejected"
+    );
+
+    // More than 64 distinct initial revocations -> Revocation error.
+    let too_many: Vec<SignedRevocation> =
+        (0..=u8::try_from(tensornet_net::MAX_DIRECTORY_REVOCATIONS).expect("cap fits in u8"))
+            .map(|index| signed_revocation(100 + index, now))
+            .collect();
+    assert_eq!(too_many.len(), tensornet_net::MAX_DIRECTORY_REVOCATIONS + 1);
+    let worker_190 = mock_worker(190, device(4_096, 1_024));
+    let result = IrohNode::start_with_revocations(
+        secret(190),
+        offline_server_config(),
+        worker_190.clone(),
+        worker_190,
+        too_many,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(IrohError::Revocation(_))),
+        "over-capacity initial revocations must be rejected"
+    );
+
+    // A valid revocation for a different node is accepted, served, and
+    // gossiped to clients.
+    let other_revocation = signed_revocation(164, now);
+    let worker_165 = mock_worker(165, device(4_096, 1_024));
+    let node = IrohNode::start_with_revocations(
+        secret(165),
+        offline_server_config(),
+        worker_165.clone(),
+        worker_165,
+        vec![other_revocation.clone()],
+    )
+    .await
+    .expect("valid other-node revocation accepted");
+    let client = client_with(166, vec![node.addr()], offline_client_config()).await;
+    let view = client.directory_view().await.expect("directory view");
+    assert!(
+        view.manifests
+            .iter()
+            .any(|m| m.manifest.node_id == node.node_id())
+    );
+    assert_eq!(view.revocations, vec![other_revocation]);
+    client.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+struct ShortLivedManifestSource {
+    seed: u8,
+    ttl_ms: u64,
+}
+
+#[async_trait]
+impl tensornet_net::ManifestSource for ShortLivedManifestSource {
+    async fn manifests(&self) -> Result<Vec<SignedNodeManifest>, NetError> {
+        let identity = Identity::from_seed([self.seed; 32]);
+        let now = unix_ms_now()?;
+        let manifest = SignedNodeManifest::sign(
+            &identity,
+            NodeManifest {
+                schema: MANIFEST_SCHEMA_V1,
+                node_id: identity.node_id(),
+                device: device(4_096, 1_024),
+                models: vec![mock_model()],
+                engine_digest: [9u8; 32],
+                issued_unix_ms: now,
+                expires_unix_ms: now + self.ttl_ms,
+            },
+        )
+        .map_err(NetError::InvalidManifest)?;
+        Ok(vec![manifest])
+    }
+}
+
+#[tokio::test]
+async fn expired_own_manifest_survives_hostile_manifest_crowding_on_server() {
+    let worker = mock_worker(230, device(4_096, 1_024));
+    let service: Arc<dyn NodeService> = worker.clone();
+    let manifests: Arc<dyn tensornet_net::ManifestSource> = Arc::new(ShortLivedManifestSource {
+        seed: 230,
+        ttl_ms: 400,
+    });
+    let node = IrohNode::start(secret(230), offline_server_config(), service, manifests)
+        .await
+        .expect("start short-lived node");
+    let node_id = node.node_id();
+    let addr = node.addr();
+
+    // Let the cached own manifest expire, then offer 64 fresh valid remote
+    // manifests in one sync. Without a pinned own slot the pruning path would
+    // evict the expired own manifest, the 64 offers would fill the cache, and
+    // the refreshed own manifest from ManifestSource would be dropped.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let now = unix_ms_now().expect("clock");
+    let offers: Vec<SignedNodeManifest> =
+        (1..=64u8).map(|seed| signed_manifest(seed, now)).collect();
+    let raw = raw_endpoint(231, Vec::new()).await;
+    let connection = raw
+        .connect(addr.clone(), ALPN_DIRECTORY_V2)
+        .await
+        .expect("connect v2 directory");
+    let (mut send, mut recv) = connection.open_bi().await.expect("open bi");
+    write_directory_v2_frame(
+        &mut send,
+        &DirectoryMessageV2::SyncRequest(DirectoryView {
+            manifests: offers,
+            revocations: vec![],
+        }),
+    )
+    .await
+    .expect("write crowding sync request");
+    let _ = send.finish();
+    let response = tokio::time::timeout(Duration::from_secs(2), read_directory_v2_frame(&mut recv))
+        .await
+        .expect("reply timeout")
+        .expect("frame read")
+        .expect("frame");
+    match response {
+        DirectoryMessageV2::SyncResponse(view) => {
+            assert!(
+                view.manifests
+                    .iter()
+                    .any(|manifest| manifest.manifest.node_id == node_id),
+                "refreshed own manifest must survive a full remote manifest cache"
+            );
+            assert!(view.manifests.len() <= 64, "wire view stays capped");
+            assert_eq!(
+                view.manifests[0].manifest.node_id, node_id,
+                "own manifest is packed first as the required record"
+            );
+        }
+        other => panic!("expected sync response with own manifest, got {other:?}"),
+    }
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
+
+    let client = client_with(232, vec![addr], offline_client_config()).await;
+    let view = client
+        .directory_view()
+        .await
+        .expect("server still serves its own manifest");
+    assert!(
+        view.manifests
+            .iter()
+            .any(|manifest| manifest.manifest.node_id == node_id)
+    );
+    client.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn server_ignores_invalid_offered_records_in_v2_sync() {
+    let now = unix_ms_now().expect("clock");
+    let (node, _worker) = start_worker_node(181, device(4_096, 1_024)).await;
+    let node_id = node.node_id();
+    let addr = node.addr();
+
+    // Hostile SyncRequest: tampered + future-dated revocations, expired and
+    // tampered manifests, plus one valid third-party revocation.
+    let valid_revocation = signed_revocation(182, now);
+    let mut tampered_revocation = signed_revocation(183, now);
+    tampered_revocation.signature[0] ^= 0xff;
+    let future_revocation = signed_revocation(
+        184,
+        now + tensornet_net::MAX_REVOCATION_CLOCK_SKEW_MS + 5_000,
+    );
+    let expired_manifest = signed_manifest(185, now - DEFAULT_MANIFEST_TTL_MS - 5_000);
+    let mut tampered_manifest = signed_manifest(186, now);
+    tampered_manifest.signature[0] ^= 0xff;
+    let offers = DirectoryView {
+        manifests: vec![expired_manifest, tampered_manifest],
+        revocations: vec![
+            tampered_revocation,
+            future_revocation,
+            valid_revocation.clone(),
+        ],
+    };
+    let raw = raw_endpoint(187, Vec::new()).await;
+    let connection = raw
+        .connect(addr.clone(), ALPN_DIRECTORY_V2)
+        .await
+        .expect("connect v2 directory");
+    let (mut send, mut recv) = connection.open_bi().await.expect("open bi");
+    write_directory_v2_frame(&mut send, &DirectoryMessageV2::SyncRequest(offers))
+        .await
+        .expect("write sync request");
+    let _ = send.finish();
+    let response = tokio::time::timeout(Duration::from_secs(2), read_directory_v2_frame(&mut recv))
+        .await
+        .expect("reply timeout")
+        .expect("frame read")
+        .expect("frame");
+    match response {
+        DirectoryMessageV2::SyncResponse(view) => {
+            assert_eq!(
+                view.manifests
+                    .iter()
+                    .map(|manifest| manifest.manifest.node_id)
+                    .collect::<Vec<_>>(),
+                vec![node_id],
+                "expired and tampered offered manifests must be ignored"
+            );
+            assert_eq!(
+                view.revocations,
+                vec![valid_revocation],
+                "invalid offered revocations are ignored and the valid one is retained"
+            );
+        }
+        other => panic!("expected sync response, got {other:?}"),
+    }
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
+
+    // Server stays healthy and did not cache the bad records.
+    let client = client_with(188, vec![addr], offline_client_config()).await;
+    let view = client.directory_view().await.expect("healthy directory");
+    assert_eq!(view.manifests.len(), 1);
+    assert_eq!(view.manifests[0].manifest.node_id, node_id);
+    assert_eq!(view.revocations.len(), 1);
+    client.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn directory_v2_rollback_and_hostile_responses_are_handled() {
+    let now = unix_ms_now().expect("clock");
+
+    // Anti-rollback across queries: newer manifest first, older second.
+    let newer = signed_manifest(167, now);
+    let older = signed_manifest(167, now - 1_000);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let newer_for_server = newer.clone();
+    let older_for_server = older.clone();
+    let rollback_server = start_raw_directory_v2_server(167, move || {
+        let index = counter.fetch_add(1, Ordering::SeqCst);
+        let manifest = if index == 0 {
+            newer_for_server.clone()
+        } else {
+            older_for_server.clone()
+        };
+        DirectoryMessageV2::SyncResponse(DirectoryView {
+            manifests: vec![manifest],
+            revocations: vec![],
+        })
+    })
+    .await;
+    let client = client_with(
+        168,
+        vec![rollback_server.addr.clone()],
+        offline_client_config(),
+    )
+    .await;
+    let first = client.manifests().await.expect("newer manifest");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0], newer);
+    let second = client.manifests().await.expect("older response is stale");
+    assert_eq!(second, vec![newer]);
+    client.close().await;
+    rollback_server.shutdown().await;
+
+    // Missing responder own manifest/revocation is rejected.
+    let missing = start_raw_directory_v2_server(169, || {
+        DirectoryMessageV2::SyncResponse(DirectoryView::default())
+    })
+    .await;
+    let client = client_with(170, vec![missing.addr.clone()], offline_client_config()).await;
+    assert!(matches!(
+        client.manifests().await,
+        Err(NetError::Transport(_))
+    ));
+    client.close().await;
+    missing.shutdown().await;
+
+    // Wrong message kind is rejected.
+    let own171 = signed_manifest(171, now);
+    let own171_for_server = own171.clone();
+    let wrong_kind = start_raw_directory_v2_server(171, move || {
+        DirectoryMessageV2::SyncRequest(DirectoryView {
+            manifests: vec![own171_for_server.clone()],
+            revocations: vec![],
+        })
+    })
+    .await;
+    let client = client_with(172, vec![wrong_kind.addr.clone()], offline_client_config()).await;
+    assert!(matches!(
+        client.manifests().await,
+        Err(NetError::Transport(_))
+    ));
+    client.close().await;
+    wrong_kind.shutdown().await;
+
+    // Remote error frame is rejected.
+    let remote_error = start_raw_directory_v2_server(173, || {
+        DirectoryMessageV2::Error(RemoteError::new(
+            None,
+            RemoteErrorCode::Internal,
+            "directory down",
+        ))
+    })
+    .await;
+    let client = client_with(
+        174,
+        vec![remote_error.addr.clone()],
+        offline_client_config(),
+    )
+    .await;
+    assert!(matches!(
+        client.manifests().await,
+        Err(NetError::Transport(_))
+    ));
+    client.close().await;
+    remote_error.shutdown().await;
+
+    // Invalid extra revocation is ignored; a valid revocation blocks the
+    // third node's manifest in the same response.
+    let own175 = signed_manifest(175, now);
+    let third_manifest = signed_manifest(176, now);
+    let third_revocation = signed_revocation(176, now);
+    let mut tampered_revocation = signed_revocation(177, now);
+    tampered_revocation.signature[0] ^= 0xff;
+    let own175_for_server = own175.clone();
+    let third_manifest_for_server = third_manifest.clone();
+    let third_revocation_for_server = third_revocation.clone();
+    let invalid_revocation_server = start_raw_directory_v2_server(175, move || {
+        DirectoryMessageV2::SyncResponse(DirectoryView {
+            manifests: vec![own175_for_server.clone(), third_manifest_for_server.clone()],
+            revocations: vec![
+                third_revocation_for_server.clone(),
+                tampered_revocation.clone(),
+            ],
+        })
+    })
+    .await;
+    let client = client_with(
+        178,
+        vec![invalid_revocation_server.addr.clone()],
+        offline_client_config(),
+    )
+    .await;
+    let view = client.directory_view().await.expect("mixed response");
+    assert_eq!(view.manifests, vec![own175]);
+    assert_eq!(view.revocations, vec![third_revocation]);
+    client.close().await;
+    invalid_revocation_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn pinned_own_revocation_survives_full_remote_revocation_cache_on_server() {
+    let (node_a, _worker_a) = start_worker_node(210, device(4_096, 1_024)).await;
+    let id_a = node_a.node_id();
+    let addr_a = node_a.addr();
+    let now = unix_ms_now().expect("clock");
+
+    // Fill the server's remote revocation cache to its 64-entry cap.
+    let client_fill = client_with(211, vec![addr_a.clone()], offline_client_config()).await;
+    for index in 0..64u8 {
+        let identity = Identity::from_seed([
+            index, 0xAA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0,
+        ]);
+        let revocation = SignedRevocation::sign(
+            &identity,
+            Revocation {
+                schema: REVOCATION_SCHEMA_V1,
+                node_id: identity.node_id(),
+                issued_unix_ms: now,
+                reason: RevocationReason::Retired,
+            },
+        )
+        .expect("sign dummy revocation");
+        client_fill
+            .add_revocation(revocation)
+            .expect("fill client revocation cache");
+    }
+    let _ = client_fill
+        .directory_view()
+        .await
+        .expect("push revocations");
+    // Wait until A's response reflects the populated cache (the same sync is
+    // sufficient; a second query reads the merged cache).
+    let _ = client_fill.directory_view().await.expect("confirm sync");
+
+    // A second client offers A's own valid owner-signed revocation. A's pinned
+    // identity slot must accept it despite the full remote revocation cache.
+    let identity_a = Identity::from_seed([210u8; 32]);
+    let own_revocation = SignedRevocation::sign(
+        &identity_a,
+        Revocation {
+            schema: REVOCATION_SCHEMA_V1,
+            node_id: id_a,
+            issued_unix_ms: now,
+            reason: RevocationReason::Compromised,
+        },
+    )
+    .expect("sign own revocation");
+    let client_revoke = client_with(212, vec![addr_a.clone()], offline_client_config()).await;
+    client_revoke
+        .add_revocation(own_revocation.clone())
+        .expect("seed own revocation on client");
+    let view = client_revoke
+        .directory_view()
+        .await
+        .expect("offer own revocation to A");
+    assert!(view.manifests.is_empty());
+    assert!(view.revocations.iter().any(
+        |revocation| revocation.revocation.node_id == id_a && revocation.verify_at(now).is_ok()
+    ));
+
+    // A fresh client sees A's own revocation (not its manifest), and A
+    // rejects inference server-side as revoked.
+    let client_fresh = client_with(213, vec![addr_a.clone()], offline_client_config()).await;
+    let view = client_fresh
+        .directory_view()
+        .await
+        .expect("revoked node serves own revocation");
+    assert!(view.manifests.is_empty());
+    assert!(
+        view.revocations
+            .iter()
+            .any(|revocation| revocation.revocation.node_id == id_a)
+    );
+    let local_error = client_fresh
+        .infer(id_a, infer_request("hi", 4))
+        .await
+        .expect_err("known-revoked target refused locally");
+    assert!(
+        matches!(local_error, NetError::Transport(ref message) if message.contains("revoked")),
+        "got {local_error:?}"
+    );
+    // A client that never synced the directory is still rejected server-side.
+    let client_unsynced = client_with(214, vec![addr_a.clone()], offline_client_config()).await;
+    match client_unsynced.infer(id_a, infer_request("hi", 4)).await {
+        Err(NetError::Remote(remote)) => {
+            assert_eq!(remote.code, RemoteErrorCode::HandlerFailed);
+            assert!(remote.message.contains("revoked"), "{}", remote.message);
+        }
+        other => panic!("expected revoked HandlerFailed error, got {other:?}"),
+    }
+
+    client_fill.close().await;
+    client_revoke.close().await;
+    client_fresh.close().await;
+    client_unsynced.close().await;
+    node_a.shutdown().await.expect("shutdown a");
+}
+
+#[tokio::test]
+async fn client_add_revocation_validates_rejects_future_and_caps_cache() {
+    let now = unix_ms_now().expect("clock");
+    let client = client_with(180, Vec::new(), offline_client_config()).await;
+
+    let mut tampered = signed_revocation(181, now);
+    tampered.signature[0] ^= 0xff;
+    assert!(matches!(
+        client.add_revocation(tampered),
+        Err(IrohError::Revocation(_))
+    ));
+    let future = signed_revocation(
+        182,
+        now + tensornet_net::MAX_REVOCATION_CLOCK_SKEW_MS + 5_000,
+    );
+    assert!(matches!(
+        client.add_revocation(future),
+        Err(IrohError::Revocation(_))
+    ));
+
+    let mut first_node = None;
+    for index in 0..64u8 {
+        let mut seed = [0u8; 32];
+        seed[0] = index;
+        let identity = Identity::from_seed(seed);
+        if first_node.is_none() {
+            first_node = Some(identity.node_id());
+        }
+        let revocation = SignedRevocation::sign(
+            &identity,
+            Revocation {
+                schema: REVOCATION_SCHEMA_V1,
+                node_id: identity.node_id(),
+                issued_unix_ms: now,
+                reason: RevocationReason::Retired,
+            },
+        )
+        .expect("sign revocation");
+        client
+            .add_revocation(revocation)
+            .expect("capacity available");
+    }
+    let overflow = signed_revocation(190, now);
+    assert!(matches!(
+        client.add_revocation(overflow),
+        Err(IrohError::Revocation(ref message)) if message.contains("full")
+    ));
+
+    // A known-revoked target is refused before any network dial.
+    let target = first_node.expect("first node id");
+    let error = client
+        .infer(target, infer_request("hi", 4))
+        .await
+        .expect_err("revoked target refused");
+    assert!(
+        matches!(error, NetError::Transport(ref message) if message.contains("revoked")),
+        "got {error:?}"
+    );
+    client.close().await;
 }

@@ -20,6 +20,8 @@ pub enum IrohError {
     InvalidPeer(String),
     #[error("manifest source error: {0}")]
     Manifest(String),
+    #[error("invalid revocation: {0}")]
+    Revocation(String),
     #[error("remote error: {0}")]
     Remote(RemoteError),
 }
