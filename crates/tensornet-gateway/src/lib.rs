@@ -320,6 +320,7 @@ fn x_tensornet_metadata(outcome: &ChatOutcome) -> Value {
         "cost": outcome.cost,
         "verified": true,
         "audit_selected": outcome.audit_selected,
+        "audit_replay": outcome.audit_replay.as_str(),
     });
     if outcome.stages.len() > 1 {
         let ring: Vec<Value> = outcome
@@ -547,12 +548,93 @@ mod tests {
     use tensornet_net::{
         Directory, InferRequest, InferResponse, LocalNetwork, NetError, NodeService, NodeTransport,
     };
-    use tensornet_node::Worker;
     use tensornet_node::local::{
         build_local_swarm, build_swarm_with_engine, default_device_profile,
     };
-    use tensornet_trust::AuditSelector;
+    use tensornet_node::{AuditError, Worker};
+    use tensornet_trust::{AuditSelector, TrustError};
     use tokio::sync::Notify;
+
+    struct GatewayTamperedMockEngine {
+        inner: MockEngine,
+    }
+
+    #[async_trait::async_trait]
+    impl Engine for GatewayTamperedMockEngine {
+        fn engine_digest(&self) -> tensornet_core::Digest {
+            Engine::engine_digest(&self.inner)
+        }
+
+        fn models(&self) -> Vec<ModelProfile> {
+            Engine::models(&self.inner)
+        }
+
+        async fn generate(&self, request: &GenerateRequest) -> Result<Generation, EngineError> {
+            let mut generation = self.inner.generate(request).await?;
+            generation.text.push_str(" tampered");
+            Ok(generation)
+        }
+    }
+
+    struct GatewayUnsupportedEngine {
+        model: ModelProfile,
+    }
+
+    #[async_trait::async_trait]
+    impl Engine for GatewayUnsupportedEngine {
+        fn engine_digest(&self) -> tensornet_core::Digest {
+            [5u8; 32]
+        }
+
+        fn models(&self) -> Vec<ModelProfile> {
+            vec![self.model.clone()]
+        }
+
+        async fn generate(&self, request: &GenerateRequest) -> Result<Generation, EngineError> {
+            if request.model != self.model.id {
+                return Err(EngineError::ModelNotOffered(request.model.clone()));
+            }
+            Ok(Generation {
+                text: "custom output".to_owned(),
+                prompt_tokens: 1,
+                completion_tokens: 2,
+            })
+        }
+    }
+
+    async fn app_with_engine(
+        engine: Arc<dyn Engine>,
+        audit_bps: u16,
+    ) -> (Router, Arc<Coordinator>) {
+        let network = Arc::new(LocalNetwork::new());
+        let worker_identity = Arc::new(Identity::from_seed([44u8; 32]));
+        let worker = Arc::new(Worker::new(
+            worker_identity,
+            engine,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 8_192,
+                reserve_mb: 2_048,
+            },
+        ));
+        let manifest = worker.signed_manifest().expect("manifest");
+        let service: Arc<dyn NodeService> = worker;
+        network.register(manifest, service).await.expect("register");
+        let directory: Arc<dyn Directory> = network.clone();
+        let transport: Arc<dyn NodeTransport> = network.clone();
+        let coordinator = Arc::new(
+            Coordinator::new(
+                Arc::new(Identity::from_seed([45u8; 32])),
+                directory,
+                transport,
+                Ledger::new(),
+                AuditSelector::new(audit_bps).expect("audit"),
+                100_000,
+            )
+            .expect("coordinator"),
+        );
+        (router(Arc::clone(&coordinator)), coordinator)
+    }
 
     async fn test_app(starter_credit: u64, audit_bps: u16) -> Router {
         let swarm = build_local_swarm(starter_credit, audit_bps)
@@ -679,6 +761,7 @@ mod tests {
         assert_eq!(value["x_tensornet"]["verified"], true);
         assert_eq!(value["x_tensornet"]["cost"], 288);
         assert_eq!(value["x_tensornet"]["audit_selected"], false);
+        assert_eq!(value["x_tensornet"]["audit_replay"], "not_selected");
     }
 
     #[tokio::test]
@@ -909,6 +992,7 @@ mod tests {
         assert_eq!(metadata["verified"], true);
         assert_eq!(metadata["cost"], 32);
         assert_eq!(metadata["audit_selected"], false);
+        assert_eq!(metadata["audit_replay"], "not_selected");
         let client = Identity::from_seed([90u8; 32]).node_id();
         let worker_a = Identity::from_seed([1u8; 32]).node_id();
         let worker_b = Identity::from_seed([2u8; 32]).node_id();
@@ -988,6 +1072,196 @@ mod tests {
         }
     }
 
+    #[test]
+    fn audit_errors_map_verification_failed() {
+        let node = Identity::from_seed([9u8; 32]).node_id();
+        let mismatch = ApiError::from(NodeError::Audit(AuditError::Mismatch {
+            stage: 1,
+            node,
+            reason: "boom",
+        }));
+        assert_eq!(mismatch.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(mismatch.kind, "verification_failed");
+        assert!(
+            mismatch
+                .message
+                .contains("audit replay mismatch at stage 1")
+        );
+        assert!(mismatch.message.contains("boom"));
+
+        let replay = ApiError::from(NodeError::Audit(AuditError::ReplayMismatch(
+            "bad trace".to_owned(),
+        )));
+        assert_eq!(replay.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(replay.kind, "verification_failed");
+        assert_eq!(replay.message, "audit replay mismatch: bad trace");
+
+        let unsupported = ApiError::from(NodeError::Audit(AuditError::Unsupported {
+            model: "custom".to_owned(),
+        }));
+        assert_eq!(unsupported.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(unsupported.kind, "verification_failed");
+        assert_eq!(
+            unsupported.message,
+            "unsupported audit replay for model custom"
+        );
+
+        let invalid = ApiError::from(NodeError::Audit(AuditError::InvalidRecord(
+            "bad record".to_owned(),
+        )));
+        assert_eq!(invalid.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(invalid.kind, "verification_failed");
+        assert_eq!(invalid.message, "invalid audit record: bad record");
+
+        let trust = ApiError::from(NodeError::Audit(AuditError::Trust(TrustError::EmptyChain)));
+        assert_eq!(trust.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(trust.kind, "verification_failed");
+        assert_eq!(trust.message, "trust error: receipt chain is empty");
+
+        let encode = ApiError::from(NodeError::Audit(AuditError::Encode(
+            "encode failed".to_owned(),
+        )));
+        assert_eq!(encode.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(encode.kind, "verification_failed");
+        assert_eq!(
+            encode.message,
+            "audit record encoding failed: encode failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_unsupported_model_reports_unavailable_and_settles() {
+        let model = ModelProfile {
+            id: "custom-tiny".to_owned(),
+            digest: [5u8; 32],
+            layers: 2,
+            weights_mb: 1,
+            kv_kb_per_token: 1,
+        };
+        let (app, coordinator) = app_with_engine(
+            Arc::new(GatewayUnsupportedEngine {
+                model: model.clone(),
+            }),
+            10_000,
+        )
+        .await;
+        let response = app
+            .oneshot(chat_request(json!({
+                "model": "custom-tiny",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 4
+            })))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = collect_json(response).await;
+        assert_eq!(value["choices"][0]["message"]["content"], "custom output");
+        assert_eq!(value["usage"]["prompt_tokens"], 1);
+        assert_eq!(value["usage"]["completion_tokens"], 2);
+        let metadata = &value["x_tensornet"];
+        assert_eq!(metadata["verified"], true);
+        assert_eq!(metadata["audit_selected"], true);
+        assert_eq!(metadata["audit_replay"], "unavailable");
+        assert_eq!(metadata["cost"], 4);
+        assert!(metadata.get("audit_id").is_none());
+        assert!(metadata.get("audit_record").is_none());
+        let client = coordinator.node_id();
+        let worker = Identity::from_seed([44u8; 32]).node_id();
+        assert_eq!(coordinator.balance(client).expect("client").spent, 4);
+        assert_eq!(coordinator.balance(worker).expect("worker").earned, 4);
+    }
+
+    #[tokio::test]
+    async fn tampered_audit_returns_502_without_settlement() {
+        let (app, coordinator) = app_with_engine(
+            Arc::new(GatewayTamperedMockEngine {
+                inner: MockEngine::new(),
+            }),
+            10_000,
+        )
+        .await;
+        let response = app
+            .oneshot(chat_request(json!({
+                "model": "mock-tiny",
+                "messages": [{"role": "user", "content": "hello tensornet"}],
+                "max_tokens": 4
+            })))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let value = collect_json(response).await;
+        assert_eq!(value["error"]["type"], "verification_failed");
+        assert!(
+            value["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("output does not match replay")
+        );
+        let client = coordinator.node_id();
+        let worker = Identity::from_seed([44u8; 32]).node_id();
+        assert_eq!(coordinator.balance(client).expect("client").spent, 0);
+        assert_eq!(coordinator.balance(worker).expect("worker").earned, 0);
+    }
+
+    #[tokio::test]
+    async fn streaming_audit_failure_emits_error_without_finish_or_done() {
+        let (app, coordinator) = app_with_engine(
+            Arc::new(GatewayTamperedMockEngine {
+                inner: MockEngine::new(),
+            }),
+            10_000,
+        )
+        .await;
+        let response = app
+            .oneshot(chat_request(json!({
+                "model": "mock-tiny",
+                "messages": [{"role": "user", "content": "hello tensornet"}],
+                "max_tokens": 4,
+                "stream": true
+            })))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+        assert!(
+            !text.contains("[DONE]"),
+            "failed stream must not send [DONE]: {text}"
+        );
+        assert!(!text.contains("\"finish_reason\":\"stop\""));
+        let (events, raw, saw_done) = parse_sse_text(&text);
+        assert!(!saw_done);
+        let error_event = events
+            .iter()
+            .find(|event| event.get("error").is_some())
+            .expect("error event");
+        assert_eq!(error_event["error"]["type"], "verification_failed");
+        assert!(
+            error_event["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("output does not match replay")
+        );
+        assert!(raw.last().expect("last event").contains("\"error\""));
+        let content: String = events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert!(
+            content.contains("tampered"),
+            "tentative content should stream before the audit error: {raw:?}"
+        );
+        let client = coordinator.node_id();
+        let worker = Identity::from_seed([44u8; 32]).node_id();
+        assert_eq!(coordinator.balance(client).expect("client").spent, 0);
+        assert_eq!(coordinator.balance(worker).expect("worker").earned, 0);
+    }
+
     #[tokio::test]
     async fn single_node_metadata_has_no_ring_key() {
         let app = test_app(100_000, 0).await;
@@ -1038,6 +1312,9 @@ mod tests {
         assert_eq!(finish["x_tensornet"]["cost"], 96);
         assert_eq!(finish["x_tensornet"]["verified"], true);
         assert_eq!(finish["x_tensornet"]["audit_selected"], true);
+        assert_eq!(finish["x_tensornet"]["audit_replay"], "verified");
+        assert!(finish["x_tensornet"].get("audit_id").is_none());
+        assert!(finish["x_tensornet"].get("audit_record").is_none());
         let node = finish["x_tensornet"]["node"].as_str().expect("node id");
         assert_eq!(node.len(), 64, "node id should be 64 hex chars: {node}");
         // No event carries finish metadata except the final finish chunk.

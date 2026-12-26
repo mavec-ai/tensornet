@@ -36,7 +36,7 @@ use tensornet_node::local::{
     LocalSwarm, build_coordinator_from, build_local_swarm, build_swarm_with_engine,
     build_swarm_with_worker_identity, default_device_profile, detected_device_profile,
 };
-use tensornet_node::{ChatOutcome, ChatRequest, NodeError, Worker};
+use tensornet_node::{AuditReplayStatus, ChatOutcome, ChatRequest, NodeError, Worker};
 use thiserror::Error;
 use tokio::task::JoinSet;
 
@@ -299,6 +299,9 @@ impl CliError {
             }
             NodeError::Trust(_) | NodeError::ReceiptMismatch(_) => {
                 "The worker's answer failed verification and was not settled."
+            }
+            NodeError::Audit(_) => {
+                "The worker's answer failed audit replay verification and was not settled."
             }
             NodeError::InvalidRequest(_) => {
                 "Check --max-tokens (1..=256) and make sure the prompt is not empty."
@@ -1605,6 +1608,11 @@ async fn run_demo(
     };
 
     if as_json {
+        let audit_id = outcome
+            .audit_record
+            .as_ref()
+            .and_then(|record| record.audit_id().ok())
+            .map(hex::encode);
         let payload = serde_json::json!({
             "engine": engine.tag(),
             "transport": "loopback",
@@ -1623,6 +1631,8 @@ async fn run_demo(
             "completion_tokens": outcome.completion_tokens,
             "cost": outcome.cost,
             "audit_selected": outcome.audit_selected,
+            "audit_replay": outcome.audit_replay.as_str(),
+            "audit_id": audit_id,
             "receipt_verified": true,
             "elapsed_ms": elapsed_ms,
             "tokens_per_second": (tokens_per_second * 10.0).round() / 10.0,
@@ -1710,13 +1720,21 @@ async fn run_demo(
     Ok(())
 }
 
+fn audit_status_label(audit_replay: AuditReplayStatus, audit_selected: bool) -> &'static str {
+    match (audit_selected, audit_replay) {
+        (true, AuditReplayStatus::Verified) => "selected for audit · replay verified",
+        (true, AuditReplayStatus::Unavailable) => "selected for audit · replay unavailable",
+        (true, AuditReplayStatus::NotSelected) => "selected for audit",
+        (false, AuditReplayStatus::Verified) => "replay verified",
+        (false, AuditReplayStatus::Unavailable | AuditReplayStatus::NotSelected) => {
+            "not selected for audit"
+        }
+    }
+}
+
 fn receipt_line(outcome: &ChatOutcome) -> String {
     let receipt = &outcome.receipt.body;
-    let audit = if outcome.audit_selected {
-        "selected for audit"
-    } else {
-        "not selected for audit"
-    };
+    let audit = audit_status_label(outcome.audit_replay, outcome.audit_selected);
     format!(
         "verified · 1 receipt · layers {}..{} · {audit} · signer {}",
         receipt.layer_lo,
@@ -2711,6 +2729,7 @@ fn paint(enabled: bool, code: &str, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tensornet_node::AuditError;
 
     #[test]
     fn formatting_helpers() {
@@ -2723,6 +2742,56 @@ mod tests {
         assert_eq!(short_digest(&[0xab; 32]), "abababab");
         assert_eq!(estimate_context_tokens(""), 1);
         assert_eq!(estimate_context_tokens("hello tensornet"), 4);
+    }
+
+    #[test]
+    fn audit_status_labels() {
+        assert_eq!(
+            audit_status_label(AuditReplayStatus::Verified, true),
+            "selected for audit · replay verified"
+        );
+        assert_eq!(
+            audit_status_label(AuditReplayStatus::Unavailable, true),
+            "selected for audit · replay unavailable"
+        );
+        assert_eq!(
+            audit_status_label(AuditReplayStatus::NotSelected, true),
+            "selected for audit"
+        );
+        assert_eq!(
+            audit_status_label(AuditReplayStatus::Verified, false),
+            "replay verified"
+        );
+        assert_eq!(
+            audit_status_label(AuditReplayStatus::Unavailable, false),
+            "not selected for audit"
+        );
+        assert_eq!(
+            audit_status_label(AuditReplayStatus::NotSelected, false),
+            "not selected for audit"
+        );
+    }
+
+    #[test]
+    fn audit_errors_map_to_actionable_help() {
+        for error in [
+            NodeError::Audit(AuditError::ReplayMismatch("bad".to_owned())),
+            NodeError::Audit(AuditError::Unsupported {
+                model: "custom".to_owned(),
+            }),
+        ] {
+            let mapped = CliError::from_node(error);
+            assert!(
+                mapped.help.contains("audit replay verification"),
+                "got help {:?}",
+                mapped.help
+            );
+            assert!(
+                mapped.help.contains("not settled"),
+                "got help {:?}",
+                mapped.help
+            );
+        }
     }
 
     #[test]

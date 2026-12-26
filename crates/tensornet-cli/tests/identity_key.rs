@@ -71,6 +71,29 @@ fn demo_identity_key_is_stable_and_private() {
     let key_after_first = fs::read(&key).expect("read key after first run");
     let second = parse_json(&run_demo_json(bin, &key));
 
+    for run in [&first, &second] {
+        let selected = run["audit_selected"].as_bool().expect("audit_selected");
+        let replay = run["audit_replay"].as_str().expect("audit_replay");
+        let audit_id = &run["audit_id"];
+        assert!(matches!(
+            replay,
+            "verified" | "unavailable" | "not_selected"
+        ));
+        if selected {
+            // The mock engine is replay-supported, so a selected demo is verified.
+            assert_eq!(replay, "verified");
+            let id = audit_id.as_str().expect("audit_id present with record");
+            assert_eq!(id.len(), 64);
+            assert!(
+                id.bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            );
+        } else {
+            assert_eq!(replay, "not_selected");
+            assert!(audit_id.is_null());
+        }
+    }
+
     let first_worker = first["worker_id"].as_str().expect("worker_id");
     let second_worker = second["worker_id"].as_str().expect("worker_id");
     assert_eq!(
