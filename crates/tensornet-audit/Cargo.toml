@@ -1,0 +1,23 @@
+[package]
+name = "tensornet-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Audit records and deterministic replay verification for TensorNet"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+tensornet-core = { path = "../tensornet-core" }
+tensornet-crypto = { path = "../tensornet-crypto" }
+tensornet-engine = { path = "../tensornet-engine" }
+tensornet-trust = { path = "../tensornet-trust" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

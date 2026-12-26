@@ -4,6 +4,7 @@ members = [
     "crates/tensornet-core",
     "crates/tensornet-crypto",
     "crates/tensornet-trust",
+    "crates/tensornet-audit",
     "crates/tensornet-ledger",
     "crates/tensornet-sched",
     "crates/tensornet-engine",
