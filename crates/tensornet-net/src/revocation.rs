@@ -84,6 +84,16 @@ pub enum RevocationError {
     Encode(String),
     #[error("system clock is before the unix epoch: {0}")]
     Clock(String),
+    #[error("directory cache persistence error: {0}")]
+    Persistence(String),
+}
+
+impl RevocationError {
+    /// Whether this error is a directory-cache persistence failure.
+    #[must_use]
+    pub fn is_persistence(&self) -> bool {
+        matches!(self, Self::Persistence(_))
+    }
 }
 
 fn signing_message(revocation: &Revocation) -> Result<Vec<u8>, RevocationError> {

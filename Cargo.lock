@@ -3228,6 +3228,7 @@ dependencies = [
  "serde",
  "tensornet-core",
  "tensornet-crypto",
+ "tensornet-store",
  "thiserror 2.0.24",
  "tokio",
 ]

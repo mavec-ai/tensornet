@@ -53,6 +53,16 @@ pub enum ManifestError {
     Encode(String),
     #[error("system clock is before the unix epoch: {0}")]
     Clock(String),
+    #[error("directory cache persistence error: {0}")]
+    Persistence(String),
+}
+
+impl ManifestError {
+    /// Whether this error is a directory-cache persistence failure.
+    #[must_use]
+    pub fn is_persistence(&self) -> bool {
+        matches!(self, Self::Persistence(_))
+    }
 }
 
 /// Signed body of a node manifest.
@@ -185,6 +195,22 @@ impl SignedNodeManifest {
             manifest,
             signature,
         })
+    }
+
+    /// Verifies structure and the Ed25519 signature without time checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ManifestError`] for invalid fields, signature length, or a
+    /// bad signature.
+    pub fn verify_signature(&self) -> Result<(), ManifestError> {
+        self.manifest.validate()?;
+        if self.signature.len() != 64 {
+            return Err(ManifestError::InvalidSignatureLength(self.signature.len()));
+        }
+        let message = signing_message(&self.manifest)?;
+        Identity::verify(&self.manifest.node_id, &message, &self.signature)
+            .map_err(|_| ManifestError::InvalidSignature)
     }
 
     /// Verifies structure, validity window at `now_unix_ms`, and signature.

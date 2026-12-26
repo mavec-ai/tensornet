@@ -18,10 +18,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tensornet_core::{NodeId, codec};
 use tensornet_crypto::Identity;
+use tensornet_store::{ClaimGuard, Store, StoreError};
 use thiserror::Error;
 
 use crate::directory::ObserveOutcome;
@@ -49,6 +51,12 @@ pub const MAX_MESH_REVOCATIONS: usize = 64;
 /// Maximum valid-but-unstored remote revocation subjects remembered locally
 /// when the full revocation record cache is at capacity.
 pub const MAX_MESH_REVOCATION_TOMBSTONES: usize = 64;
+/// Schema version of a persisted mesh cache snapshot payload.
+pub const MESH_CACHE_SCHEMA_V1: u16 = 1;
+/// Maximum mesh snapshot payload size accepted on load.
+pub const MAX_MESH_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+
+const MESH_SNAPSHOT_FILE: &str = "mesh.snapshot";
 
 /// Errors from mesh record validation, signing, verification, and cache use.
 #[derive(Debug, Error)]
@@ -79,6 +87,18 @@ pub enum MeshError {
     Manifest(#[from] ManifestError),
     #[error("mesh record encoding failed: {0}")]
     Encode(String),
+    #[error("mesh cache persistence error: {0}")]
+    Persistence(String),
+    #[error("invalid mesh cache state: {0}")]
+    InvalidState(String),
+}
+
+impl MeshError {
+    /// Whether this error is a mesh-cache persistence failure.
+    #[must_use]
+    pub fn is_persistence(&self) -> bool {
+        matches!(self, Self::Persistence(_))
+    }
 }
 
 /// Identifier of a private mesh: the authority's Ed25519 public key bytes.
@@ -540,6 +560,19 @@ impl MeshMember {
         Ok(())
     }
 
+    /// Verifies structure and signatures without time checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError`] for wrong mesh, invitee mismatch, invalid fields,
+    /// or bad signatures.
+    pub fn verify_signature(&self, expected_mesh: MeshId) -> Result<(), MeshError> {
+        self.validate_structure(expected_mesh)?;
+        self.invite.verify_signature()?;
+        self.manifest.verify_signature()?;
+        Ok(())
+    }
+
     /// Verifies mesh id, invite, invitee/manifest binding, and manifest at `now`.
     ///
     /// # Errors
@@ -724,8 +757,30 @@ impl MeshMergeOutcome {
     }
 }
 
-/// Bounded in-memory mesh directory state pinned to one mesh id.
-#[derive(Clone, Debug)]
+fn is_pinned_subject_for(
+    pinned_node: Option<NodeId>,
+    pinned_invite: Option<[u8; 16]>,
+    subject: MeshRevocationSubject,
+) -> bool {
+    match subject {
+        MeshRevocationSubject::Member(node) => pinned_node == Some(node),
+        MeshRevocationSubject::Invite(nonce) => pinned_invite == Some(nonce),
+    }
+}
+
+/// Serializable mesh cache state persisted as a snapshot payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshDirectoryCacheState {
+    pub schema: u16,
+    pub mesh_id: MeshId,
+    pub members: Vec<MeshMember>,
+    pub revocations: Vec<SignedMeshRevocation>,
+    pub tombstones: Vec<MeshRevocationSubject>,
+    pub pinned_node: Option<NodeId>,
+    pub pinned_invite: Option<[u8; 16]>,
+}
+
+/// Bounded single-mesh directory state with optional persistence.
 pub struct MeshDirectoryCache {
     mesh_id: MeshId,
     members: BTreeMap<NodeId, MeshMember>,
@@ -733,6 +788,36 @@ pub struct MeshDirectoryCache {
     tombstones: BTreeSet<MeshRevocationSubject>,
     pinned_node: Option<NodeId>,
     pinned_invite: Option<[u8; 16]>,
+    store: Option<Arc<Store>>,
+    claim: Option<Arc<ClaimGuard>>,
+}
+
+impl Clone for MeshDirectoryCache {
+    fn clone(&self) -> Self {
+        Self {
+            mesh_id: self.mesh_id,
+            members: self.members.clone(),
+            revocations: self.revocations.clone(),
+            tombstones: self.tombstones.clone(),
+            pinned_node: self.pinned_node,
+            pinned_invite: self.pinned_invite,
+            store: None,
+            claim: None,
+        }
+    }
+}
+
+impl fmt::Debug for MeshDirectoryCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeshDirectoryCache")
+            .field("mesh_id", &self.mesh_id)
+            .field("members", &self.members.len())
+            .field("revocations", &self.revocations.len())
+            .field("tombstones", &self.tombstones.len())
+            .field("pinned_node", &self.pinned_node)
+            .field("store", &self.store.as_ref().map(|store| store.path()))
+            .finish()
+    }
 }
 
 impl MeshDirectoryCache {
@@ -746,7 +831,38 @@ impl MeshDirectoryCache {
             tombstones: BTreeSet::new(),
             pinned_node: None,
             pinned_invite: None,
+            store: None,
+            claim: None,
         }
+    }
+
+    fn clone_attached(&self) -> Self {
+        Self {
+            mesh_id: self.mesh_id,
+            members: self.members.clone(),
+            revocations: self.revocations.clone(),
+            tombstones: self.tombstones.clone(),
+            pinned_node: self.pinned_node,
+            pinned_invite: self.pinned_invite,
+            store: self.store.clone(),
+            claim: self.claim.clone(),
+        }
+    }
+
+    fn state_changed(&self, before: &Self) -> bool {
+        self.members != before.members
+            || self.revocations != before.revocations
+            || self.tombstones != before.tombstones
+            || self.pinned_node != before.pinned_node
+            || self.pinned_invite != before.pinned_invite
+    }
+
+    fn is_empty_state(&self) -> bool {
+        self.members.is_empty()
+            && self.revocations.is_empty()
+            && self.tombstones.is_empty()
+            && self.pinned_node.is_none()
+            && self.pinned_invite.is_none()
     }
 
     /// Mesh id this cache is scoped to.
@@ -757,20 +873,97 @@ impl MeshDirectoryCache {
 
     /// Pins one local node id and invite nonce. The first call wins; later
     /// calls are ignored so at most one pinned self slot exists.
-    pub fn pin_self(&mut self, node_id: NodeId, invite_nonce: [u8; 16]) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError::InvalidNonce`] for an all-zero invite nonce or
+    /// [`MeshError::Persistence`] if persisting the pin fails.
+    pub fn pin_self(&mut self, node_id: NodeId, invite_nonce: [u8; 16]) -> Result<(), MeshError> {
+        if invite_nonce == [0u8; 16] {
+            return Err(MeshError::InvalidNonce);
+        }
+        if self.pinned_node.is_some() {
+            return Ok(());
+        }
+        let before = self.clone_attached();
+        self.pinned_node = Some(node_id);
+        self.pinned_invite = Some(invite_nonce);
+        if self
+            .members
+            .get(&node_id)
+            .is_some_and(|member| member.invite_nonce() != invite_nonce)
+        {
+            self.members.remove(&node_id);
+        }
+        if let Err(error) = self.persist() {
+            *self = before;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Rotates the pinned invite for the same pinned node id (invite renewal).
+    ///
+    /// Revocations and tombstones are retained; the old own member entry is
+    /// dropped when it carries a different invite nonce. The remote full
+    /// revocation cap is enforced after the old pinned invite revocation (if
+    /// present) becomes a remote subject.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError::InvalidNonce`] for an all-zero invite nonce,
+    /// [`MeshError::PinnedInviteMismatch`] for a different pinned node,
+    /// [`MeshError::InvalidState`] when rotation would exceed the remote
+    /// revocation cap, or [`MeshError::Persistence`] on store failure.
+    pub fn rotate_pinned_invite(
+        &mut self,
+        node_id: NodeId,
+        invite_nonce: [u8; 16],
+    ) -> Result<(), MeshError> {
+        if invite_nonce == [0u8; 16] {
+            return Err(MeshError::InvalidNonce);
+        }
         if self.pinned_node.is_none() {
-            self.pinned_node = Some(node_id);
-            self.pinned_invite = Some(invite_nonce);
-            // Reconcile any member cached before pinning: the pinned node must
-            // never report a non-pinned invite credential as active.
-            if self
-                .members
-                .get(&node_id)
-                .is_some_and(|member| member.invite_nonce() != invite_nonce)
-            {
-                self.members.remove(&node_id);
+            return self.pin_self(node_id, invite_nonce);
+        }
+        if self.pinned_node != Some(node_id) {
+            return Err(MeshError::PinnedInviteMismatch);
+        }
+        if self.pinned_invite == Some(invite_nonce) {
+            return Ok(());
+        }
+        let before = self.clone_attached();
+        if self
+            .members
+            .get(&node_id)
+            .is_some_and(|member| member.invite_nonce() != invite_nonce)
+        {
+            self.members.remove(&node_id);
+        }
+        let old_invite = self.pinned_invite;
+        self.pinned_invite = Some(invite_nonce);
+        if let Some(old_nonce) = old_invite
+            && self
+                .revocations
+                .contains_key(&MeshRevocationSubject::Invite(old_nonce))
+        {
+            let remote_revocations = self
+                .revocations
+                .keys()
+                .filter(|subject| !self.is_pinned_subject(**subject))
+                .count();
+            if remote_revocations > MAX_MESH_REVOCATIONS {
+                *self = before;
+                return Err(MeshError::InvalidState(
+                    "cannot rotate invite: remote revocation cache is full".to_owned(),
+                ));
             }
         }
+        if let Err(error) = self.persist() {
+            *self = before;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Pinned `(node_id, invite_nonce)` if [`Self::pin_self`] was called.
@@ -783,10 +976,7 @@ impl MeshDirectoryCache {
     }
 
     fn is_pinned_subject(&self, subject: MeshRevocationSubject) -> bool {
-        match subject {
-            MeshRevocationSubject::Member(node) => self.pinned_node == Some(node),
-            MeshRevocationSubject::Invite(nonce) => self.pinned_invite == Some(nonce),
-        }
+        is_pinned_subject_for(self.pinned_node, self.pinned_invite, subject)
     }
 
     fn pinned_member_present(&self) -> bool {
@@ -837,14 +1027,308 @@ impl MeshDirectoryCache {
         self.revocations.contains_key(&subject) || self.tombstones.contains(&subject)
     }
 
-    /// Verifies and observes one membership record at `now_unix_ms`.
+    /// Cached member record for `node_id`, if present (including expired).
+    #[must_use]
+    pub fn member(&self, node_id: NodeId) -> Option<&MeshMember> {
+        self.members.get(&node_id)
+    }
+
+    /// Serializable snapshot of the cache state.
+    #[must_use]
+    pub fn snapshot_state(&self) -> MeshDirectoryCacheState {
+        MeshDirectoryCacheState {
+            schema: MESH_CACHE_SCHEMA_V1,
+            mesh_id: self.mesh_id,
+            members: self.members.values().cloned().collect(),
+            revocations: self.revocations.values().cloned().collect(),
+            tombstones: self.tombstones.iter().copied().collect(),
+            pinned_node: self.pinned_node,
+            pinned_invite: self.pinned_invite,
+        }
+    }
+
+    /// Validates and restores a mesh cache from persisted state.
+    ///
+    /// Expired members are retained as freshness floors; future-dated records
+    /// beyond skew are rejected. A valid cache may hold up to
+    /// `MAX_MESH_REVOCATIONS + 2` full revocations (64 remote plus the pinned
+    /// member and pinned invite revocations).
     ///
     /// # Errors
     ///
-    /// Returns [`MeshError`] for invalid/revoked-mesh membership, or
-    /// [`MeshError::PinnedInviteMismatch`] when a member for the pinned node
-    /// carries a different invite nonce than the pinned one.
-    pub fn observe_member(
+    /// Returns [`MeshError`] for invalid schema/counts/signatures/timestamps,
+    /// wrong mesh ids, pinned mismatches, or revoked-member invariants.
+    pub fn from_state(
+        state: MeshDirectoryCacheState,
+        mesh_id: MeshId,
+        now_unix_ms: u64,
+    ) -> Result<Self, MeshError> {
+        if state.schema != MESH_CACHE_SCHEMA_V1 {
+            return Err(MeshError::InvalidState(format!(
+                "unsupported mesh cache schema {}",
+                state.schema
+            )));
+        }
+        if state.mesh_id != mesh_id {
+            return Err(MeshError::MeshIdMismatch);
+        }
+        if state.pinned_node.is_some() != state.pinned_invite.is_some() {
+            return Err(MeshError::InvalidState(
+                "pinned node and pinned invite must both be present or absent".to_owned(),
+            ));
+        }
+        if let Some(nonce) = state.pinned_invite
+            && nonce == [0u8; 16]
+        {
+            return Err(MeshError::InvalidState(
+                "pinned invite nonce must not be all zero".to_owned(),
+            ));
+        }
+        if state.members.len() > MAX_MESH_MEMBERS + 1 {
+            return Err(MeshError::InvalidState(format!(
+                "mesh cache has {} members (max {})",
+                state.members.len(),
+                MAX_MESH_MEMBERS + 1
+            )));
+        }
+        if state.revocations.len() > MAX_MESH_REVOCATIONS + 2 {
+            return Err(MeshError::InvalidState(format!(
+                "mesh cache has {} revocations (max {})",
+                state.revocations.len(),
+                MAX_MESH_REVOCATIONS + 2
+            )));
+        }
+        if state.tombstones.len() > MAX_MESH_REVOCATION_TOMBSTONES {
+            return Err(MeshError::InvalidState(format!(
+                "mesh cache has {} tombstones (max {MAX_MESH_REVOCATION_TOMBSTONES})",
+                state.tombstones.len()
+            )));
+        }
+        let mut members = BTreeMap::new();
+        for member in state.members {
+            member.verify_signature(mesh_id)?;
+            let invite = &member.invite.invite;
+            if invite.issued_unix_ms > now_unix_ms.saturating_add(MAX_MESH_CLOCK_SKEW_MS) {
+                return Err(MeshError::NotYetValid {
+                    now: now_unix_ms,
+                    issued: invite.issued_unix_ms,
+                });
+            }
+            let manifest = &member.manifest.manifest;
+            if manifest.issued_unix_ms > now_unix_ms.saturating_add(MAX_MANIFEST_CLOCK_SKEW_MS) {
+                return Err(MeshError::NotYetValid {
+                    now: now_unix_ms,
+                    issued: manifest.issued_unix_ms,
+                });
+            }
+            if state.pinned_node == Some(member.node_id())
+                && state.pinned_invite != Some(member.invite_nonce())
+            {
+                return Err(MeshError::PinnedInviteMismatch);
+            }
+            let node_id = member.node_id();
+            if members.insert(node_id, member).is_some() {
+                return Err(MeshError::InvalidState(format!(
+                    "duplicate mesh member for node {node_id}"
+                )));
+            }
+        }
+        let mut revocations = BTreeMap::new();
+        for revocation in state.revocations {
+            if revocation.revocation.mesh_id != mesh_id {
+                return Err(MeshError::MeshIdMismatch);
+            }
+            revocation.verify_at(now_unix_ms)?;
+            let subject = revocation.revocation.subject;
+            if revocations.insert(subject, revocation).is_some() {
+                return Err(MeshError::InvalidState(
+                    "duplicate mesh revocation subject".to_owned(),
+                ));
+            }
+        }
+        let mut tombstones = BTreeSet::new();
+        for subject in state.tombstones {
+            if let MeshRevocationSubject::Invite(nonce) = subject
+                && nonce == [0u8; 16]
+            {
+                return Err(MeshError::InvalidState(
+                    "tombstone invite nonce must not be all zero".to_owned(),
+                ));
+            }
+            if !tombstones.insert(subject) {
+                return Err(MeshError::InvalidState(
+                    "duplicate mesh revocation tombstone".to_owned(),
+                ));
+            }
+        }
+        for member in members.values() {
+            let node_id = member.node_id();
+            let nonce = member.invite_nonce();
+            if revocations.contains_key(&MeshRevocationSubject::Member(node_id))
+                || revocations.contains_key(&MeshRevocationSubject::Invite(nonce))
+                || tombstones.contains(&MeshRevocationSubject::Member(node_id))
+                || tombstones.contains(&MeshRevocationSubject::Invite(nonce))
+            {
+                return Err(MeshError::InvalidState(format!(
+                    "mesh member {node_id} is revoked but still cached"
+                )));
+            }
+        }
+        let pinned_member_present = state
+            .pinned_node
+            .is_some_and(|node| members.contains_key(&node));
+        let remote_members = members
+            .len()
+            .saturating_sub(usize::from(pinned_member_present));
+        if remote_members > MAX_MESH_MEMBERS {
+            return Err(MeshError::InvalidState(format!(
+                "mesh cache has {remote_members} remote members (max {MAX_MESH_MEMBERS})"
+            )));
+        }
+        let remote_revocations = revocations
+            .keys()
+            .filter(|subject| {
+                !is_pinned_subject_for(state.pinned_node, state.pinned_invite, **subject)
+            })
+            .count();
+        if remote_revocations > MAX_MESH_REVOCATIONS {
+            return Err(MeshError::InvalidState(format!(
+                "mesh cache has {remote_revocations} remote revocations (max {MAX_MESH_REVOCATIONS})"
+            )));
+        }
+        Ok(Self {
+            mesh_id,
+            members,
+            revocations,
+            tombstones,
+            pinned_node: state.pinned_node,
+            pinned_invite: state.pinned_invite,
+            store: None,
+            claim: None,
+        })
+    }
+
+    /// Loads a persisted mesh cache from `store`, or an empty attached cache
+    /// when no snapshot exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError`] for corrupt snapshots, wrong mesh id, claim
+    /// conflicts, or store I/O errors.
+    pub fn load(store: Arc<Store>, mesh_id: MeshId, now_unix_ms: u64) -> Result<Self, MeshError> {
+        let claim = match store.claim(MESH_SNAPSHOT_FILE) {
+            Ok(claim) => claim,
+            Err(StoreError::AlreadyClaimed(name)) => {
+                return Err(MeshError::Persistence(format!(
+                    "mesh snapshot already attached: {name}"
+                )));
+            }
+            Err(error) => return Err(MeshError::Persistence(error.to_string())),
+        };
+        let snapshot = store
+            .read_snapshot(MESH_SNAPSHOT_FILE, MAX_MESH_SNAPSHOT_BYTES)
+            .map_err(|error| MeshError::Persistence(error.to_string()))?;
+        let mut cache = match snapshot {
+            Some(data) => {
+                let state: MeshDirectoryCacheState =
+                    codec::decode(&data.payload).map_err(|err| {
+                        MeshError::InvalidState(format!("mesh snapshot decode failed: {err}"))
+                    })?;
+                Self::from_state(state, mesh_id, now_unix_ms)?
+            }
+            None => Self::new(mesh_id),
+        };
+        cache.store = Some(store);
+        cache.claim = Some(Arc::new(claim));
+        Ok(cache)
+    }
+
+    /// Attaches `store` to this cache, claiming `mesh.snapshot`.
+    ///
+    /// If a snapshot already exists it must validate for this mesh and equal
+    /// this cache's state; an in-memory cache never overwrites existing data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError`] for claim conflicts, existing-snapshot mismatches,
+    /// or persistence failures.
+    pub fn attach_store(&mut self, store: Arc<Store>) -> Result<(), MeshError> {
+        let now_unix_ms = crate::manifest::unix_ms_now().map_err(MeshError::Manifest)?;
+        if let Some(existing) = &self.store {
+            if Arc::ptr_eq(existing, &store) {
+                return Ok(());
+            }
+            return Err(MeshError::InvalidState(
+                "mesh cache is already attached to a different store".to_owned(),
+            ));
+        }
+        let claim = match store.claim(MESH_SNAPSHOT_FILE) {
+            Ok(claim) => claim,
+            Err(StoreError::AlreadyClaimed(name)) => {
+                return Err(MeshError::InvalidState(format!(
+                    "mesh snapshot already attached: {name}"
+                )));
+            }
+            Err(error) => return Err(MeshError::Persistence(error.to_string())),
+        };
+        let existing_snapshot = store
+            .read_snapshot(MESH_SNAPSHOT_FILE, MAX_MESH_SNAPSHOT_BYTES)
+            .map_err(|error| MeshError::Persistence(error.to_string()))?;
+        if let Some(data) = existing_snapshot {
+            let state: MeshDirectoryCacheState = codec::decode(&data.payload).map_err(|err| {
+                MeshError::InvalidState(format!("mesh snapshot decode failed: {err}"))
+            })?;
+            let existing = Self::from_state(state, self.mesh_id, now_unix_ms)?;
+            if existing.snapshot_state() != self.snapshot_state() {
+                return Err(MeshError::InvalidState(
+                    "mesh snapshot already exists; load it instead of attaching an in-memory cache"
+                        .to_owned(),
+                ));
+            }
+            self.store = Some(store);
+            self.claim = Some(Arc::new(claim));
+            return Ok(());
+        }
+        self.store = Some(store);
+        self.claim = Some(Arc::new(claim));
+        if !self.is_empty_state()
+            && let Err(error) = self.persist()
+        {
+            self.store = None;
+            self.claim = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Persists the current state to the attached store, if any.
+    ///
+    /// Refuses to write a snapshot larger than [`MAX_MESH_SNAPSHOT_BYTES`] so
+    /// an attached cache can never persist state that restart rejects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError::Persistence`] for encoding, snapshot-size, or
+    /// store errors.
+    pub fn persist(&self) -> Result<(), MeshError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let state = self.snapshot_state();
+        let bytes = codec::encode(&state)
+            .map_err(|err| MeshError::Persistence(format!("mesh snapshot encode failed: {err}")))?;
+        if bytes.len() > MAX_MESH_SNAPSHOT_BYTES {
+            return Err(MeshError::Persistence(format!(
+                "mesh snapshot exceeds {MAX_MESH_SNAPSHOT_BYTES} bytes"
+            )));
+        }
+        store
+            .write_snapshot(MESH_SNAPSHOT_FILE, 0, 0, &bytes)
+            .map_err(|error| MeshError::Persistence(error.to_string()))?;
+        Ok(())
+    }
+
+    fn observe_member_inner(
         &mut self,
         member: MeshMember,
         now_unix_ms: u64,
@@ -900,6 +1384,28 @@ impl MeshDirectoryCache {
         Ok(ObserveOutcome::Accepted)
     }
 
+    /// Verifies and observes one membership record at `now_unix_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError`] for invalid/revoked-mesh membership, pinned
+    /// mismatch, or persistence failure.
+    pub fn observe_member(
+        &mut self,
+        member: MeshMember,
+        now_unix_ms: u64,
+    ) -> Result<ObserveOutcome, MeshError> {
+        let before = self.clone_attached();
+        let outcome = self.observe_member_inner(member, now_unix_ms)?;
+        if self.state_changed(&before)
+            && let Err(error) = self.persist()
+        {
+            *self = before;
+            return Err(error);
+        }
+        Ok(outcome)
+    }
+
     fn remove_revoked_members(&mut self, subject: MeshRevocationSubject) {
         match subject {
             MeshRevocationSubject::Member(node) => {
@@ -912,16 +1418,7 @@ impl MeshDirectoryCache {
         }
     }
 
-    /// Verifies and observes one authority revocation at `now_unix_ms`.
-    ///
-    /// At capacity, affected members are still removed and the subject is
-    /// recorded in the bounded tombstone floor when it has room.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MeshError`] for wrong mesh, invalid fields, future-skew, or a
-    /// bad signature.
-    pub fn observe_revocation(
+    fn observe_revocation_inner(
         &mut self,
         revocation: SignedMeshRevocation,
         now_unix_ms: u64,
@@ -963,13 +1460,35 @@ impl MeshDirectoryCache {
         Ok(ObserveOutcome::Accepted)
     }
 
+    /// Verifies and observes one authority revocation at `now_unix_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MeshError`] for wrong mesh, invalid fields, future-skew, bad
+    /// signature, or persistence failure.
+    pub fn observe_revocation(
+        &mut self,
+        revocation: SignedMeshRevocation,
+        now_unix_ms: u64,
+    ) -> Result<ObserveOutcome, MeshError> {
+        let before = self.clone_attached();
+        let outcome = self.observe_revocation_inner(revocation, now_unix_ms)?;
+        if self.state_changed(&before)
+            && let Err(error) = self.persist()
+        {
+            *self = before;
+            return Err(error);
+        }
+        Ok(outcome)
+    }
+
     /// Applies one view: wrong mesh is rejected without mutation; otherwise
     /// revocations first, then members, skipping all per-record rejections.
     ///
     /// # Errors
     ///
     /// Returns [`MeshError::MeshIdMismatch`] when `view.mesh_id` differs from
-    /// this cache's mesh id.
+    /// this cache's mesh id, or [`MeshError::Persistence`] if persisting fails.
     pub fn merge_view(
         &mut self,
         view: MeshDirectoryView,
@@ -978,10 +1497,14 @@ impl MeshDirectoryCache {
         if view.mesh_id != self.mesh_id {
             return Err(MeshError::MeshIdMismatch);
         }
+        let before = self.clone_attached();
         let mut outcome = MeshMergeOutcome::default();
         for revocation in view.revocations {
             let subject = revocation.revocation.subject;
-            if self.observe_revocation(revocation, now_unix_ms).is_ok() {
+            if self
+                .observe_revocation_inner(revocation, now_unix_ms)
+                .is_ok()
+            {
                 outcome.revoked_subjects.insert(subject);
             }
         }
@@ -991,7 +1514,13 @@ impl MeshDirectoryCache {
             if outcome.revokes_member(node, nonce) || self.is_revoked(node, nonce) {
                 continue;
             }
-            let _ = self.observe_member(member, now_unix_ms);
+            let _ = self.observe_member_inner(member, now_unix_ms);
+        }
+        if self.state_changed(&before)
+            && let Err(error) = self.persist()
+        {
+            *self = before;
+            return Err(error);
         }
         Ok(outcome)
     }
@@ -1061,8 +1590,68 @@ impl MeshDirectoryCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use crate::manifest::{DEFAULT_MANIFEST_TTL_MS, MANIFEST_SCHEMA_V1};
     use tensornet_core::{DeviceKind, DeviceProfile, ModelProfile};
+    use tensornet_store::Store;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "tensornet-mesh-persist-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("temp dir");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+            Self { path }
+        }
+
+        fn state(&self) -> PathBuf {
+            self.path.join("state")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn open_store(path: &Path) -> Arc<Store> {
+        Arc::new(Store::open(path).expect("open store"))
+    }
+
+    fn write_private(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    fn wall_now() -> u64 {
+        crate::manifest::unix_ms_now().expect("clock")
+    }
+
+    fn unique_identity(index: u32) -> Identity {
+        let mut seed = [0u8; 32];
+        seed[0..4].copy_from_slice(&index.to_be_bytes());
+        Identity::from_seed(seed)
+    }
 
     const NOW: u64 = 1_800_000_000_000;
     const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -1133,6 +1722,18 @@ mod tests {
             },
         )
         .expect("sign mesh revocation")
+    }
+
+    fn oversized_models() -> Vec<ModelProfile> {
+        (0..380_000u32)
+            .map(|index| ModelProfile {
+                id: format!("{index:064}"),
+                digest: [3u8; 32],
+                layers: 4,
+                weights_mb: 16,
+                kv_kb_per_token: 1,
+            })
+            .collect()
     }
 
     fn manifest(identity: &Identity, issued: u64) -> SignedNodeManifest {
@@ -1773,7 +2374,7 @@ mod tests {
         let authority = authority();
         let pinned = Identity::from_seed([200u8; 32]);
         let mut cache = MeshDirectoryCache::new(mesh_of(&authority));
-        cache.pin_self(pinned.node_id(), nonce(200));
+        cache.pin_self(pinned.node_id(), nonce(200)).expect("pin");
         let own = member_for(&authority, &pinned, NOW, 200);
         assert_eq!(
             cache.observe_member(own.clone(), NOW).expect("own"),
@@ -1816,7 +2417,9 @@ mod tests {
         // A fresh remote with expired remote entries prunes only remote ones.
         let mut pruning = MeshDirectoryCache::new(mesh_of(&authority));
         let pinned_id = Identity::from_seed([203u8; 32]);
-        pruning.pin_self(pinned_id.node_id(), nonce(203));
+        pruning
+            .pin_self(pinned_id.node_id(), nonce(203))
+            .expect("pin");
         // Fill 63 fresh remotes + 1 short-lived remote + own = 65.
         for index in 1..=63u8 {
             let identity = Identity::from_seed([index; 32]);
@@ -1858,9 +2461,11 @@ mod tests {
         let authority = authority();
         let pinned = Identity::from_seed([60u8; 32]);
         let mut cache = MeshDirectoryCache::new(mesh_of(&authority));
-        cache.pin_self(pinned.node_id(), nonce(60));
+        cache.pin_self(pinned.node_id(), nonce(60)).expect("pin");
         // First pin wins.
-        cache.pin_self(Identity::from_seed([61u8; 32]).node_id(), nonce(61));
+        cache
+            .pin_self(Identity::from_seed([61u8; 32]).node_id(), nonce(61))
+            .expect("pin");
         assert_eq!(cache.pinned_self(), Some((pinned.node_id(), nonce(60))));
 
         assert_eq!(
@@ -2152,7 +2757,7 @@ mod tests {
         let authority = authority();
         let pinned = Identity::from_seed([231u8; 32]);
         let mut cache = MeshDirectoryCache::new(mesh_of(&authority));
-        cache.pin_self(pinned.node_id(), nonce(231));
+        cache.pin_self(pinned.node_id(), nonce(231)).expect("pin");
         cache
             .observe_member(member_for(&authority, &pinned, NOW, 231), NOW)
             .expect("own member");
@@ -2404,7 +3009,7 @@ mod tests {
             ObserveOutcome::Accepted
         );
         assert!(cache.is_active_member(node.node_id(), NOW));
-        cache.pin_self(node.node_id(), nonce(71));
+        cache.pin_self(node.node_id(), nonce(71)).expect("pin");
         assert_eq!(cache.member_count(), 0, "mismatched pre-pin member dropped");
         assert!(!cache.pinned_member_active(NOW));
         assert!(!cache.is_active_member(node.node_id(), NOW));
@@ -2601,5 +3206,700 @@ mod tests {
             wrong_mesh.validate_structure(),
             Err(MeshError::MeshIdMismatch)
         ));
+    }
+    fn revocation_for(
+        authority: &Identity,
+        subject: MeshRevocationSubject,
+        issued: u64,
+    ) -> SignedMeshRevocation {
+        signed_revocation(authority, subject, issued)
+    }
+
+    #[test]
+    fn mesh_cache_snapshot_roundtrips_tombstones_and_pinned_self() {
+        let temp = TempDir::new();
+        let state = temp.state();
+        let store = open_store(&state);
+        let base = wall_now();
+        let authority = authority();
+        let mesh_id = mesh_of(&authority);
+        let pinned = Identity::from_seed([70u8; 32]);
+        let remote = Identity::from_seed([71u8; 32]);
+        let mut cache = MeshDirectoryCache::new(mesh_id);
+        cache.pin_self(pinned.node_id(), nonce(60)).expect("pin");
+        cache
+            .observe_member(member_for(&authority, &pinned, base, 60), base)
+            .expect("own member");
+        cache
+            .observe_member(member_for(&authority, &remote, base, 61), base)
+            .expect("remote member");
+        for index in 0..MAX_MESH_REVOCATIONS {
+            let identity = unique_identity(index as u32 + 1);
+            assert_eq!(
+                cache
+                    .observe_revocation(
+                        revocation_for(
+                            &authority,
+                            MeshRevocationSubject::Member(identity.node_id()),
+                            base,
+                        ),
+                        base,
+                    )
+                    .expect("remote revocation"),
+                ObserveOutcome::Accepted
+            );
+        }
+        let tombstoned = unique_identity(10_000);
+        assert_eq!(
+            cache
+                .observe_revocation(
+                    revocation_for(
+                        &authority,
+                        MeshRevocationSubject::Member(tombstoned.node_id()),
+                        base,
+                    ),
+                    base,
+                )
+                .expect("tombstone"),
+            ObserveOutcome::CapacityReached
+        );
+        assert_eq!(cache.tombstone_count(), 1);
+        assert!(cache.is_revoked(tombstoned.node_id(), nonce(99)));
+        let expected = cache.snapshot_state();
+        cache.attach_store(Arc::clone(&store)).expect("attach");
+        drop(cache);
+
+        let mut cache = MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).expect("load");
+        assert_eq!(cache.snapshot_state(), expected);
+        assert_eq!(cache.pinned_self(), Some((pinned.node_id(), nonce(60))));
+        assert!(cache.is_revoked(tombstoned.node_id(), nonce(99)));
+        assert_eq!(cache.tombstone_count(), 1);
+        let older = member_for(&authority, &remote, base - 1_000, 61);
+        assert_eq!(
+            cache.observe_member(older, base).expect("stale"),
+            ObserveOutcome::Stale
+        );
+        drop(cache);
+
+        let later = base + 2 * DAY_MS;
+        let cache = MeshDirectoryCache::load(Arc::clone(&store), mesh_id, later).expect("later");
+        assert_eq!(cache.snapshot_state(), expected);
+        assert!(cache.member(remote.node_id()).is_some());
+        assert!(
+            cache
+                .members_at(later)
+                .iter()
+                .all(|m| m.node_id() != remote.node_id())
+        );
+    }
+
+    #[test]
+    fn mesh_cache_pinned_member_and_invite_revocations_roundtrip_at_capacity() {
+        let temp = TempDir::new();
+        let state = temp.state();
+        let store = open_store(&state);
+        let base = wall_now();
+        let authority = authority();
+        let mesh_id = mesh_of(&authority);
+        let pinned = Identity::from_seed([70u8; 32]);
+        let mut cache = MeshDirectoryCache::new(mesh_id);
+        cache.pin_self(pinned.node_id(), nonce(60)).expect("pin");
+        for index in 0..MAX_MESH_REVOCATIONS {
+            let identity = unique_identity(index as u32 + 1);
+            cache
+                .observe_revocation(
+                    revocation_for(
+                        &authority,
+                        MeshRevocationSubject::Member(identity.node_id()),
+                        base,
+                    ),
+                    base,
+                )
+                .expect("remote revocation");
+        }
+        cache
+            .observe_revocation(
+                revocation_for(
+                    &authority,
+                    MeshRevocationSubject::Member(pinned.node_id()),
+                    base,
+                ),
+                base,
+            )
+            .expect("pinned member revocation");
+        cache
+            .observe_revocation(
+                revocation_for(&authority, MeshRevocationSubject::Invite(nonce(60)), base),
+                base,
+            )
+            .expect("pinned invite revocation");
+        assert_eq!(cache.revocation_count(), MAX_MESH_REVOCATIONS + 2);
+        let expected = cache.snapshot_state();
+        cache.attach_store(Arc::clone(&store)).expect("attach");
+        drop(cache);
+        let cache = MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).expect("load");
+        assert_eq!(cache.snapshot_state(), expected);
+        assert_eq!(cache.revocation_count(), MAX_MESH_REVOCATIONS + 2);
+    }
+
+    #[test]
+    fn mesh_cache_restore_rejects_invalid_states() {
+        let authority = authority();
+        let mesh_id = mesh_of(&authority);
+        let base = wall_now();
+        let pinned = Identity::from_seed([70u8; 32]);
+        let mut cache = MeshDirectoryCache::new(mesh_id);
+        cache.pin_self(pinned.node_id(), nonce(60)).expect("pin");
+        cache
+            .observe_member(member_for(&authority, &pinned, base, 60), base)
+            .expect("member");
+        let valid = cache.snapshot_state();
+        MeshDirectoryCache::from_state(valid.clone(), mesh_id, base).expect("valid");
+
+        let mut wrong_schema = valid.clone();
+        wrong_schema.schema = 2;
+        assert!(matches!(
+            MeshDirectoryCache::from_state(wrong_schema, mesh_id, base),
+            Err(MeshError::InvalidState(_))
+        ));
+        assert!(matches!(
+            MeshDirectoryCache::from_state(valid.clone(), mesh_of(&other_authority()), base),
+            Err(MeshError::MeshIdMismatch)
+        ));
+
+        let mut pinned_pair = valid.clone();
+        pinned_pair.pinned_invite = None;
+        assert!(matches!(
+            MeshDirectoryCache::from_state(pinned_pair, mesh_id, base),
+            Err(MeshError::InvalidState(_))
+        ));
+        let mut zero_pin = valid.clone();
+        zero_pin.pinned_invite = Some([0u8; 16]);
+        assert!(matches!(
+            MeshDirectoryCache::from_state(zero_pin, mesh_id, base),
+            Err(MeshError::InvalidState(_))
+        ));
+
+        let mut duplicate_member = valid.clone();
+        duplicate_member
+            .members
+            .push(duplicate_member.members[0].clone());
+        assert!(matches!(
+            MeshDirectoryCache::from_state(duplicate_member, mesh_id, base),
+            Err(MeshError::InvalidState(_))
+        ));
+
+        let mut over_members = valid.clone();
+        over_members.pinned_node = None;
+        over_members.pinned_invite = None;
+        over_members.members = (0..=MAX_MESH_MEMBERS)
+            .map(|index| {
+                let identity = unique_identity(index as u32 + 100);
+                member_for(&authority, &identity, base, (index % 250 + 1) as u8)
+            })
+            .collect();
+        assert!(matches!(
+            MeshDirectoryCache::from_state(over_members, mesh_id, base),
+            Err(MeshError::InvalidState(_))
+        ));
+
+        let mut over_revocations = valid.clone();
+        over_revocations.pinned_node = None;
+        over_revocations.pinned_invite = None;
+        over_revocations.members.clear();
+        over_revocations.revocations = (0..MAX_MESH_REVOCATIONS + 3)
+            .map(|index| {
+                revocation_for(
+                    &authority,
+                    MeshRevocationSubject::Member(unique_identity(index as u32 + 1).node_id()),
+                    base,
+                )
+            })
+            .collect();
+        assert!(matches!(
+            MeshDirectoryCache::from_state(over_revocations, mesh_id, base),
+            Err(MeshError::InvalidState(_))
+        ));
+
+        let mut duplicate_revocation = valid.clone();
+        duplicate_revocation.revocations = vec![
+            revocation_for(
+                &authority,
+                MeshRevocationSubject::Member(unique_identity(500).node_id()),
+                base,
+            ),
+            revocation_for(
+                &authority,
+                MeshRevocationSubject::Member(unique_identity(500).node_id()),
+                base,
+            ),
+        ];
+        assert!(matches!(
+            MeshDirectoryCache::from_state(duplicate_revocation, mesh_id, base),
+            Err(MeshError::InvalidState(_))
+        ));
+
+        let mut duplicate_tombstone = valid.clone();
+        duplicate_tombstone.tombstones = vec![
+            MeshRevocationSubject::Member(unique_identity(501).node_id()),
+            MeshRevocationSubject::Member(unique_identity(501).node_id()),
+        ];
+        assert!(matches!(
+            MeshDirectoryCache::from_state(duplicate_tombstone, mesh_id, base),
+            Err(MeshError::InvalidState(_))
+        ));
+        let mut zero_tombstone = valid.clone();
+        zero_tombstone.tombstones = vec![MeshRevocationSubject::Invite([0u8; 16])];
+        assert!(matches!(
+            MeshDirectoryCache::from_state(zero_tombstone, mesh_id, base),
+            Err(MeshError::InvalidState(_))
+        ));
+
+        // Tombstones may target the pinned member and pinned invite subjects.
+        let mut pinned_tombstones = valid.clone();
+        pinned_tombstones.members.clear();
+        pinned_tombstones.tombstones = vec![
+            MeshRevocationSubject::Member(pinned.node_id()),
+            MeshRevocationSubject::Invite(nonce(60)),
+        ];
+        let restored = MeshDirectoryCache::from_state(pinned_tombstones, mesh_id, base)
+            .expect("pinned subject tombstones allowed");
+        assert_eq!(restored.tombstone_count(), 2);
+
+        let mut pinned_mismatch = valid.clone();
+        pinned_mismatch.pinned_invite = Some(nonce(99));
+        assert!(matches!(
+            MeshDirectoryCache::from_state(pinned_mismatch, mesh_id, base),
+            Err(MeshError::PinnedInviteMismatch)
+        ));
+
+        let mut revoked_member = valid.clone();
+        revoked_member.revocations = vec![revocation_for(
+            &authority,
+            MeshRevocationSubject::Member(pinned.node_id()),
+            base,
+        )];
+        assert!(matches!(
+            MeshDirectoryCache::from_state(revoked_member, mesh_id, base),
+            Err(MeshError::InvalidState(_))
+        ));
+
+        let future_issued = base + MAX_MESH_CLOCK_SKEW_MS + 1;
+        let mut future_invite = valid.clone();
+        future_invite.members = vec![member_for(&authority, &pinned, future_issued, 60)];
+        assert!(matches!(
+            MeshDirectoryCache::from_state(future_invite, mesh_id, base),
+            Err(MeshError::NotYetValid { .. })
+        ));
+        let mut future_manifest = valid.clone();
+        future_manifest.members = vec![MeshMember {
+            invite: signed_invite(&authority, &pinned, base, DAY_MS, 60),
+            manifest: manifest(
+                &pinned,
+                base + crate::manifest::MAX_MANIFEST_CLOCK_SKEW_MS + 1,
+            ),
+        }];
+        assert!(matches!(
+            MeshDirectoryCache::from_state(future_manifest, mesh_id, base),
+            Err(MeshError::NotYetValid { .. })
+        ));
+
+        let mut future_revocation = valid.clone();
+        future_revocation.revocations = vec![revocation_for(
+            &authority,
+            MeshRevocationSubject::Member(unique_identity(502).node_id()),
+            base + MAX_MESH_CLOCK_SKEW_MS + 1,
+        )];
+        assert!(matches!(
+            MeshDirectoryCache::from_state(future_revocation, mesh_id, base),
+            Err(MeshError::NotYetValid { .. })
+        ));
+
+        let mut bad_signature = valid.clone();
+        bad_signature.members[0].invite.signature[0] ^= 0xff;
+        assert!(matches!(
+            MeshDirectoryCache::from_state(bad_signature, mesh_id, base),
+            Err(MeshError::InvalidSignature)
+        ));
+
+        let mut bad_manifest_signature = valid.clone();
+        bad_manifest_signature.members[0].manifest.signature[0] ^= 0xff;
+        assert!(matches!(
+            MeshDirectoryCache::from_state(bad_manifest_signature, mesh_id, base),
+            Err(MeshError::Manifest(ManifestError::InvalidSignature))
+        ));
+
+        let mut bad_revocation_signature = valid.clone();
+        bad_revocation_signature.revocations = vec![revocation_for(
+            &authority,
+            MeshRevocationSubject::Member(unique_identity(504).node_id()),
+            base,
+        )];
+        bad_revocation_signature.revocations[0].signature[0] ^= 0xff;
+        assert!(matches!(
+            MeshDirectoryCache::from_state(bad_revocation_signature, mesh_id, base),
+            Err(MeshError::InvalidSignature)
+        ));
+
+        let other_authority = other_authority();
+        let mut wrong_mesh_revocation = valid.clone();
+        wrong_mesh_revocation.revocations = vec![
+            SignedMeshRevocation::sign(
+                &other_authority,
+                MeshRevocation {
+                    schema: MESH_SCHEMA_V1,
+                    mesh_id: mesh_of(&other_authority),
+                    subject: MeshRevocationSubject::Member(unique_identity(503).node_id()),
+                    issued_unix_ms: base,
+                    reason: RevocationReason::Retired,
+                },
+            )
+            .expect("sign other mesh"),
+        ];
+        assert!(matches!(
+            MeshDirectoryCache::from_state(wrong_mesh_revocation, mesh_id, base),
+            Err(MeshError::MeshIdMismatch)
+        ));
+
+        MeshDirectoryCache::from_state(valid, mesh_id, u64::MAX).expect("max clock");
+
+        let temp = TempDir::new();
+        let state = temp.state();
+        let store = open_store(&state);
+        write_private(&state.join("mesh.snapshot"), b"corrupt");
+        assert!(MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).is_err());
+        assert!(MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).is_err());
+        store.remove_file("mesh.snapshot").expect("remove");
+        let empty = MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).expect("empty");
+        assert_eq!(empty.member_count(), 0);
+        assert_eq!(empty.revocation_count(), 0);
+    }
+
+    #[test]
+    fn mesh_cache_persistence_failure_rolls_back() {
+        let temp = TempDir::new();
+        let state = temp.state();
+        let store = open_store(&state);
+        let base = wall_now();
+        let authority = authority();
+        let mesh_id = mesh_of(&authority);
+        let pinned = Identity::from_seed([72u8; 32]);
+        let mut cache = MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).expect("load");
+        fs::create_dir(state.join("mesh.snapshot")).expect("block snapshot");
+        assert!(matches!(
+            cache.pin_self(pinned.node_id(), nonce(60)),
+            Err(MeshError::Persistence(_))
+        ));
+        assert_eq!(cache.pinned_self(), None);
+        assert!(matches!(
+            cache.observe_member(member_for(&authority, &pinned, base, 60), base),
+            Err(MeshError::Persistence(_))
+        ));
+        assert_eq!(cache.member_count(), 0);
+        assert!(matches!(
+            cache.observe_revocation(
+                revocation_for(
+                    &authority,
+                    MeshRevocationSubject::Member(unique_identity(600).node_id()),
+                    base,
+                ),
+                base,
+            ),
+            Err(MeshError::Persistence(_))
+        ));
+        assert_eq!(cache.revocation_count(), 0);
+        assert!(matches!(
+            cache.merge_view(
+                MeshDirectoryView {
+                    mesh_id,
+                    members: vec![member_for(&authority, &pinned, base, 60)],
+                    revocations: Vec::new(),
+                },
+                base,
+            ),
+            Err(MeshError::Persistence(_))
+        ));
+        assert_eq!(cache.member_count(), 0);
+        fs::remove_dir(state.join("mesh.snapshot")).expect("unblock");
+        cache
+            .observe_member(member_for(&authority, &pinned, base, 60), base)
+            .expect("persist after unblock");
+        assert!(state.join("mesh.snapshot").is_file());
+        assert_eq!(cache.member_count(), 1);
+
+        cache
+            .pin_self(pinned.node_id(), nonce(60))
+            .expect("persist pin");
+        assert_eq!(cache.pinned_self(), Some((pinned.node_id(), nonce(60))));
+        assert!(cache.member(pinned.node_id()).is_some());
+        let before_rotation = cache.snapshot_state();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).expect("block dir");
+        assert!(matches!(
+            cache.rotate_pinned_invite(pinned.node_id(), nonce(61)),
+            Err(MeshError::Persistence(_))
+        ));
+        assert_eq!(cache.snapshot_state(), before_rotation);
+        assert_eq!(cache.pinned_self(), Some((pinned.node_id(), nonce(60))));
+        assert!(cache.member(pinned.node_id()).is_some());
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).expect("unblock dir");
+        cache
+            .rotate_pinned_invite(pinned.node_id(), nonce(61))
+            .expect("rotate after unblock");
+        assert_eq!(cache.pinned_self(), Some((pinned.node_id(), nonce(61))));
+        assert!(cache.member(pinned.node_id()).is_none());
+        drop(cache);
+        let reloaded =
+            MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).expect("reload rotation");
+        assert_eq!(reloaded.pinned_self(), Some((pinned.node_id(), nonce(61))));
+        assert!(reloaded.member(pinned.node_id()).is_none());
+    }
+
+    #[test]
+    fn mesh_cache_invite_rotation_preserves_floors() {
+        let temp = TempDir::new();
+        let state = temp.state();
+        let store = open_store(&state);
+        let base = wall_now();
+        let authority = authority();
+        let mesh_id = mesh_of(&authority);
+        let pinned = Identity::from_seed([73u8; 32]);
+        let mut cache = MeshDirectoryCache::new(mesh_id);
+        assert!(matches!(
+            cache.pin_self(pinned.node_id(), [0u8; 16]),
+            Err(MeshError::InvalidNonce)
+        ));
+        assert_eq!(cache.pinned_self(), None);
+        cache.pin_self(pinned.node_id(), nonce(60)).expect("pin");
+        assert!(matches!(
+            cache.rotate_pinned_invite(pinned.node_id(), [0u8; 16]),
+            Err(MeshError::InvalidNonce)
+        ));
+        assert_eq!(cache.pinned_self(), Some((pinned.node_id(), nonce(60))));
+        assert!(matches!(
+            cache.rotate_pinned_invite(unique_identity(60).node_id(), nonce(99)),
+            Err(MeshError::PinnedInviteMismatch)
+        ));
+        assert_eq!(cache.pinned_self(), Some((pinned.node_id(), nonce(60))));
+        cache
+            .observe_member(member_for(&authority, &pinned, base, 60), base)
+            .expect("own member");
+        for index in 0..MAX_MESH_REVOCATIONS {
+            let identity = unique_identity(index as u32 + 1);
+            cache
+                .observe_revocation(
+                    revocation_for(
+                        &authority,
+                        MeshRevocationSubject::Member(identity.node_id()),
+                        base,
+                    ),
+                    base,
+                )
+                .expect("remote revocation");
+        }
+        let tombstoned = unique_identity(20_000);
+        cache
+            .observe_revocation(
+                revocation_for(
+                    &authority,
+                    MeshRevocationSubject::Member(tombstoned.node_id()),
+                    base,
+                ),
+                base,
+            )
+            .expect("tombstone");
+        cache
+            .rotate_pinned_invite(pinned.node_id(), nonce(70))
+            .expect("rotate");
+        assert_eq!(cache.pinned_self(), Some((pinned.node_id(), nonce(70))));
+        assert!(cache.member(pinned.node_id()).is_none());
+        assert_eq!(cache.revocation_count(), MAX_MESH_REVOCATIONS);
+        assert_eq!(cache.tombstone_count(), 1);
+        assert!(cache.is_revoked(tombstoned.node_id(), nonce(99)));
+        cache.attach_store(Arc::clone(&store)).expect("attach");
+        drop(cache);
+        let cache = MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).expect("load");
+        assert_eq!(cache.pinned_self(), Some((pinned.node_id(), nonce(70))));
+        assert_eq!(cache.tombstone_count(), 1);
+
+        // Old invite revocation blocks the old invite; rotation fails closed
+        // when it would push remote revocations over the cap, without
+        // persisting any mutation.
+        let temp_full = TempDir::new();
+        let state_full = temp_full.state();
+        let store_full = open_store(&state_full);
+        let mut full = MeshDirectoryCache::new(mesh_id);
+        full.pin_self(pinned.node_id(), nonce(60)).expect("pin");
+        for index in 0..MAX_MESH_REVOCATIONS {
+            let identity = unique_identity(index as u32 + 30_000);
+            full.observe_revocation(
+                revocation_for(
+                    &authority,
+                    MeshRevocationSubject::Member(identity.node_id()),
+                    base,
+                ),
+                base,
+            )
+            .expect("remote revocation");
+        }
+        full.observe_revocation(
+            revocation_for(&authority, MeshRevocationSubject::Invite(nonce(60)), base),
+            base,
+        )
+        .expect("old invite revocation");
+        full.attach_store(Arc::clone(&store_full))
+            .expect("attach full");
+        let before = full.snapshot_state();
+        assert!(matches!(
+            full.rotate_pinned_invite(pinned.node_id(), nonce(71)),
+            Err(MeshError::InvalidState(_))
+        ));
+        assert_eq!(full.pinned_self(), Some((pinned.node_id(), nonce(60))));
+        assert_eq!(full.snapshot_state(), before);
+        assert!(full.is_revoked(pinned.node_id(), nonce(60)));
+        drop(full);
+        let reloaded_full =
+            MeshDirectoryCache::load(Arc::clone(&store_full), mesh_id, base).expect("reload full");
+        assert_eq!(
+            reloaded_full.pinned_self(),
+            Some((pinned.node_id(), nonce(60)))
+        );
+        assert_eq!(reloaded_full.revocation_count(), MAX_MESH_REVOCATIONS + 1);
+        assert_eq!(reloaded_full.snapshot_state(), before);
+        assert!(reloaded_full.is_revoked(pinned.node_id(), nonce(60)));
+    }
+
+    #[test]
+    fn mesh_cache_attach_store_never_overwrites() {
+        let temp = TempDir::new();
+        let state = temp.state();
+        let store = open_store(&state);
+        let base = wall_now();
+        let authority = authority();
+        let mesh_id = mesh_of(&authority);
+        let first = Identity::from_seed([74u8; 32]);
+        let second = Identity::from_seed([75u8; 32]);
+
+        let mut first_cache = MeshDirectoryCache::new(mesh_id);
+        first_cache
+            .observe_member(member_for(&authority, &first, base, 60), base)
+            .expect("first member");
+        first_cache
+            .attach_store(Arc::clone(&store))
+            .expect("attach first");
+        drop(first_cache);
+
+        let mut second_cache = MeshDirectoryCache::new(mesh_id);
+        second_cache
+            .observe_member(member_for(&authority, &second, base, 61), base)
+            .expect("second member");
+        assert!(matches!(
+            second_cache.attach_store(Arc::clone(&store)),
+            Err(MeshError::InvalidState(_))
+        ));
+        let reloaded = MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).expect("load");
+        assert_eq!(reloaded.member_count(), 1);
+        assert!(reloaded.member(first.node_id()).is_some());
+        assert!(reloaded.member(second.node_id()).is_none());
+        assert!(matches!(
+            MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base),
+            Err(MeshError::Persistence(_))
+        ));
+        let mut equal = MeshDirectoryCache::from_state(reloaded.snapshot_state(), mesh_id, base)
+            .expect("from state");
+        assert!(matches!(
+            equal.attach_store(Arc::clone(&store)),
+            Err(MeshError::InvalidState(_))
+        ));
+        drop(reloaded);
+        equal
+            .attach_store(Arc::clone(&store))
+            .expect("attach equal");
+        equal
+            .attach_store(Arc::clone(&store))
+            .expect("same store idempotent");
+        let other_temp = TempDir::new();
+        let other_store = open_store(&other_temp.state());
+        assert!(matches!(
+            equal.attach_store(other_store),
+            Err(MeshError::InvalidState(_))
+        ));
+        let mut detached = equal.clone();
+        detached
+            .observe_member(member_for(&authority, &second, base, 61), base)
+            .expect("clone memory");
+        assert_eq!(detached.member_count(), 2);
+        drop(equal);
+        let on_disk =
+            MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).expect("load disk");
+        assert!(on_disk.member(second.node_id()).is_none());
+        drop(on_disk);
+
+        // A stored snapshot for another mesh fails closed for load and attach.
+        let foreign_mesh = mesh_of(&other_authority());
+        assert!(matches!(
+            MeshDirectoryCache::load(Arc::clone(&store), foreign_mesh, base),
+            Err(MeshError::MeshIdMismatch)
+        ));
+        assert!(matches!(
+            MeshDirectoryCache::new(foreign_mesh).attach_store(Arc::clone(&store)),
+            Err(MeshError::MeshIdMismatch)
+        ));
+
+        write_private(&state.join("mesh.snapshot"), b"corrupt");
+        assert!(MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).is_err());
+    }
+
+    #[test]
+    fn mesh_cache_persist_refuses_oversized_snapshot() {
+        let temp = TempDir::new();
+        let state = temp.state();
+        let store = open_store(&state);
+        let base = wall_now();
+        let authority = authority();
+        let mesh_id = mesh_of(&authority);
+        let pinned = Identity::from_seed([76u8; 32]);
+        let mut cache = MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).expect("load");
+        let mut member = member_for(&authority, &pinned, base, 60);
+        cache
+            .observe_member(member.clone(), base)
+            .expect("persist original member");
+        member.manifest.manifest.models = oversized_models();
+        cache.members.insert(pinned.node_id(), member);
+
+        let error = cache.persist().expect_err("oversized persist must fail");
+        assert!(
+            matches!(error, MeshError::Persistence(ref message) if message.contains("exceeds")),
+            "{error:?}"
+        );
+
+        let remote = unique_identity(77);
+        let error = cache
+            .observe_revocation(
+                revocation_for(
+                    &authority,
+                    MeshRevocationSubject::Member(remote.node_id()),
+                    base,
+                ),
+                base,
+            )
+            .expect_err("oversized revocation must fail");
+        assert!(matches!(error, MeshError::Persistence(_)), "{error:?}");
+        assert_eq!(cache.member_count(), 1);
+        assert_eq!(cache.revocation_count(), 0);
+
+        drop(cache);
+        let reloaded = MeshDirectoryCache::load(Arc::clone(&store), mesh_id, base).expect("reload");
+        assert_eq!(reloaded.member_count(), 1);
+        assert_eq!(
+            reloaded
+                .member(pinned.node_id())
+                .expect("member")
+                .manifest
+                .manifest
+                .models
+                .len(),
+            1
+        );
+        assert_eq!(reloaded.revocation_count(), 0);
     }
 }

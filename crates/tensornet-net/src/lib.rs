@@ -24,8 +24,9 @@ use thiserror::Error;
 use tokio::sync::{RwLock, mpsc};
 
 pub use directory::{
-    DirectoryCache, DirectoryView, MAX_DIRECTORY_MANIFESTS, MAX_DIRECTORY_REVOCATIONS,
-    ObserveOutcome,
+    DIRECTORY_CACHE_SCHEMA_V1, DirectoryCache, DirectoryCacheError, DirectoryCacheState,
+    DirectoryView, MAX_DIRECTORY_MANIFESTS, MAX_DIRECTORY_REVOCATIONS,
+    MAX_DIRECTORY_SNAPSHOT_BYTES, ObserveOutcome,
 };
 pub use manifest::{
     DEFAULT_MANIFEST_TTL_MS, MANIFEST_SCHEMA_V1, MANIFEST_SIGNING_DOMAIN,
@@ -34,9 +35,10 @@ pub use manifest::{
 };
 pub use mesh::{
     MAX_MESH_CLOCK_SKEW_MS, MAX_MESH_INVITE_TTL_MS, MAX_MESH_MEMBERS,
-    MAX_MESH_REVOCATION_TOMBSTONES, MAX_MESH_REVOCATIONS, MESH_DELEGATION_SIGNING_DOMAIN,
-    MESH_INVITE_SIGNING_DOMAIN, MESH_REVOCATION_SIGNING_DOMAIN, MESH_SCHEMA_V1, MeshDelegation,
-    MeshDirectoryCache, MeshDirectoryView, MeshError, MeshId, MeshInvite, MeshMember,
+    MAX_MESH_REVOCATION_TOMBSTONES, MAX_MESH_REVOCATIONS, MAX_MESH_SNAPSHOT_BYTES,
+    MESH_CACHE_SCHEMA_V1, MESH_DELEGATION_SIGNING_DOMAIN, MESH_INVITE_SIGNING_DOMAIN,
+    MESH_REVOCATION_SIGNING_DOMAIN, MESH_SCHEMA_V1, MeshDelegation, MeshDirectoryCache,
+    MeshDirectoryCacheState, MeshDirectoryView, MeshError, MeshId, MeshInvite, MeshMember,
     MeshMergeOutcome, MeshRevocation, MeshRevocationSubject, SignedMeshInvite,
     SignedMeshRevocation, canonicalize_mesh_revocations,
 };

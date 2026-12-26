@@ -15,5 +15,6 @@ async-trait.workspace = true
 serde.workspace = true
 tensornet-core = { path = "../tensornet-core" }
 tensornet-crypto = { path = "../tensornet-crypto" }
+tensornet-store = { path = "../tensornet-store" }
 thiserror.workspace = true
 tokio.workspace = true
