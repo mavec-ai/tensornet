@@ -11,6 +11,8 @@ use tensornet_crypto::{SignedReceipt, digest_domain, verify_receipt};
 
 /// Domain separator for the audit lottery hash.
 pub const AUDIT_DOMAIN: &[u8] = b"tensornet.audit.v1";
+/// Domain separator for multi-receipt chain audit selection.
+pub const AUDIT_CHAIN_DOMAIN: &[u8] = b"tensornet.audit-chain.v1";
 /// Domain separator for deterministic demo audit seeds.
 pub const AUDIT_SEED_DOMAIN: &[u8] = b"tensornet.audit-seed.v1";
 /// Audit rates are expressed in basis points of 10_000 (100%).
@@ -185,6 +187,46 @@ impl AuditSelector {
         first.copy_from_slice(&digest.as_bytes()[..8]);
         let value = u64::from_be_bytes(first);
         // Threshold over the full u64 range: rate_bps/10_000 of 2^64.
+        let threshold = u128::from(self.rate_bps) * (1u128 << 64) / u128::from(MAX_AUDIT_RATE_BPS);
+        Ok(u128::from(value) < threshold)
+    }
+
+    /// Returns true when a multi-receipt chain is selected for audit under
+    /// `seed`.
+    ///
+    /// The hash covers `AUDIT_CHAIN_DOMAIN`, the seed, and the canonical
+    /// postcard encoding of the receipt slice, with the same threshold math as
+    /// [`Self::is_selected`]. An empty slice is rejected with
+    /// [`TrustError::EmptyChain`] before rate shortcuts apply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrustError::EmptyChain`] for an empty slice or
+    /// [`TrustError::Encode`] if the slice cannot be encoded.
+    pub fn is_selected_chain(
+        &self,
+        seed: &[u8; 32],
+        receipts: &[SignedReceipt],
+    ) -> Result<bool, TrustError> {
+        if receipts.is_empty() {
+            return Err(TrustError::EmptyChain);
+        }
+        if self.rate_bps == 0 {
+            return Ok(false);
+        }
+        if self.rate_bps == MAX_AUDIT_RATE_BPS {
+            return Ok(true);
+        }
+        let encoded =
+            codec::encode(&receipts).map_err(|err| TrustError::Encode(err.to_string()))?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(AUDIT_CHAIN_DOMAIN);
+        hasher.update(seed);
+        hasher.update(&encoded);
+        let digest = hasher.finalize();
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest.as_bytes()[..8]);
+        let value = u64::from_be_bytes(first);
         let threshold = u128::from(self.rate_bps) * (1u128 << 64) / u128::from(MAX_AUDIT_RATE_BPS);
         Ok(u128::from(value) < threshold)
     }
@@ -375,5 +417,169 @@ mod tests {
             (8..=48).contains(&selected),
             "expected roughly 25 of 256 selected, got {selected}"
         );
+    }
+
+    fn three_stage_chain() -> Vec<SignedReceipt> {
+        let id = Identity::from_seed([8u8; 32]);
+        vec![
+            receipt(&id, 0, 0, 4, [0u8; 32], [9u8; 32]),
+            receipt(&id, 1, 4, 8, [9u8; 32], [10u8; 32]),
+            receipt(&id, 2, 8, 12, [10u8; 32], [11u8; 32]),
+        ]
+    }
+
+    #[test]
+    fn audit_chain_empty_is_error() {
+        let seed = audit_seed_for(&request_id());
+        for rate in [0u16, 1_000, MAX_AUDIT_RATE_BPS] {
+            let selector = AuditSelector::new(rate).expect("selector");
+            assert!(matches!(
+                selector.is_selected_chain(&seed, &[]),
+                Err(TrustError::EmptyChain)
+            ));
+        }
+    }
+
+    #[test]
+    fn audit_chain_zero_full_and_manual_hash() {
+        let seed = audit_seed_for(&request_id());
+        let chain = three_stage_chain();
+        let never = AuditSelector::new(0).expect("0");
+        assert!(!never.is_selected_chain(&seed, &chain).expect("select"));
+        let always = AuditSelector::new(MAX_AUDIT_RATE_BPS).expect("10000");
+        assert!(always.is_selected_chain(&seed, &chain).expect("select"));
+        // Manual recomputation from the spec formula.
+        let encoded = codec::encode(&chain).expect("encode chain");
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tensornet.audit-chain.v1");
+        hasher.update(&seed);
+        hasher.update(&encoded);
+        let digest = hasher.finalize();
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest.as_bytes()[..8]);
+        let value = u64::from_be_bytes(first);
+        // Find the exact transition rate where the manual predicate flips.
+        let threshold_for =
+            |rate: u16| u128::from(rate) * (1u128 << 64) / u128::from(MAX_AUDIT_RATE_BPS);
+        let boundary = (0u16..=MAX_AUDIT_RATE_BPS)
+            .find(|&rate| u128::from(value) < threshold_for(rate))
+            .expect("some rate selects");
+        assert!(boundary >= 1);
+        for rate in [1u16, 5_000, 9_999] {
+            assert_eq!(
+                selector(rate)
+                    .is_selected_chain(&seed, &chain)
+                    .expect("select"),
+                u128::from(value) < threshold_for(rate),
+                "rate {rate}"
+            );
+        }
+        assert!(
+            !selector(boundary - 1)
+                .is_selected_chain(&seed, &chain)
+                .expect("below boundary")
+        );
+        assert!(
+            selector(boundary)
+                .is_selected_chain(&seed, &chain)
+                .expect("at boundary")
+        );
+        assert!(std::str::from_utf8(AUDIT_CHAIN_DOMAIN).is_ok());
+        assert_eq!(AUDIT_CHAIN_DOMAIN, b"tensornet.audit-chain.v1");
+    }
+
+    fn selector(rate: u16) -> AuditSelector {
+        AuditSelector::new(rate).expect("selector")
+    }
+
+    #[test]
+    fn single_receipt_selection_is_unchanged() {
+        let seed = audit_seed_for(&request_id());
+        let id = Identity::from_seed([9u8; 32]);
+        let signed = receipt(&id, 0, 0, 12, [0u8; 32], [9u8; 32]);
+        // Recompute the single-receipt hash with the original domain.
+        let encoded = codec::encode(&signed).expect("encode receipt");
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tensornet.audit.v1");
+        hasher.update(&seed);
+        hasher.update(&encoded);
+        let digest = hasher.finalize();
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest.as_bytes()[..8]);
+        let value = u64::from_be_bytes(first);
+        for rate in [0u16, 1, 1_000, 5_000, 9_999, MAX_AUDIT_RATE_BPS] {
+            let selector = selector(rate);
+            let expected = if rate == 0 {
+                false
+            } else if rate == MAX_AUDIT_RATE_BPS {
+                true
+            } else {
+                u128::from(value)
+                    < u128::from(rate) * (1u128 << 64) / u128::from(MAX_AUDIT_RATE_BPS)
+            };
+            assert_eq!(
+                selector.is_selected(&seed, &signed).expect("select"),
+                expected,
+                "rate {rate}"
+            );
+        }
+        // A one-receipt chain is hashed under the chain domain, distinct from
+        // the single-receipt domain.
+        let one = vec![signed];
+        let mut chain_flip = false;
+        for rate in 1u16..MAX_AUDIT_RATE_BPS {
+            let selector = selector(rate);
+            if selector.is_selected(&seed, &one[0]).expect("single")
+                != selector.is_selected_chain(&seed, &one).expect("chain")
+            {
+                chain_flip = true;
+                break;
+            }
+        }
+        assert!(chain_flip, "one-receipt chain domain must be distinct");
+    }
+
+    #[test]
+    fn audit_chain_tamper_and_order_sensitive() {
+        let seed = audit_seed_for(&request_id());
+        let chain = three_stage_chain();
+        let mut tampered = chain.clone();
+        tampered[1].body.accepted_tokens = 5;
+        let mut swapped = chain.clone();
+        swapped.swap(0, 2);
+        let mut tamper_flip = false;
+        let mut order_flip = false;
+        let mut domain_flip = false;
+        for rate in 1u16..MAX_AUDIT_RATE_BPS {
+            let selector = AuditSelector::new(rate).expect("rate");
+            let base = selector.is_selected_chain(&seed, &chain).expect("base");
+            assert_eq!(
+                base,
+                selector
+                    .is_selected_chain(&seed, &chain)
+                    .expect("deterministic")
+            );
+            if base
+                != selector
+                    .is_selected_chain(&seed, &tampered)
+                    .expect("tampered")
+            {
+                tamper_flip = true;
+            }
+            if base
+                != selector
+                    .is_selected_chain(&seed, &swapped)
+                    .expect("swapped")
+            {
+                order_flip = true;
+            }
+            let single = selector.is_selected(&seed, &chain[0]).expect("single");
+            if base != single {
+                domain_flip = true;
+            }
+        }
+        assert!(tamper_flip, "some rate must distinguish tampered chain");
+        assert!(order_flip, "some rate must distinguish swapped chain order");
+        assert!(domain_flip, "chain and single domains must separate");
     }
 }
