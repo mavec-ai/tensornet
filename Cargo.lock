@@ -3254,6 +3254,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensornet-store"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "rustix",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "tensornet-trust"
 version = "0.1.0"
 dependencies = [

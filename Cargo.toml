@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/tensornet-core",
+    "crates/tensornet-store",
     "crates/tensornet-crypto",
     "crates/tensornet-trust",
     "crates/tensornet-audit",
