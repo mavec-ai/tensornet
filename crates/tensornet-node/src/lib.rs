@@ -10,7 +10,7 @@
 //!    messages, output, model digest, engine digest, and token count;
 //! 6. it settles credits atomically and runs the audit lottery.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,14 +21,17 @@ use tensornet_core::{
     ReceiptBody, RequestId, validate_messages, validate_model_id,
 };
 use tensornet_crypto::{Identity, SignedReceipt, digest, messages_digest, sign_receipt};
-use tensornet_engine::shard::ShardEngine;
+use tensornet_engine::shard::{
+    REFERENCE_MAX_SEQUENCE, REFERENCE_MODEL_ID, ShardEngine, reference_model, reference_tokenize,
+};
 use tensornet_engine::{Engine, Generation};
 use tensornet_ledger::{Account, Ledger, LedgerError};
 use tensornet_net::shard::{ShardRequest, ShardResponse};
 use tensornet_net::{
     DEFAULT_MANIFEST_TTL_MS, DeltaSender, Directory, InferRequest, InferResponse,
-    MANIFEST_SCHEMA_V1, MAX_OUTPUT_BYTES, ManifestError, ManifestSource, NetError, NodeManifest,
-    NodeService, NodeTransport, STREAM_CHANNEL_CAPACITY, SignedNodeManifest, unix_ms_now,
+    MANIFEST_SCHEMA_V1, MAX_CONTEXT_TOKENS, MAX_OUTPUT_BYTES, ManifestError, ManifestSource,
+    NetError, NodeManifest, NodeService, NodeTransport, STREAM_CHANNEL_CAPACITY,
+    SignedNodeManifest, unix_ms_now,
 };
 use tensornet_sched::SchedError;
 use tensornet_trust::{AuditSelector, TrustError, audit_seed_for, verify_chain};
@@ -36,6 +39,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 pub mod local;
+pub mod ring;
 pub mod shard;
 
 /// Errors from coordinator / worker orchestration.
@@ -287,6 +291,16 @@ pub struct ChatRequest {
     pub max_tokens: u32,
 }
 
+/// Verified outcome of one stage in a whole-model or ring completion.
+#[derive(Clone, Debug)]
+pub struct StageOutcome {
+    pub node: NodeId,
+    pub layer_lo: u32,
+    pub layer_hi: u32,
+    pub cost: u64,
+    pub receipt: SignedReceipt,
+}
+
 /// Verified result of one chat completion.
 #[derive(Clone, Debug)]
 pub struct ChatOutcome {
@@ -299,22 +313,37 @@ pub struct ChatOutcome {
     pub cost: u64,
     pub receipt: SignedReceipt,
     pub audit_selected: bool,
+    /// Per-stage receipts in layer order (one whole-model stage or ring stages).
+    pub stages: Vec<StageOutcome>,
+}
+
+#[derive(Debug)]
+enum PreparedPlacement {
+    Whole {
+        ranking: Vec<NodeId>,
+    },
+    Ring {
+        candidates: Vec<(NodeId, DeviceProfile)>,
+        context_tokens: u32,
+    },
 }
 
 /// Fully validated, pre-authorized chat request ready for execution.
 ///
 /// Built by [`Coordinator::prepare_chat`] without contacting any worker. It
-/// pins the request id, verified model, ranked candidate nodes, and verified
-/// manifests so it can be executed non-streaming
-/// ([`Coordinator::chat_prepared`]) or streaming
-/// ([`Coordinator::chat_prepared_stream`]).
+/// pins the request id, verified model, placement, and verified manifests so
+/// it can be executed non-streaming ([`Coordinator::chat_prepared`]) or
+/// streaming ([`Coordinator::chat_prepared_stream`]).
+#[derive(Debug)]
 pub struct PreparedChat {
     request: ChatRequest,
     client: NodeId,
     model: ModelProfile,
-    ranking: Vec<NodeId>,
+    placement: PreparedPlacement,
     manifests: BTreeMap<NodeId, NodeManifest>,
     request_id: RequestId,
+    infer_context_tokens: u32,
+    ring_prompt_tokens: Option<u32>,
 }
 
 impl PreparedChat {
@@ -324,13 +353,21 @@ impl PreparedChat {
         &self.request_id
     }
 
+    #[cfg(test)]
+    fn whole_ranking(&self) -> &[NodeId] {
+        match &self.placement {
+            PreparedPlacement::Whole { ranking } => ranking,
+            PreparedPlacement::Ring { .. } => panic!("expected whole placement"),
+        }
+    }
+
     fn infer_request(&self) -> InferRequest {
         InferRequest {
             request_id: self.request_id.clone(),
             model: self.model.id.clone(),
             messages: self.request.messages.clone(),
             max_tokens: self.request.max_tokens,
-            context_tokens: self.request.context_tokens,
+            context_tokens: self.infer_context_tokens,
         }
     }
 }
@@ -489,22 +526,74 @@ impl Coordinator {
             });
         }
 
-        // Calls choose first so an empty ranking produces the detailed
-        // InsufficientMemory error from the scheduler.
-        let _ = tensornet_sched::choose_whole_model(&model, request.context_tokens, &candidates)?;
-        let ranking = tensornet_sched::rank_whole_model_candidates(
-            &model,
-            request.context_tokens,
-            &candidates,
-        );
+        let is_reference =
+            model.id == REFERENCE_MODEL_ID && model.digest == reference_model().digest;
+        let (placement, infer_context_tokens, ring_prompt_tokens) = if is_reference {
+            if request.context_tokens == 0 || request.context_tokens > MAX_CONTEXT_TOKENS {
+                return Err(NodeError::InvalidRequest(format!(
+                    "context_tokens must be 1..={MAX_CONTEXT_TOKENS}, got {}",
+                    request.context_tokens
+                )));
+            }
+            let prompt_tokens = reference_tokenize(&request.messages)
+                .map_err(|err| NodeError::InvalidRequest(err.to_string()))?;
+            let prompt_count = u32::try_from(prompt_tokens.len())
+                .map_err(|_| NodeError::InvalidRequest("too many prompt tokens".to_owned()))?;
+            let needed_u64 = u64::from(prompt_count) + u64::from(request.max_tokens);
+            if needed_u64 > u64::from(REFERENCE_MAX_SEQUENCE) {
+                return Err(NodeError::InvalidRequest(format!(
+                    "reference shard sequence length {needed_u64} exceeds maximum {REFERENCE_MAX_SEQUENCE}"
+                )));
+            }
+            let needed = u32::try_from(needed_u64)
+                .map_err(|_| NodeError::InvalidRequest("sequence length overflow".to_owned()))?;
+            let planning_context = request
+                .context_tokens
+                .max(needed)
+                .min(REFERENCE_MAX_SEQUENCE);
+            let ranking =
+                tensornet_sched::rank_whole_model_candidates(&model, planning_context, &candidates);
+            let placement = if ranking.is_empty() {
+                let plan = tensornet_sched::plan_ring(
+                    &model,
+                    planning_context,
+                    &candidates,
+                    &BTreeSet::new(),
+                )?;
+                debug_assert!(!plan.stages.is_empty());
+                PreparedPlacement::Ring {
+                    candidates: candidates.clone(),
+                    context_tokens: planning_context,
+                }
+            } else {
+                PreparedPlacement::Whole { ranking }
+            };
+            (placement, planning_context, Some(prompt_count))
+        } else {
+            // Preserve the existing whole-model error for non-reference models.
+            let _ =
+                tensornet_sched::choose_whole_model(&model, request.context_tokens, &candidates)?;
+            let ranking = tensornet_sched::rank_whole_model_candidates(
+                &model,
+                request.context_tokens,
+                &candidates,
+            );
+            (
+                PreparedPlacement::Whole { ranking },
+                request.context_tokens,
+                None,
+            )
+        };
 
         Ok(PreparedChat {
             request,
             client,
             model,
-            ranking,
+            placement,
             manifests,
             request_id: RequestId::new_random(),
+            infer_context_tokens,
+            ring_prompt_tokens,
         })
     }
 
@@ -521,18 +610,29 @@ impl Coordinator {
         self.chat_prepared(&prepared).await
     }
 
-    /// Executes a prepared chat non-streaming: tries ranked candidates in
-    /// order, verifies the receipt, settles credits, and runs the audit
-    /// lottery.
+    /// Executes a prepared chat non-streaming.
+    ///
+    /// Whole-model placement tries ranked candidates in order and verifies the
+    /// single signed receipt. Ring placement opens every stage, chains
+    /// prompt/token forwards, finalizes each stage into a signed receipt
+    /// chain, verifies and settles every stage atomically, and runs chain
+    /// audit selection; retryable stage failures exclude the failed (and
+    /// unclosed) nodes and replan with a fresh prompt prefill up to
+    /// `max_attempts`.
     ///
     /// # Errors
     ///
-    /// Returns [`NodeError::NoHealthyNode`] when every candidate fails, or
-    /// verification/ledger/trust errors from the first response that arrives.
+    /// Returns [`NodeError::NoHealthyNode`] when attempts are exhausted or a
+    /// replan is impossible, [`NodeError::NoPlacement`] if initial ring
+    /// planning fails, or verification/ledger/trust errors from a completed
+    /// attempt.
     pub async fn chat_prepared(&self, prepared: &PreparedChat) -> Result<ChatOutcome, NodeError> {
+        let PreparedPlacement::Whole { ranking } = &prepared.placement else {
+            return self.chat_ring_prepared(prepared, None).await;
+        };
         let mut last_error: Option<String> = None;
         let mut attempts = 0usize;
-        for node in prepared.ranking.iter().take(self.max_attempts) {
+        for node in ranking.iter().take(self.max_attempts) {
             attempts += 1;
             match self.transport.infer(*node, prepared.infer_request()).await {
                 Ok(response) => return self.finish_for(prepared, *node, response),
@@ -568,27 +668,36 @@ impl Coordinator {
         self.chat_prepared_stream(&prepared, deltas).await
     }
 
-    /// Executes a prepared chat while forwarding deltas. Receipt
-    /// verification, settlement, and audit selection happen only after the
-    /// terminal response and all forwarded deltas arrive. The forwarded
-    /// deltas must assemble to the final signed `response.output`; a mismatch
-    /// or oversized stream fails verification without settlement.
+    /// Executes a prepared chat while forwarding text deltas.
+    ///
+    /// Whole-model placement behaves as before: retries ranked candidates
+    /// before any delta, verifies the single terminal receipt, and settles.
+    /// Ring placement opens/prefills stages; delta emission starts with the
+    /// first generated token, and every shard RPC is raced against receiver
+    /// closure. Retryable stage failures before any emitted delta exclude the
+    /// failed/unclosed nodes and replan; failures after a delta end with
+    /// `NodeError::NoHealthyNode` without retry or settlement. Receipt-chain
+    /// verification, per-stage batch settlement, and chain audit selection
+    /// happen only after all stage finalize receipts arrive.
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`Self::chat_prepared`], plus
     /// `NodeError::Transport` with `"stream consumer disconnected"` when the
-    /// caller dropped its delta receiver. If a failure occurs after at least
-    /// one delta was forwarded, no other candidate is tried and no credits
-    /// move.
+    /// caller dropped its delta receiver (after cleanup, with no settlement).
+    /// Forwarded deltas must assemble to the final signed output; a mismatch
+    /// or oversized stream fails verification without settlement.
     pub async fn chat_prepared_stream(
         &self,
         prepared: &PreparedChat,
         deltas: DeltaSender,
     ) -> Result<ChatOutcome, NodeError> {
+        let PreparedPlacement::Whole { ranking } = &prepared.placement else {
+            return self.chat_ring_prepared(prepared, Some(deltas)).await;
+        };
         let mut last_error: Option<String> = None;
         let mut attempts = 0usize;
-        for node in prepared.ranking.iter().take(self.max_attempts) {
+        for node in ranking.iter().take(self.max_attempts) {
             attempts += 1;
             let (attempt_tx, mut attempt_rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
             let emitted = Arc::new(AtomicBool::new(false));
@@ -788,6 +897,13 @@ impl Coordinator {
         let audit_selected = self
             .audit
             .is_selected(&audit_seed_for(&request_id), &response.receipt)?;
+        let stage = StageOutcome {
+            node: *node,
+            layer_lo: 0,
+            layer_hi: model.layers,
+            cost,
+            receipt: response.receipt.clone(),
+        };
         Ok(ChatOutcome {
             request_id,
             node: *node,
@@ -797,6 +913,7 @@ impl Coordinator {
             cost,
             receipt: response.receipt,
             audit_selected,
+            stages: vec![stage],
         })
     }
 }
@@ -2479,7 +2596,7 @@ mod tests {
             )
             .expect("coordinator");
             let prepared = coordinator.prepare_chat(request(8)).await.expect("prepare");
-            assert_eq!(prepared.ranking, vec![identity.node_id()]);
+            assert_eq!(prepared.whole_ranking(), vec![identity.node_id()]);
             let manifest = prepared
                 .manifests
                 .get(&identity.node_id())
@@ -2649,7 +2766,7 @@ mod tests {
             .prepare_chat(request(8))
             .await
             .expect("prepare with good node");
-        assert_eq!(prepared.ranking, vec![good_identity.node_id()]);
+        assert_eq!(prepared.whole_ranking(), vec![good_identity.node_id()]);
         assert!(!prepared.manifests.contains_key(&revoked_identity.node_id()));
         assert_eq!(
             coordinator
