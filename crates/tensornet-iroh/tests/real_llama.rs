@@ -80,6 +80,8 @@ async fn real_llama_inference_over_iroh_quic() {
         max_in_flight_requests: 2,
         max_in_flight_per_peer: 1,
         abuse: AbuseConfig::default(),
+        max_concurrent_streams: 16,
+        connection_idle_timeout: Duration::from_secs(30),
     };
     let node = IrohNode::start(
         SecretKey::from_bytes(&seed),
@@ -221,6 +223,8 @@ async fn real_llama_inference_over_mesh_quic() {
         max_in_flight_requests: 2,
         max_in_flight_per_peer: 1,
         abuse: AbuseConfig::default(),
+        max_concurrent_streams: 16,
+        connection_idle_timeout: Duration::from_secs(30),
     };
     let authority = Identity::from_seed([80u8; 32]);
     let now = unix_ms_now().expect("clock");

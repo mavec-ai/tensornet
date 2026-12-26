@@ -47,10 +47,11 @@ pub use abuse::{
 pub use client::{IrohClient, MeshClientConfig};
 
 pub use endpoint::{
-    DEFAULT_CLOSE_GRACE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_DIRECTORY_TIMEOUT, DEFAULT_INFER_TIMEOUT,
-    DEFAULT_IO_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, DEFAULT_MAX_IN_FLIGHT,
-    DEFAULT_MAX_IN_FLIGHT_PER_PEER, DEFAULT_ONLINE_TIMEOUT, DEFAULT_STRAGGLER_GRACE,
-    EndpointOptions, IrohClientConfig, IrohServerConfig,
+    DEFAULT_CLOSE_GRACE, DEFAULT_CONNECT_TIMEOUT, DEFAULT_CONNECTION_IDLE_TIMEOUT,
+    DEFAULT_DIRECTORY_TIMEOUT, DEFAULT_INFER_TIMEOUT, DEFAULT_IO_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT,
+    DEFAULT_MAX_CONCURRENT_STREAMS, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_IN_FLIGHT_PER_PEER,
+    DEFAULT_ONLINE_TIMEOUT, DEFAULT_STRAGGLER_GRACE, EndpointOptions, IrohClientConfig,
+    IrohServerConfig,
 };
 pub use error::IrohError;
 pub use iroh::{EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey};
@@ -81,3 +82,15 @@ pub const ALPN_DIRECTORY_MESH: &[u8] = b"tensornet.directory.mesh.v1";
 pub const ALPN_INFERENCE_MESH: &[u8] = b"tensornet.infer.mesh.v1";
 /// ALPN for private-mesh streaming inference (auth preamble + wire v2 frames).
 pub const ALPN_INFERENCE_STREAM_MESH: &[u8] = b"tensornet.infer.stream.mesh.v1";
+/// Multiplex ALPN for directory v2 (multiple bi streams per QUIC connection).
+pub const ALPN_DIRECTORY_MUX: &[u8] = b"tensornet.directory.v2.mux";
+/// Multiplex ALPN for non-streaming inference (multiple streams per connection).
+pub const ALPN_INFERENCE_MUX: &[u8] = b"tensornet.infer.v2.mux";
+/// Multiplex ALPN for streaming inference (multiple streams per connection).
+pub const ALPN_INFERENCE_STREAM_MUX: &[u8] = b"tensornet.infer.stream.v1.mux";
+/// Multiplex ALPN for mesh directory sync (multiple streams per connection).
+pub const ALPN_DIRECTORY_MESH_MUX: &[u8] = b"tensornet.directory.mesh.v1.mux";
+/// Multiplex ALPN for mesh non-streaming inference (multiple streams per connection).
+pub const ALPN_INFERENCE_MESH_MUX: &[u8] = b"tensornet.infer.mesh.v1.mux";
+/// Multiplex ALPN for mesh streaming inference (multiple streams per connection).
+pub const ALPN_INFERENCE_STREAM_MESH_MUX: &[u8] = b"tensornet.infer.stream.mesh.v1.mux";

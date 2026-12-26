@@ -75,6 +75,8 @@ fn server_config() -> IrohServerConfig {
         max_in_flight_requests: 8,
         max_in_flight_per_peer: 2,
         abuse: AbuseConfig::default(),
+        max_concurrent_streams: 16,
+        connection_idle_timeout: Duration::from_secs(30),
     }
 }
 

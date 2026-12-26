@@ -12,7 +12,7 @@ use crate::IrohError;
 /// Default global cap on concurrent protocol connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// Default cap on concurrent protocol connections from one normalized IP.
-pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 16;
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 32;
 /// Default cap on concurrent protocol connections for one remote endpoint key.
 pub const DEFAULT_MAX_CONNECTIONS_PER_KEY: usize = 8;
 /// Default cap on concurrent in-flight inference requests from one normalized IP.
@@ -664,7 +664,7 @@ mod tests {
     fn defaults_match_documented_values() {
         let abuse = AbuseConfig::default();
         assert_eq!(abuse.max_connections, 64);
-        assert_eq!(abuse.max_connections_per_ip, 16);
+        assert_eq!(abuse.max_connections_per_ip, 32);
         assert_eq!(abuse.max_connections_per_key, 8);
         assert_eq!(abuse.max_in_flight_per_ip, 4);
         assert_eq!(abuse.max_directory_in_flight, 16);

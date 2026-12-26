@@ -1,5 +1,6 @@
 //! Server-side abuse-control and concurrency metrics.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
@@ -23,6 +24,12 @@ pub struct ServerMetricsSnapshot {
     pub connections_rejected_per_ip_total: u64,
     /// Connections rejected by the per-key connection cap.
     pub connections_rejected_per_key_total: u64,
+    /// Accepted streams currently executing handlers (gauge).
+    pub streams_active: u64,
+    /// Bidirectional streams accepted across legacy and multiplexed handlers.
+    pub streams_accepted_total: u64,
+    /// Multiplexed connections closed by the server idle timer.
+    pub connections_idle_closed_total: u64,
     /// Active directory requests holding a concurrency permit (gauge).
     pub directory_active: u64,
     /// Directory requests that passed concurrency + rate gates and started response build.
@@ -33,7 +40,8 @@ pub struct ServerMetricsSnapshot {
     pub directory_overloaded_total: u64,
     /// Active mesh-auth phases holding a concurrency permit (gauge).
     pub mesh_auth_active: u64,
-    /// Mesh handler connections past the connection cap that reached the pre-auth gate.
+    /// Mesh auth attempts past connection admission (legacy: once per connection
+    /// before accepting a stream; mux: once per stream before reading auth).
     pub mesh_auth_attempts_total: u64,
     /// Mesh-auth phases rejected by token buckets (including table-full).
     pub mesh_auth_rate_limited_total: u64,
@@ -45,7 +53,8 @@ pub struct ServerMetricsSnapshot {
     pub inference_active: u64,
     /// Inference requests that passed all gates and started service execution.
     pub inference_started_total: u64,
-    /// Started inference requests whose terminal frame was written and finished.
+    /// Started inference requests whose terminal frame (response, delivered error,
+    /// or delivered timeout error) was written and finished.
     pub inference_responses_total: u64,
     /// Inference requests rejected by token buckets (including table-full).
     pub inference_rate_limited_total: u64,
@@ -53,11 +62,13 @@ pub struct ServerMetricsSnapshot {
     pub inference_abort_budget_rejected_total: u64,
     /// Inference requests rejected by inference concurrency caps.
     pub inference_overloaded_total: u64,
-    /// Started inference requests cancelled because the client connection closed.
+    /// Started inference requests cancelled because the client connection closed or
+    /// stopped the stream, including mux stream tasks aborted/panicked before settlement.
     pub inference_aborted_by_client_total: u64,
     /// Started inference requests whose request timeout elapsed.
     pub inference_timed_out_total: u64,
-    /// Started inference requests with stream-writer or terminal write/finish failure.
+    /// Started inference requests with stream-writer or terminal write/finish failure,
+    /// writer task failure/panic, or an unsettled timeout guard.
     pub inference_write_failed_total: u64,
 }
 
@@ -75,6 +86,9 @@ pub(crate) struct ServerMetrics {
     pub(crate) connections_rejected_global_total: AtomicU64,
     pub(crate) connections_rejected_per_ip_total: AtomicU64,
     pub(crate) connections_rejected_per_key_total: AtomicU64,
+    pub(crate) streams_active: AtomicU64,
+    pub(crate) streams_accepted_total: AtomicU64,
+    pub(crate) connections_idle_closed_total: AtomicU64,
     pub(crate) directory_started_total: AtomicU64,
     pub(crate) directory_rate_limited_total: AtomicU64,
     pub(crate) directory_overloaded_total: AtomicU64,
@@ -97,6 +111,14 @@ impl ServerMetrics {
         Self::default()
     }
 
+    pub(crate) fn begin_stream(self: &Arc<Self>) -> StreamActivityGuard {
+        self.streams_accepted_total.fetch_add(1, Ordering::Relaxed);
+        self.streams_active.fetch_add(1, Ordering::Relaxed);
+        StreamActivityGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+
     pub(crate) fn snapshot(&self, active: ActiveGauges) -> ServerMetricsSnapshot {
         ServerMetricsSnapshot {
             connections_active: to_u64(active.connections),
@@ -109,6 +131,11 @@ impl ServerMetrics {
                 .load(Ordering::Relaxed),
             connections_rejected_per_key_total: self
                 .connections_rejected_per_key_total
+                .load(Ordering::Relaxed),
+            streams_active: self.streams_active.load(Ordering::Relaxed),
+            streams_accepted_total: self.streams_accepted_total.load(Ordering::Relaxed),
+            connections_idle_closed_total: self
+                .connections_idle_closed_total
                 .load(Ordering::Relaxed),
             directory_active: to_u64(active.directory),
             directory_started_total: self.directory_started_total.load(Ordering::Relaxed),
@@ -133,6 +160,19 @@ impl ServerMetrics {
             inference_timed_out_total: self.inference_timed_out_total.load(Ordering::Relaxed),
             inference_write_failed_total: self.inference_write_failed_total.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// RAII stream-activity gauge; increments accepted+active on creation, decrements
+/// active on drop (including task abort/panic).
+#[derive(Debug)]
+pub(crate) struct StreamActivityGuard {
+    metrics: Arc<ServerMetrics>,
+}
+
+impl Drop for StreamActivityGuard {
+    fn drop(&mut self) {
+        self.metrics.streams_active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -165,6 +205,9 @@ mod tests {
             "connections_rejected_global_total",
             "connections_rejected_per_ip_total",
             "connections_rejected_per_key_total",
+            "streams_active",
+            "streams_accepted_total",
+            "connections_idle_closed_total",
             "directory_active",
             "directory_started_total",
             "directory_rate_limited_total",
@@ -190,7 +233,23 @@ mod tests {
                 "{field}"
             );
         }
-        assert_eq!(object.len(), 23);
+        assert_eq!(object.len(), 26);
+    }
+
+    #[test]
+    fn stream_activity_guard_tracks_accepted_and_active() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let first = metrics.begin_stream();
+        let second = metrics.begin_stream();
+        let snapshot = metrics.snapshot(ActiveGauges::default());
+        assert_eq!(snapshot.streams_accepted_total, 2);
+        assert_eq!(snapshot.streams_active, 2);
+        drop(first);
+        assert_eq!(metrics.snapshot(ActiveGauges::default()).streams_active, 1);
+        drop(second);
+        let snapshot = metrics.snapshot(ActiveGauges::default());
+        assert_eq!(snapshot.streams_active, 0);
+        assert_eq!(snapshot.streams_accepted_total, 2);
     }
 
     #[test]
@@ -225,5 +284,8 @@ mod tests {
         assert_eq!(snapshot.inference_timed_out_total, 1);
         assert_eq!(snapshot.inference_write_failed_total, 1);
         assert_eq!(snapshot.connections_rejected_global_total, 0);
+        assert_eq!(snapshot.streams_active, 0);
+        assert_eq!(snapshot.connections_idle_closed_total, 0);
+        assert_eq!(snapshot.streams_accepted_total, 0);
     }
 }

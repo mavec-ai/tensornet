@@ -3,22 +3,33 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use iroh::endpoint::presets;
+use iroh::endpoint::{QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
 
 use crate::abuse::AbuseConfig;
-use crate::{ALPN_DIRECTORY, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_STREAM, IrohError};
+use crate::{
+    ALPN_DIRECTORY, ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_MESH_MUX, ALPN_DIRECTORY_MUX,
+    ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH, ALPN_INFERENCE_MESH_MUX,
+    ALPN_INFERENCE_MUX, ALPN_INFERENCE_STREAM, ALPN_INFERENCE_STREAM_MESH,
+    ALPN_INFERENCE_STREAM_MESH_MUX, ALPN_INFERENCE_STREAM_MUX, IrohError,
+};
 
 pub(crate) const PUBLIC_ALPNS: &[&[u8]] = &[
+    ALPN_INFERENCE_MUX,
+    ALPN_INFERENCE_STREAM_MUX,
+    ALPN_DIRECTORY_MUX,
     ALPN_INFERENCE,
     ALPN_INFERENCE_STREAM,
     ALPN_DIRECTORY,
     ALPN_DIRECTORY_V2,
 ];
 pub(crate) const MESH_ALPNS: &[&[u8]] = &[
-    crate::ALPN_DIRECTORY_MESH,
-    crate::ALPN_INFERENCE_MESH,
-    crate::ALPN_INFERENCE_STREAM_MESH,
+    ALPN_DIRECTORY_MESH_MUX,
+    ALPN_INFERENCE_MESH_MUX,
+    ALPN_INFERENCE_STREAM_MESH_MUX,
+    ALPN_DIRECTORY_MESH,
+    ALPN_INFERENCE_MESH,
+    ALPN_INFERENCE_STREAM_MESH,
 ];
 
 /// Default timeout for a single QUIC connect attempt.
@@ -40,6 +51,10 @@ pub const DEFAULT_STRAGGLER_GRACE: Duration = Duration::from_millis(1_500);
 pub const DEFAULT_DIRECTORY_TIMEOUT: Duration = Duration::from_secs(6);
 /// Default global cap on concurrent in-flight inference requests.
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 8;
+/// Default maximum concurrent bidirectional streams accepted on one mux connection.
+pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 16;
+/// Default idle duration after which a mux connection with no active streams is closed.
+pub const DEFAULT_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default per-peer cap on concurrent in-flight inference requests.
 pub const DEFAULT_MAX_IN_FLIGHT_PER_PEER: usize = 2;
 
@@ -112,6 +127,13 @@ pub struct IrohServerConfig {
     /// Abuse controls: connection caps, per-IP/per-key token buckets, directory
     /// and mesh-auth concurrency caps, and the inference abort budget.
     pub abuse: AbuseConfig,
+    /// Maximum concurrent bidirectional streams accepted on one multiplexed
+    /// connection (`1..=1024`); also advertised as the server QUIC bidi stream
+    /// limit for the connection.
+    pub max_concurrent_streams: usize,
+    /// Idle duration after which a multiplexed connection with no active stream
+    /// tasks is closed by the server.
+    pub connection_idle_timeout: Duration,
 }
 
 impl Default for IrohServerConfig {
@@ -124,6 +146,8 @@ impl Default for IrohServerConfig {
             max_in_flight_requests: DEFAULT_MAX_IN_FLIGHT,
             max_in_flight_per_peer: DEFAULT_MAX_IN_FLIGHT_PER_PEER,
             abuse: AbuseConfig::default(),
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+            connection_idle_timeout: DEFAULT_CONNECTION_IDLE_TIMEOUT,
         }
     }
 }
@@ -140,6 +164,16 @@ impl IrohServerConfig {
         if self.max_in_flight_requests == 0 || self.max_in_flight_per_peer == 0 {
             return Err(IrohError::Config(
                 "max_in_flight_requests and max_in_flight_per_peer must be at least 1".to_owned(),
+            ));
+        }
+        if self.max_concurrent_streams == 0 || self.max_concurrent_streams > 1024 {
+            return Err(IrohError::Config(
+                "max_concurrent_streams must be 1..=1024".to_owned(),
+            ));
+        }
+        if self.connection_idle_timeout.is_zero() {
+            return Err(IrohError::Config(
+                "connection_idle_timeout must be positive".to_owned(),
             ));
         }
         self.abuse.validate()?;
@@ -195,6 +229,22 @@ impl IrohClientConfig {
     }
 }
 
+pub(crate) fn server_transport_config(
+    max_concurrent_streams: usize,
+) -> Result<QuicTransportConfig, IrohError> {
+    let streams = u32::try_from(max_concurrent_streams)
+        .map_err(|_| IrohError::Config("max_concurrent_streams must be 1..=1024".to_owned()))?;
+    if streams == 0 || streams > 1024 {
+        return Err(IrohError::Config(
+            "max_concurrent_streams must be 1..=1024".to_owned(),
+        ));
+    }
+    Ok(QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(streams))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .build())
+}
+
 pub(crate) async fn bind_endpoint(
     secret_key: SecretKey,
     options: &EndpointOptions,
@@ -207,6 +257,15 @@ pub(crate) async fn bind_endpoint_with_alpns(
     options: &EndpointOptions,
     alpns: &[&[u8]],
 ) -> Result<Endpoint, IrohError> {
+    bind_endpoint_with_alpns_and_transport(secret_key, options, alpns, None).await
+}
+
+pub(crate) async fn bind_endpoint_with_alpns_and_transport(
+    secret_key: SecretKey,
+    options: &EndpointOptions,
+    alpns: &[&[u8]],
+    transport_config: Option<QuicTransportConfig>,
+) -> Result<Endpoint, IrohError> {
     options.validate()?;
     let builder = if options.use_n0_discovery {
         Endpoint::builder(presets::N0)
@@ -217,6 +276,9 @@ pub(crate) async fn bind_endpoint_with_alpns(
         .secret_key(secret_key)
         .alpns(alpns.iter().map(|alpn| alpn.to_vec()).collect())
         .relay_mode(options.relay_mode.clone());
+    if let Some(transport_config) = transport_config {
+        builder = builder.transport_config(transport_config);
+    }
     if let Some(bind_addr) = options.bind_addr {
         builder = builder
             .clear_ip_transports()
@@ -288,6 +350,34 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(bad_online.validate(), Err(IrohError::Config(_))));
+        let bad_streams = IrohServerConfig {
+            max_concurrent_streams: 0,
+            ..Default::default()
+        };
+        assert!(matches!(bad_streams.validate(), Err(IrohError::Config(_))));
+        let bad_streams_hi = IrohServerConfig {
+            max_concurrent_streams: 1025,
+            ..Default::default()
+        };
+        assert!(matches!(
+            bad_streams_hi.validate(),
+            Err(IrohError::Config(_))
+        ));
+        let bad_idle = IrohServerConfig {
+            connection_idle_timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        assert!(matches!(bad_idle.validate(), Err(IrohError::Config(_))));
+        let defaults = IrohServerConfig::default();
+        assert_eq!(defaults.max_concurrent_streams, 16);
+        assert_eq!(defaults.connection_idle_timeout, Duration::from_secs(30));
+        // Behavior of the server transport caps (bidi backpressure and zero
+        // remote-initiated uni streams) is exercised over real QUIC in
+        // tests/multiplex.rs; here we cover builder validation only.
+        assert!(server_transport_config(1).is_ok());
+        assert!(server_transport_config(16).is_ok());
+        assert!(server_transport_config(0).is_err());
+        assert!(server_transport_config(1025).is_err());
     }
 
     #[tokio::test]

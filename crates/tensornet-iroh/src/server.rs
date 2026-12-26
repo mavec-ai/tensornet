@@ -1,10 +1,11 @@
 //! iroh server node: serves signed node manifests and inference over QUIC.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use iroh::endpoint::{Connection, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use tensornet_core::{NodeId, RequestId};
@@ -17,6 +18,7 @@ use tensornet_net::{
     write_frame,
 };
 use tokio::sync::{Notify, mpsc};
+use tokio::task::{JoinError, JoinSet};
 
 use crate::abuse::{
     AbortBudget, AbortReservation, ConnectionDenial, ConnectionLimiter, ConnectionPermit,
@@ -27,22 +29,30 @@ use crate::directory::{
     encode_directory_v2_frame, pack_directory_view, read_directory_frame, read_directory_v2_frame,
     write_directory_frame, write_directory_v2_frame,
 };
-use crate::endpoint::{IrohServerConfig, MESH_ALPNS, bind_endpoint, bind_endpoint_with_alpns};
+use crate::endpoint::{
+    IrohServerConfig, MESH_ALPNS, PUBLIC_ALPNS, bind_endpoint_with_alpns_and_transport,
+    server_transport_config,
+};
 use crate::limiter::{Limiter, Permit};
 use crate::mesh::{
     MeshAuth, MeshCacheHandle, MeshDirectoryMessage, MeshSyncRequest, encode_mesh_directory_frame,
     pack_mesh_view, read_mesh_auth_frame, read_mesh_directory_frame, write_mesh_directory_frame,
 };
-use crate::metrics::{ActiveGauges, ServerMetrics, ServerMetricsSnapshot, bump};
+use crate::metrics::{
+    ActiveGauges, ServerMetrics, ServerMetricsSnapshot, StreamActivityGuard, bump,
+};
 use crate::{
-    ALPN_DIRECTORY, ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH,
-    ALPN_INFERENCE_STREAM, ALPN_INFERENCE_STREAM_MESH, IrohError,
+    ALPN_DIRECTORY, ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_MESH_MUX, ALPN_DIRECTORY_MUX,
+    ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH, ALPN_INFERENCE_MESH_MUX,
+    ALPN_INFERENCE_MUX, ALPN_INFERENCE_STREAM, ALPN_INFERENCE_STREAM_MESH,
+    ALPN_INFERENCE_STREAM_MESH_MUX, ALPN_INFERENCE_STREAM_MUX, IrohError,
 };
 
 const APP_CLOSE_PROTOCOL_ERROR: u32 = 1;
 const APP_CLOSE_IO_TIMEOUT: u32 = 2;
 const APP_CLOSE_OVERLOADED: u32 = 3;
 const APP_CLOSE_RATE_LIMITED: u32 = 4;
+const APP_CLOSE_INTERNAL: u32 = 5;
 const MESH_ADMISSION_DENIED: &str = "mesh admission denied";
 const MESH_MEMBERSHIP_INVALID: &str = "mesh membership is revoked or expired";
 const DIRECTORY_RATE_LIMITED: &str = "directory rate limit exceeded";
@@ -50,6 +60,11 @@ const DIRECTORY_OVERLOADED: &str = "too many in-flight directory requests";
 const INFERENCE_RATE_LIMITED: &str = "inference rate limit exceeded";
 const ABORT_BUDGET_EXHAUSTED: &str = "inference abort budget exhausted";
 const INFERENCE_OVERLOADED: &str = "too many in-flight requests";
+const MESH_AUTH_OVERLOADED: &str = "too many in-flight mesh auth requests";
+const MESH_AUTH_RATE_LIMITED: &str = "mesh auth rate limit exceeded";
+/// Consecutive malformed/reset/read-failed mux streams after which the
+/// connection is closed with `APP_CLOSE_PROTOCOL_ERROR`.
+const MAX_MUX_MALFORMED_STREAMS: usize = 8;
 
 /// Configuration for a private-mesh server node.
 #[derive(Clone, Debug)]
@@ -180,6 +195,302 @@ fn connection_ip(connection: &Connection) -> Option<IpAddr> {
 
 fn overload_error(message: &'static str) -> RemoteError {
     RemoteError::new(None, RemoteErrorCode::Overloaded, message)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MuxProtocol {
+    DirectoryV2,
+    DirectoryMesh,
+    Infer,
+    InferStream,
+}
+
+enum MuxAuthGate {
+    Proceed(Option<Permit>),
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalWrite {
+    Written,
+    Stopped,
+    Failed,
+}
+
+enum WriterOutcome {
+    Send(SendStream),
+    Stopped,
+    Failed,
+    ConnectionClosed,
+}
+
+enum WriterPoll {
+    ConnectionClosed,
+    Stopped,
+    Delta(Option<String>),
+}
+
+enum MuxStreamRace {
+    ClientClosed,
+    ClientStopped,
+    WriterFailed,
+    TimedOut,
+    ServiceDone(Box<Result<InferResponse, NetError>>),
+}
+
+/// Panic-notify guard for the spawned streaming writer task: if the writer
+/// unwinds before disarming, wake the stream handler so it can classify the
+/// stream as a write failure instead of waiting for the request timeout.
+struct WriterPanicGuard {
+    notify: Arc<Notify>,
+    armed: bool,
+}
+
+impl WriterPanicGuard {
+    fn new(notify: Arc<Notify>) -> Self {
+        Self {
+            notify,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WriterPanicGuard {
+    fn drop(&mut self) {
+        if self.armed && std::thread::panicking() {
+            self.notify.notify_one();
+        }
+    }
+}
+
+/// Aborts a spawned task if the owning handler future is dropped (for example
+/// when the connection loop shuts down straggler stream tasks).
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// RAII guard that resets a server send stream on drop unless disarmed.
+///
+/// Used around writers and terminal/directory writes so a panicking or aborted
+/// stream task never falls back to `SendStream` drop (graceful `finish()`) and
+/// instead explicitly resets the stream to reclaim buffered data and QUIC flow
+/// control credit. Callers disarm after a helper that itself finished or reset
+/// the stream.
+struct SendResetGuard {
+    send: Option<SendStream>,
+}
+
+impl SendResetGuard {
+    fn new(send: SendStream) -> Self {
+        Self { send: Some(send) }
+    }
+
+    fn stream(&mut self) -> &mut SendStream {
+        self.send.as_mut().expect("send stream present")
+    }
+
+    fn into_inner(mut self) -> SendStream {
+        self.send.take().expect("send stream present")
+    }
+
+    fn disarm(&mut self) {
+        self.send = None;
+    }
+}
+
+impl Drop for SendResetGuard {
+    fn drop(&mut self) {
+        if let Some(send) = self.send.as_mut() {
+            let _ = send.reset(0u32.into());
+        }
+    }
+}
+
+/// Exactly-once accounting guard for one started mux inference request.
+///
+/// Explicit settle methods classify a completed stream; dropping an unsettled
+/// guard (task abort, panic, connection-loop shutdown) marks the abort-budget
+/// reservation unpaid and classifies the request as client-aborted (or a write
+/// failure when a request timeout was already latched), so the quiescent
+/// partition invariant holds even when a stream task is aborted.
+struct InferenceAccounting {
+    metrics: Arc<ServerMetrics>,
+    reservation: AbortReservation,
+    settled: bool,
+    timed_out: bool,
+}
+
+impl InferenceAccounting {
+    fn new(reservation: AbortReservation, metrics: Arc<ServerMetrics>) -> Self {
+        Self {
+            metrics,
+            reservation,
+            settled: false,
+            timed_out: false,
+        }
+    }
+
+    /// Latch a request timeout: consume abort budget and count the timeout once.
+    fn mark_timeout(&mut self) {
+        if !self.settled && !self.timed_out {
+            self.timed_out = true;
+            self.reservation.mark_unpaid();
+            bump(&self.metrics.inference_timed_out_total);
+        }
+    }
+
+    fn settle_response(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            bump(&self.metrics.inference_responses_total);
+        }
+    }
+
+    fn settle_client_aborted(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            self.reservation.mark_unpaid();
+            bump(&self.metrics.inference_aborted_by_client_total);
+        }
+    }
+
+    fn settle_writer_failed(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            self.reservation.mark_unpaid();
+            bump(&self.metrics.inference_write_failed_total);
+        }
+    }
+
+    fn settle_write_failed(&mut self) {
+        self.settle_writer_failed();
+    }
+}
+
+impl Drop for InferenceAccounting {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            self.reservation.mark_unpaid();
+            if self.timed_out {
+                bump(&self.metrics.inference_write_failed_total);
+            } else {
+                bump(&self.metrics.inference_aborted_by_client_total);
+            }
+        }
+    }
+}
+
+async fn write_mux_terminal(
+    send: &mut SendStream,
+    frame: &WireFrame,
+    io_timeout: Duration,
+) -> TerminalWrite {
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let result = tokio::select! {
+        biased;
+        _ = &mut stopped => None,
+        result = tokio::time::timeout(io_timeout, async {
+            write_frame(&mut *send, frame).await.is_ok() && send.finish().is_ok()
+        }) => Some(matches!(result, Ok(true))),
+    };
+    finish_mux_write(send, result)
+}
+
+async fn write_mux_directory_v2(
+    send: &mut SendStream,
+    message: &DirectoryMessageV2,
+    io_timeout: Duration,
+) -> TerminalWrite {
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let result = tokio::select! {
+        biased;
+        _ = &mut stopped => None,
+        result = tokio::time::timeout(io_timeout, async {
+            write_directory_v2_frame(&mut *send, message).await.is_ok() && send.finish().is_ok()
+        }) => Some(matches!(result, Ok(true))),
+    };
+    finish_mux_write(send, result)
+}
+
+async fn write_mux_mesh_directory(
+    send: &mut SendStream,
+    message: &MeshDirectoryMessage,
+    io_timeout: Duration,
+) -> TerminalWrite {
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let result = tokio::select! {
+        biased;
+        _ = &mut stopped => None,
+        result = tokio::time::timeout(io_timeout, async {
+            write_mesh_directory_frame(&mut *send, message).await.is_ok() && send.finish().is_ok()
+        }) => Some(matches!(result, Ok(true))),
+    };
+    finish_mux_write(send, result)
+}
+
+fn finish_mux_write(send: &mut SendStream, result: Option<bool>) -> TerminalWrite {
+    match result {
+        Some(true) => TerminalWrite::Written,
+        Some(false) => {
+            let _ = send.reset(0u32.into());
+            TerminalWrite::Failed
+        }
+        None => {
+            let _ = send.reset(0u32.into());
+            TerminalWrite::Stopped
+        }
+    }
+}
+
+async fn write_mux_directory_v2_guarded(
+    send: SendStream,
+    message: &DirectoryMessageV2,
+    io_timeout: Duration,
+) -> TerminalWrite {
+    let mut guard = SendResetGuard::new(send);
+    let outcome = write_mux_directory_v2(guard.stream(), message, io_timeout).await;
+    guard.disarm();
+    outcome
+}
+
+async fn write_mux_mesh_directory_guarded(
+    send: SendStream,
+    message: &MeshDirectoryMessage,
+    io_timeout: Duration,
+) -> TerminalWrite {
+    let mut guard = SendResetGuard::new(send);
+    let outcome = write_mux_mesh_directory(guard.stream(), message, io_timeout).await;
+    guard.disarm();
+    outcome
+}
+
+fn abort_mux_stream(send: &mut SendStream, recv: &mut RecvStream) {
+    let _ = send.reset(0u32.into());
+    let _ = recv.stop(0u32.into());
+}
+
+fn reset_mux_malformed(malformed: &AtomicUsize) {
+    malformed.store(0, Ordering::Relaxed);
 }
 
 struct NodeState {
@@ -846,6 +1157,7 @@ impl NodeState {
                     return;
                 }
             };
+        let _stream_guard = self.abuse.metrics.begin_stream();
         let message = match tokio::time::timeout(
             self.config.io_timeout,
             read_mesh_directory_frame(&mut recv),
@@ -941,6 +1253,7 @@ impl NodeState {
                     return;
                 }
             };
+        let _stream_guard = self.abuse.metrics.begin_stream();
         let mesh_auth = if self.mesh.is_some() {
             match tokio::time::timeout(self.config.io_timeout, read_mesh_auth_frame(&mut recv))
                 .await
@@ -1094,6 +1407,7 @@ impl NodeState {
                     return;
                 }
             };
+        let _stream_guard = self.abuse.metrics.begin_stream();
         let mesh_auth = if self.mesh.is_some() {
             match tokio::time::timeout(self.config.io_timeout, read_mesh_auth_frame(&mut recv))
                 .await
@@ -1296,6 +1610,856 @@ impl NodeState {
         }
     }
 
+    async fn send_mux_mesh_auth_denial(
+        &self,
+        kind: MuxProtocol,
+        message: &'static str,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+    ) {
+        match kind {
+            MuxProtocol::DirectoryMesh => {
+                let response = MeshDirectoryMessage::Error(overload_error(message));
+                let _ = write_mux_mesh_directory(send, &response, self.config.io_timeout).await;
+            }
+            MuxProtocol::Infer | MuxProtocol::InferStream => {
+                let frame = WireFrame::new(WireBody::Error(overload_error(message)));
+                let _ = write_mux_terminal(send, &frame, self.config.io_timeout).await;
+            }
+            MuxProtocol::DirectoryV2 => {}
+        }
+        let _ = recv.stop(0u32.into());
+    }
+
+    async fn mux_mesh_auth_gate(
+        &self,
+        kind: MuxProtocol,
+        remote_node: NodeId,
+        client_ip: Option<IpAddr>,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+    ) -> MuxAuthGate {
+        if self.mesh.is_none() {
+            return MuxAuthGate::Proceed(None);
+        }
+        bump(&self.abuse.metrics.mesh_auth_attempts_total);
+        let permit = match self
+            .abuse
+            .mesh_auth_limiter
+            .try_acquire(remote_node, client_ip)
+        {
+            Some(permit) => permit,
+            None => {
+                bump(&self.abuse.metrics.mesh_auth_overloaded_total);
+                self.send_mux_mesh_auth_denial(kind, MESH_AUTH_OVERLOADED, send, recv)
+                    .await;
+                return MuxAuthGate::Denied;
+            }
+        };
+        if self
+            .abuse
+            .mesh_auth_rate
+            .try_acquire(client_ip, remote_node, Instant::now())
+            .is_err()
+        {
+            drop(permit);
+            bump(&self.abuse.metrics.mesh_auth_rate_limited_total);
+            self.send_mux_mesh_auth_denial(kind, MESH_AUTH_RATE_LIMITED, send, recv)
+                .await;
+            return MuxAuthGate::Denied;
+        }
+        MuxAuthGate::Proceed(Some(permit))
+    }
+
+    fn mux_stream_read_failed(
+        &self,
+        connection: &Connection,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+        malformed: &AtomicUsize,
+    ) {
+        abort_mux_stream(send, recv);
+        let count = malformed.fetch_add(1, Ordering::Relaxed) + 1;
+        if count >= MAX_MUX_MALFORMED_STREAMS && connection.close_reason().is_none() {
+            connection.close(APP_CLOSE_PROTOCOL_ERROR.into(), b"protocol error");
+        }
+    }
+
+    fn close_mux_internal(&self, connection: &Connection) {
+        if connection.close_reason().is_none() {
+            connection.close(APP_CLOSE_INTERNAL.into(), b"internal error");
+        }
+    }
+
+    fn mux_task_panicked(result: &Result<(), JoinError>) -> bool {
+        matches!(result, Err(err) if err.is_panic())
+    }
+
+    async fn serve_mux_connection(self: &Arc<Self>, connection: Connection, kind: MuxProtocol) {
+        let remote_node = remote_node_id(&connection);
+        let client_ip = connection_ip(&connection);
+        let Some(_connection_permit) = self.admit_connection(&connection, remote_node, client_ip)
+        else {
+            return;
+        };
+        let malformed = Arc::new(AtomicUsize::new(0));
+        let mut tasks: JoinSet<()> = JoinSet::new();
+        let mut idle = false;
+        loop {
+            let mut panicked = false;
+            while let Some(result) = tasks.try_join_next() {
+                if Self::mux_task_panicked(&result) {
+                    panicked = true;
+                }
+            }
+            if panicked {
+                self.close_mux_internal(&connection);
+                break;
+            }
+            if tasks.len() >= self.config.max_concurrent_streams {
+                tokio::select! {
+                    biased;
+                    _ = connection.closed() => break,
+                    result = tasks.join_next() => match result {
+                        Some(result) => {
+                            if Self::mux_task_panicked(&result) {
+                                self.close_mux_internal(&connection);
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                }
+                continue;
+            }
+            if tasks.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = connection.closed() => break,
+                    accepted = connection.accept_bi() => match accepted {
+                        Ok((send, recv)) => {
+                            let stream_ip = connection_ip(&connection);
+                            self.spawn_mux_stream(
+                                &connection,
+                                remote_node,
+                                stream_ip,
+                                kind,
+                                send,
+                                recv,
+                                Arc::clone(&malformed),
+                                &mut tasks,
+                            );
+                        }
+                        Err(_) => break,
+                    },
+                    () = tokio::time::sleep(self.config.connection_idle_timeout) => {
+                        idle = true;
+                        break;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = connection.closed() => break,
+                    accepted = connection.accept_bi() => match accepted {
+                        Ok((send, recv)) => {
+                            let stream_ip = connection_ip(&connection);
+                            self.spawn_mux_stream(
+                                &connection,
+                                remote_node,
+                                stream_ip,
+                                kind,
+                                send,
+                                recv,
+                                Arc::clone(&malformed),
+                                &mut tasks,
+                            );
+                        }
+                        Err(_) => break,
+                    },
+                    result = tasks.join_next() => match result {
+                        Some(result) => {
+                            if Self::mux_task_panicked(&result) {
+                                self.close_mux_internal(&connection);
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                }
+            }
+        }
+        if idle {
+            if connection.close_reason().is_none() {
+                connection.close(0u32.into(), b"idle");
+                bump(&self.abuse.metrics.connections_idle_closed_total);
+            }
+            return;
+        }
+        let grace_deadline = tokio::time::Instant::now() + self.config.close_grace;
+        let mut drain_panicked = false;
+        loop {
+            match tokio::time::timeout_at(grace_deadline, tasks.join_next()).await {
+                Ok(Some(result)) => {
+                    if Self::mux_task_panicked(&result) {
+                        drain_panicked = true;
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        if drain_panicked {
+            self.close_mux_internal(&connection);
+        }
+        if !tasks.is_empty() {
+            tasks.shutdown().await;
+        }
+        if connection.close_reason().is_none() {
+            connection.close(0u32.into(), b"done");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_mux_stream(
+        self: &Arc<Self>,
+        connection: &Connection,
+        remote_node: NodeId,
+        client_ip: Option<IpAddr>,
+        kind: MuxProtocol,
+        send: SendStream,
+        recv: RecvStream,
+        malformed: Arc<AtomicUsize>,
+        tasks: &mut JoinSet<()>,
+    ) {
+        let stream_guard = self.abuse.metrics.begin_stream();
+        let state = Arc::clone(self);
+        let connection = connection.clone();
+        tasks.spawn(async move {
+            state
+                .handle_mux_stream(
+                    connection,
+                    remote_node,
+                    client_ip,
+                    kind,
+                    send,
+                    recv,
+                    malformed,
+                    stream_guard,
+                )
+                .await;
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_mux_stream(
+        &self,
+        connection: Connection,
+        remote_node: NodeId,
+        client_ip: Option<IpAddr>,
+        kind: MuxProtocol,
+        send: SendStream,
+        recv: RecvStream,
+        malformed: Arc<AtomicUsize>,
+        _stream_guard: StreamActivityGuard,
+    ) {
+        match kind {
+            MuxProtocol::DirectoryV2 => {
+                self.handle_mux_directory_v2(connection, send, recv, &malformed)
+                    .await;
+            }
+            MuxProtocol::DirectoryMesh => {
+                self.handle_mux_directory_mesh(
+                    connection,
+                    remote_node,
+                    client_ip,
+                    send,
+                    recv,
+                    &malformed,
+                )
+                .await;
+            }
+            MuxProtocol::Infer => {
+                self.handle_mux_infer(connection, remote_node, client_ip, send, recv, &malformed)
+                    .await;
+            }
+            MuxProtocol::InferStream => {
+                self.handle_mux_infer_stream(
+                    connection,
+                    remote_node,
+                    client_ip,
+                    send,
+                    recv,
+                    &malformed,
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn handle_mux_directory_v2(
+        &self,
+        connection: Connection,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        malformed: &AtomicUsize,
+    ) {
+        let client_ip = connection_ip(&connection);
+        let remote_node = remote_node_id(&connection);
+        let message =
+            match tokio::time::timeout(self.config.io_timeout, read_directory_v2_frame(&mut recv))
+                .await
+            {
+                Ok(Ok(Some(message))) => {
+                    reset_mux_malformed(malformed);
+                    message
+                }
+                _ => {
+                    self.mux_stream_read_failed(&connection, &mut send, &mut recv, malformed);
+                    return;
+                }
+            };
+        let response = match message {
+            DirectoryMessageV2::SyncRequest(offers) => {
+                match self.begin_directory(client_ip, remote_node) {
+                    Ok(permit) => {
+                        let response = self.directory_v2_response(offers).await;
+                        drop(permit);
+                        response
+                    }
+                    Err(message) => DirectoryMessageV2::Error(overload_error(message)),
+                }
+            }
+            _ => DirectoryMessageV2::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::InvalidRequest,
+                "expected a directory sync request",
+            )),
+        };
+        let _ = write_mux_directory_v2_guarded(send, &response, self.config.io_timeout).await;
+    }
+
+    async fn handle_mux_directory_mesh(
+        &self,
+        connection: Connection,
+        remote_node: NodeId,
+        client_ip: Option<IpAddr>,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        malformed: &AtomicUsize,
+    ) {
+        let mesh_auth_permit = match self
+            .mux_mesh_auth_gate(
+                MuxProtocol::DirectoryMesh,
+                remote_node,
+                client_ip,
+                &mut send,
+                &mut recv,
+            )
+            .await
+        {
+            MuxAuthGate::Proceed(permit) => permit,
+            MuxAuthGate::Denied => return,
+        };
+        let message = match tokio::time::timeout(
+            self.config.io_timeout,
+            read_mesh_directory_frame(&mut recv),
+        )
+        .await
+        {
+            Ok(Ok(Some(message))) => {
+                reset_mux_malformed(malformed);
+                message
+            }
+            _ => {
+                drop(mesh_auth_permit);
+                self.mux_stream_read_failed(&connection, &mut send, &mut recv, malformed);
+                return;
+            }
+        };
+        let response = match message {
+            MeshDirectoryMessage::SyncRequest(request) => {
+                match self.mesh_directory_admission(remote_node, &request) {
+                    Ok(invitee) => {
+                        drop(mesh_auth_permit);
+                        match self.begin_directory(client_ip, invitee) {
+                            Ok(permit) => {
+                                let response = self
+                                    .mesh_directory_response_after_admission(request, invitee)
+                                    .await;
+                                drop(permit);
+                                response
+                            }
+                            Err(message) => MeshDirectoryMessage::Error(overload_error(message)),
+                        }
+                    }
+                    Err(remote) => {
+                        if remote.code == RemoteErrorCode::HandlerFailed {
+                            bump(&self.abuse.metrics.mesh_auth_denied_total);
+                        }
+                        drop(mesh_auth_permit);
+                        MeshDirectoryMessage::Error(remote)
+                    }
+                }
+            }
+            _ => {
+                drop(mesh_auth_permit);
+                MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::InvalidRequest,
+                    "expected a mesh directory sync request",
+                ))
+            }
+        };
+        let _ = write_mux_mesh_directory_guarded(send, &response, self.config.io_timeout).await;
+    }
+
+    async fn handle_mux_infer(
+        &self,
+        connection: Connection,
+        remote_node: NodeId,
+        client_ip: Option<IpAddr>,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        malformed: &AtomicUsize,
+    ) {
+        let mesh_auth_permit = match self
+            .mux_mesh_auth_gate(
+                MuxProtocol::Infer,
+                remote_node,
+                client_ip,
+                &mut send,
+                &mut recv,
+            )
+            .await
+        {
+            MuxAuthGate::Proceed(permit) => permit,
+            MuxAuthGate::Denied => return,
+        };
+        let mesh_auth = if self.mesh.is_some() {
+            match tokio::time::timeout(self.config.io_timeout, read_mesh_auth_frame(&mut recv))
+                .await
+            {
+                Ok(Ok(Some(auth))) => {
+                    reset_mux_malformed(malformed);
+                    Some(auth)
+                }
+                _ => {
+                    drop(mesh_auth_permit);
+                    self.mux_stream_read_failed(&connection, &mut send, &mut recv, malformed);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let frame = match tokio::time::timeout(self.config.io_timeout, read_frame(&mut recv)).await
+        {
+            Ok(Ok(Some(frame))) => {
+                reset_mux_malformed(malformed);
+                frame
+            }
+            _ => {
+                drop(mesh_auth_permit);
+                self.mux_stream_read_failed(&connection, &mut send, &mut recv, malformed);
+                return;
+            }
+        };
+        let request = match frame.body {
+            WireBody::Request(request) => request,
+            _ => {
+                drop(mesh_auth_permit);
+                let response = WireFrame::new(WireBody::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::InvalidRequest,
+                    "expected an inference request frame",
+                )));
+                let _ = write_mux_terminal(&mut send, &response, self.config.io_timeout).await;
+                return;
+            }
+        };
+        let (limiter_key, mesh_denial) = match (self.mesh.as_ref(), mesh_auth.as_ref()) {
+            (Some(_), Some(auth)) => match self.mesh_inference_admission(remote_node, auth) {
+                Ok(Some(invitee)) => (invitee, None),
+                Ok(None) => (remote_node, None),
+                Err(message) => {
+                    bump(&self.abuse.metrics.mesh_auth_denied_total);
+                    (remote_node, Some(message))
+                }
+            },
+            _ => (remote_node, None),
+        };
+        drop(mesh_auth_permit);
+        let request_id = request.request_id.clone();
+        if let Some(message) = mesh_denial {
+            let response = self.denial_error(request_id, message);
+            let _ = write_mux_terminal(&mut send, &response, self.config.io_timeout).await;
+            return;
+        }
+        if let Some(message) = self.service_denial_message() {
+            let response = self.denial_error(request_id, message);
+            let _ = write_mux_terminal(&mut send, &response, self.config.io_timeout).await;
+            return;
+        }
+        let (permit, reservation) = match self.begin_inference(client_ip, limiter_key) {
+            Ok(admitted) => admitted,
+            Err(message) => {
+                let response = WireFrame::new(WireBody::Error(RemoteError::new(
+                    Some(request_id),
+                    RemoteErrorCode::Overloaded,
+                    message,
+                )));
+                let _ = write_mux_terminal(&mut send, &response, self.config.io_timeout).await;
+                return;
+            }
+        };
+        let mut accounting = InferenceAccounting::new(reservation, Arc::clone(&self.abuse.metrics));
+        let mut send_guard = SendResetGuard::new(send);
+        let outcome = self
+            .run_infer_mux_cancellable(&connection, send_guard.stream(), request)
+            .await;
+        let response = match outcome {
+            InferOutcome::ClientClosed => {
+                let _ = send_guard.stream().reset(0u32.into());
+                send_guard.disarm();
+                let _ = recv.stop(0u32.into());
+                accounting.settle_client_aborted();
+                drop(permit);
+                return;
+            }
+            InferOutcome::TimedOut => {
+                accounting.mark_timeout();
+                WireFrame::new(WireBody::Error(RemoteError::new(
+                    Some(request_id),
+                    RemoteErrorCode::GenerationFailed,
+                    "inference request timed out",
+                )))
+            }
+            InferOutcome::Service(result) => match *result {
+                Ok(response) => WireFrame::new(WireBody::Response(Box::new(response))),
+                Err(NetError::Handler(message)) => WireFrame::new(WireBody::Error(
+                    RemoteError::new(Some(request_id), RemoteErrorCode::HandlerFailed, message),
+                )),
+                Err(other) => WireFrame::new(WireBody::Error(RemoteError::new(
+                    Some(request_id),
+                    RemoteErrorCode::Internal,
+                    other.to_string(),
+                ))),
+            },
+        };
+        // If this task is aborted during the terminal write, the guard resets
+        // the send half; after the helper returns it already finished or reset.
+        let written =
+            write_mux_terminal(send_guard.stream(), &response, self.config.io_timeout).await;
+        send_guard.disarm();
+        drop(permit);
+        match written {
+            TerminalWrite::Written => accounting.settle_response(),
+            TerminalWrite::Stopped => accounting.settle_client_aborted(),
+            TerminalWrite::Failed => accounting.settle_write_failed(),
+        }
+    }
+
+    async fn run_infer_mux_cancellable(
+        &self,
+        connection: &Connection,
+        send: &SendStream,
+        request: InferRequest,
+    ) -> InferOutcome {
+        let mut stopped = std::pin::pin!(send.stopped());
+        let mut service = std::pin::pin!(self.service.infer(request));
+        let deadline = tokio::time::Instant::now() + self.config.request_timeout;
+        tokio::select! {
+            biased;
+            _ = connection.closed() => InferOutcome::ClientClosed,
+            _ = &mut stopped => InferOutcome::ClientClosed,
+            result = tokio::time::timeout_at(deadline, &mut service) => match result {
+                Ok(service_result) => InferOutcome::Service(Box::new(service_result)),
+                Err(_) => InferOutcome::TimedOut,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_mux_infer_stream(
+        &self,
+        connection: Connection,
+        remote_node: NodeId,
+        client_ip: Option<IpAddr>,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        malformed: &AtomicUsize,
+    ) {
+        let mesh_auth_permit = match self
+            .mux_mesh_auth_gate(
+                MuxProtocol::InferStream,
+                remote_node,
+                client_ip,
+                &mut send,
+                &mut recv,
+            )
+            .await
+        {
+            MuxAuthGate::Proceed(permit) => permit,
+            MuxAuthGate::Denied => return,
+        };
+        let mesh_auth = if self.mesh.is_some() {
+            match tokio::time::timeout(self.config.io_timeout, read_mesh_auth_frame(&mut recv))
+                .await
+            {
+                Ok(Ok(Some(auth))) => {
+                    reset_mux_malformed(malformed);
+                    Some(auth)
+                }
+                _ => {
+                    drop(mesh_auth_permit);
+                    self.mux_stream_read_failed(&connection, &mut send, &mut recv, malformed);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let frame = match tokio::time::timeout(self.config.io_timeout, read_frame(&mut recv)).await
+        {
+            Ok(Ok(Some(frame))) => {
+                reset_mux_malformed(malformed);
+                frame
+            }
+            _ => {
+                drop(mesh_auth_permit);
+                self.mux_stream_read_failed(&connection, &mut send, &mut recv, malformed);
+                return;
+            }
+        };
+        let request = match frame.body {
+            WireBody::Request(request) => request,
+            _ => {
+                drop(mesh_auth_permit);
+                let response = WireFrame::new(WireBody::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::InvalidRequest,
+                    "expected an inference request frame",
+                )));
+                let _ = write_mux_terminal(&mut send, &response, self.config.io_timeout).await;
+                return;
+            }
+        };
+        let (limiter_key, mesh_denial) = match (self.mesh.as_ref(), mesh_auth.as_ref()) {
+            (Some(_), Some(auth)) => match self.mesh_inference_admission(remote_node, auth) {
+                Ok(Some(invitee)) => (invitee, None),
+                Ok(None) => (remote_node, None),
+                Err(message) => {
+                    bump(&self.abuse.metrics.mesh_auth_denied_total);
+                    (remote_node, Some(message))
+                }
+            },
+            _ => (remote_node, None),
+        };
+        drop(mesh_auth_permit);
+        let request_id = request.request_id.clone();
+        if let Some(message) = mesh_denial {
+            let response = self.denial_error(request_id, message);
+            let _ = write_mux_terminal(&mut send, &response, self.config.io_timeout).await;
+            return;
+        }
+        if let Some(message) = self.service_denial_message() {
+            let response = self.denial_error(request_id, message);
+            let _ = write_mux_terminal(&mut send, &response, self.config.io_timeout).await;
+            return;
+        }
+        let (permit, reservation) = match self.begin_inference(client_ip, limiter_key) {
+            Ok(admitted) => admitted,
+            Err(message) => {
+                let response = WireFrame::new(WireBody::Error(RemoteError::new(
+                    Some(request_id),
+                    RemoteErrorCode::Overloaded,
+                    message,
+                )));
+                let _ = write_mux_terminal(&mut send, &response, self.config.io_timeout).await;
+                return;
+            }
+        };
+        let mut accounting = InferenceAccounting::new(reservation, Arc::clone(&self.abuse.metrics));
+        let (delta_tx, mut delta_rx) = mpsc::channel::<String>(STREAM_CHANNEL_CAPACITY);
+        let writer_stopped = Arc::new(Notify::new());
+        let writer_failed = Arc::new(Notify::new());
+        let io_timeout = self.config.io_timeout;
+        let writer_connection = connection.clone();
+        let write_request_id = request_id.clone();
+        let stopped_notify = Arc::clone(&writer_stopped);
+        let failed_notify = Arc::clone(&writer_failed);
+        let writer = tokio::spawn(async move {
+            let mut panic_guard = WriterPanicGuard::new(Arc::clone(&failed_notify));
+            // Guard resets the send stream if this task panics or is aborted
+            // mid-write; normal outcomes explicitly reset or transfer the stream.
+            let mut send_guard = SendResetGuard::new(send);
+            let outcome = 'outer: loop {
+                let polled = {
+                    let stopped = send_guard.stream().stopped();
+                    tokio::pin!(stopped);
+                    tokio::select! {
+                        biased;
+                        _ = writer_connection.closed() => WriterPoll::ConnectionClosed,
+                        _ = &mut stopped => WriterPoll::Stopped,
+                        delta = delta_rx.recv() => WriterPoll::Delta(delta),
+                    }
+                };
+                let delta = match polled {
+                    WriterPoll::ConnectionClosed => {
+                        break 'outer WriterOutcome::ConnectionClosed;
+                    }
+                    WriterPoll::Stopped => {
+                        let _ = send_guard.stream().reset(0u32.into());
+                        break 'outer WriterOutcome::Stopped;
+                    }
+                    WriterPoll::Delta(Some(delta)) => delta,
+                    WriterPoll::Delta(None) => {
+                        break 'outer WriterOutcome::Send(send_guard.into_inner());
+                    }
+                };
+                if delta.is_empty() {
+                    continue;
+                }
+                for piece in split_text_chunks(&delta, MAX_CHUNK_BYTES) {
+                    let chunk = WireFrame::new(WireBody::StreamChunk(StreamChunk {
+                        request_id: write_request_id.clone(),
+                        delta: piece.to_owned(),
+                    }));
+                    let stopped = send_guard.stream().stopped();
+                    tokio::pin!(stopped);
+                    let result = tokio::select! {
+                        biased;
+                        _ = &mut stopped => None,
+                        res = tokio::time::timeout(
+                            io_timeout,
+                            write_frame(send_guard.stream(), &chunk),
+                        ) => Some(matches!(res, Ok(Ok(())))),
+                    };
+                    match result {
+                        None => {
+                            let _ = send_guard.stream().reset(0u32.into());
+                            break 'outer WriterOutcome::Stopped;
+                        }
+                        Some(true) => {}
+                        Some(false) => {
+                            let _ = send_guard.stream().reset(0u32.into());
+                            break 'outer WriterOutcome::Failed;
+                        }
+                    }
+                }
+            };
+            match &outcome {
+                WriterOutcome::Stopped => {
+                    panic_guard.disarm();
+                    stopped_notify.notify_one();
+                }
+                WriterOutcome::Failed => {
+                    panic_guard.disarm();
+                    failed_notify.notify_one();
+                }
+                WriterOutcome::Send(_) | WriterOutcome::ConnectionClosed => {
+                    panic_guard.disarm();
+                }
+            }
+            outcome
+        });
+        let _writer_abort = AbortOnDrop::new(writer.abort_handle());
+        let deadline = tokio::time::Instant::now() + self.config.request_timeout;
+        let mut service_fut = Box::pin(self.service.infer_stream(request, delta_tx));
+        let raced = tokio::select! {
+            biased;
+            _ = connection.closed() => MuxStreamRace::ClientClosed,
+            () = writer_stopped.notified() => MuxStreamRace::ClientStopped,
+            () = writer_failed.notified() => MuxStreamRace::WriterFailed,
+            result = tokio::time::timeout_at(deadline, &mut service_fut) => match result {
+                Ok(service_result) => MuxStreamRace::ServiceDone(Box::new(service_result)),
+                Err(_) => MuxStreamRace::TimedOut,
+            },
+        };
+        let raced = match raced {
+            MuxStreamRace::ClientClosed | MuxStreamRace::ClientStopped => {
+                drop(service_fut);
+                writer.abort();
+                let _ = writer.await;
+                accounting.settle_client_aborted();
+                drop(permit);
+                return;
+            }
+            MuxStreamRace::WriterFailed => {
+                drop(service_fut);
+                writer.abort();
+                let _ = writer.await;
+                accounting.settle_writer_failed();
+                drop(permit);
+                return;
+            }
+            other => other,
+        };
+        if matches!(raced, MuxStreamRace::TimedOut) {
+            accounting.mark_timeout();
+        }
+        drop(service_fut);
+        let outcome = match writer.await {
+            Ok(outcome) => outcome,
+            Err(_join_error) => {
+                accounting.settle_writer_failed();
+                drop(permit);
+                return;
+            }
+        };
+        match outcome {
+            WriterOutcome::Send(send) => {
+                let terminal = match raced {
+                    MuxStreamRace::TimedOut => WireFrame::new(WireBody::Error(RemoteError::new(
+                        Some(request_id),
+                        RemoteErrorCode::GenerationFailed,
+                        "inference request timed out",
+                    ))),
+                    MuxStreamRace::ServiceDone(result) => match *result {
+                        Ok(response) => WireFrame::new(WireBody::Response(Box::new(response))),
+                        Err(NetError::Handler(message)) => {
+                            WireFrame::new(WireBody::Error(RemoteError::new(
+                                Some(request_id),
+                                RemoteErrorCode::HandlerFailed,
+                                message,
+                            )))
+                        }
+                        Err(other) => WireFrame::new(WireBody::Error(RemoteError::new(
+                            Some(request_id),
+                            RemoteErrorCode::Internal,
+                            other.to_string(),
+                        ))),
+                    },
+                    MuxStreamRace::ClientClosed
+                    | MuxStreamRace::ClientStopped
+                    | MuxStreamRace::WriterFailed => {
+                        unreachable!("abort branches returned above")
+                    }
+                };
+                let mut terminal_guard = SendResetGuard::new(send);
+                let written =
+                    write_mux_terminal(terminal_guard.stream(), &terminal, io_timeout).await;
+                terminal_guard.disarm();
+                drop(permit);
+                match written {
+                    TerminalWrite::Written => accounting.settle_response(),
+                    TerminalWrite::Stopped => accounting.settle_client_aborted(),
+                    TerminalWrite::Failed => accounting.settle_write_failed(),
+                }
+            }
+            WriterOutcome::Stopped | WriterOutcome::ConnectionClosed => {
+                drop(permit);
+                accounting.settle_client_aborted();
+            }
+            WriterOutcome::Failed => {
+                drop(permit);
+                accounting.settle_writer_failed();
+            }
+        }
+    }
+
     async fn directory_v1_response(&self) -> DirectoryMessage {
         let manifests = match self.fresh_source_manifests().await {
             Ok(manifests) => manifests,
@@ -1445,6 +2609,7 @@ impl NodeState {
                     return;
                 }
             };
+        let _stream_guard = self.abuse.metrics.begin_stream();
         let message =
             match tokio::time::timeout(self.config.io_timeout, read_directory_frame(&mut recv))
                 .await
@@ -1509,6 +2674,7 @@ impl NodeState {
                     return;
                 }
             };
+        let _stream_guard = self.abuse.metrics.begin_stream();
         let message =
             match tokio::time::timeout(self.config.io_timeout, read_directory_v2_frame(&mut recv))
                 .await
@@ -1557,6 +2723,7 @@ impl NodeState {
 
 struct InferHandler {
     state: Arc<NodeState>,
+    multiplex: bool,
 }
 
 impl std::fmt::Debug for InferHandler {
@@ -1567,13 +2734,20 @@ impl std::fmt::Debug for InferHandler {
 
 impl ProtocolHandler for InferHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        self.state.handle_infer(connection).await;
+        if self.multiplex {
+            self.state
+                .serve_mux_connection(connection, MuxProtocol::Infer)
+                .await;
+        } else {
+            self.state.handle_infer(connection).await;
+        }
         Ok(())
     }
 }
 
 struct StreamInferHandler {
     state: Arc<NodeState>,
+    multiplex: bool,
 }
 
 impl std::fmt::Debug for StreamInferHandler {
@@ -1584,7 +2758,13 @@ impl std::fmt::Debug for StreamInferHandler {
 
 impl ProtocolHandler for StreamInferHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        self.state.handle_infer_stream(connection).await;
+        if self.multiplex {
+            self.state
+                .serve_mux_connection(connection, MuxProtocol::InferStream)
+                .await;
+        } else {
+            self.state.handle_infer_stream(connection).await;
+        }
         Ok(())
     }
 }
@@ -1608,6 +2788,7 @@ impl ProtocolHandler for DirectoryHandler {
 
 struct DirectoryV2Handler {
     state: Arc<NodeState>,
+    multiplex: bool,
 }
 
 impl std::fmt::Debug for DirectoryV2Handler {
@@ -1618,13 +2799,20 @@ impl std::fmt::Debug for DirectoryV2Handler {
 
 impl ProtocolHandler for DirectoryV2Handler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        self.state.handle_directory_v2(connection).await;
+        if self.multiplex {
+            self.state
+                .serve_mux_connection(connection, MuxProtocol::DirectoryV2)
+                .await;
+        } else {
+            self.state.handle_directory_v2(connection).await;
+        }
         Ok(())
     }
 }
 
 struct MeshDirectoryHandler {
     state: Arc<NodeState>,
+    multiplex: bool,
 }
 
 impl std::fmt::Debug for MeshDirectoryHandler {
@@ -1635,7 +2823,13 @@ impl std::fmt::Debug for MeshDirectoryHandler {
 
 impl ProtocolHandler for MeshDirectoryHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        self.state.handle_mesh_directory(connection).await;
+        if self.multiplex {
+            self.state
+                .serve_mux_connection(connection, MuxProtocol::DirectoryMesh)
+                .await;
+        } else {
+            self.state.handle_mesh_directory(connection).await;
+        }
         Ok(())
     }
 }
@@ -1686,7 +2880,14 @@ impl IrohNode {
         let abuse = AbuseState::new(&config)?;
         let endpoint_id = secret_key.public();
         let node_id = NodeId::new(*endpoint_id.as_bytes());
-        let endpoint = bind_endpoint(secret_key, &config.endpoint).await?;
+        let transport = server_transport_config(config.max_concurrent_streams)?;
+        let endpoint = bind_endpoint_with_alpns_and_transport(
+            secret_key,
+            &config.endpoint,
+            PUBLIC_ALPNS,
+            Some(transport),
+        )
+        .await?;
 
         let initial = tokio::time::timeout(config.io_timeout, manifests.manifests()).await;
         let initial = match initial {
@@ -1737,21 +2938,45 @@ impl IrohNode {
         });
         let router = Router::builder(endpoint.clone())
             .accept(
+                ALPN_INFERENCE_MUX,
+                InferHandler {
+                    state: Arc::clone(&state),
+                    multiplex: true,
+                },
+            )
+            .accept(
+                ALPN_INFERENCE_STREAM_MUX,
+                StreamInferHandler {
+                    state: Arc::clone(&state),
+                    multiplex: true,
+                },
+            )
+            .accept(
+                ALPN_DIRECTORY_MUX,
+                DirectoryV2Handler {
+                    state: Arc::clone(&state),
+                    multiplex: true,
+                },
+            )
+            .accept(
                 ALPN_INFERENCE,
                 InferHandler {
                     state: Arc::clone(&state),
+                    multiplex: false,
                 },
             )
             .accept(
                 ALPN_INFERENCE_STREAM,
                 StreamInferHandler {
                     state: Arc::clone(&state),
+                    multiplex: false,
                 },
             )
             .accept(
                 ALPN_DIRECTORY_V2,
                 DirectoryV2Handler {
                     state: Arc::clone(&state),
+                    multiplex: false,
                 },
             )
             .accept(
@@ -1797,7 +3022,14 @@ impl IrohNode {
         // Bind only after mesh config, initial revocations, manifest source and
         // own member validation have succeeded, so invalid startup has no
         // network side effects.
-        let endpoint = bind_endpoint_with_alpns(secret_key, &config.endpoint, MESH_ALPNS).await?;
+        let transport = server_transport_config(config.max_concurrent_streams)?;
+        let endpoint = bind_endpoint_with_alpns_and_transport(
+            secret_key,
+            &config.endpoint,
+            MESH_ALPNS,
+            Some(transport),
+        )
+        .await?;
 
         let mesh_state = Arc::new(MeshNodeState {
             invite: mesh.invite,
@@ -1814,21 +3046,45 @@ impl IrohNode {
         });
         let router = Router::builder(endpoint.clone())
             .accept(
+                ALPN_DIRECTORY_MESH_MUX,
+                MeshDirectoryHandler {
+                    state: Arc::clone(&state),
+                    multiplex: true,
+                },
+            )
+            .accept(
+                ALPN_INFERENCE_MESH_MUX,
+                InferHandler {
+                    state: Arc::clone(&state),
+                    multiplex: true,
+                },
+            )
+            .accept(
+                ALPN_INFERENCE_STREAM_MESH_MUX,
+                StreamInferHandler {
+                    state: Arc::clone(&state),
+                    multiplex: true,
+                },
+            )
+            .accept(
                 ALPN_INFERENCE_MESH,
                 InferHandler {
                     state: Arc::clone(&state),
+                    multiplex: false,
                 },
             )
             .accept(
                 ALPN_INFERENCE_STREAM_MESH,
                 StreamInferHandler {
                     state: Arc::clone(&state),
+                    multiplex: false,
                 },
             )
             .accept(
                 ALPN_DIRECTORY_MESH,
                 MeshDirectoryHandler {
                     state: Arc::clone(&state),
+                    multiplex: false,
                 },
             )
             .spawn();
@@ -2013,5 +3269,167 @@ mod tests {
 
         // Keep request type referenced for clarity of imports.
         let _ = ChatMessage::new("user", "hi");
+    }
+
+    fn test_budget(burst: u32) -> Arc<AbortBudget> {
+        let bucket = crate::abuse::TokenBucketConfig {
+            burst,
+            refill_interval: Duration::from_secs(60),
+        };
+        Arc::new(
+            AbortBudget::new(
+                crate::abuse::RateLimitConfig {
+                    ip: bucket,
+                    key: bucket,
+                },
+                16,
+            )
+            .expect("abort budget"),
+        )
+    }
+
+    fn reserve(budget: &Arc<AbortBudget>, node_seed: u8) -> AbortReservation {
+        budget
+            .try_reserve(
+                Some("10.0.0.1".parse().expect("ip")),
+                NodeId::new([node_seed; 32]),
+                std::time::Instant::now(),
+            )
+            .expect("reserve abort budget")
+    }
+
+    #[test]
+    fn inference_accounting_settles_exactly_once_and_consumes_budget_on_abort() {
+        // Delivered response: refunds reservation.
+        let budget = test_budget(1);
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut accounting = InferenceAccounting::new(reserve(&budget, 1), Arc::clone(&metrics));
+        accounting.settle_response();
+        accounting.settle_client_aborted();
+        accounting.settle_write_failed();
+        drop(accounting);
+        let snapshot = metrics.snapshot(ActiveGauges::default());
+        assert_eq!(snapshot.inference_responses_total, 1);
+        assert_eq!(snapshot.inference_aborted_by_client_total, 0);
+        assert_eq!(snapshot.inference_write_failed_total, 0);
+        assert!(
+            budget
+                .try_reserve(None, NodeId::new([1; 32]), std::time::Instant::now())
+                .is_ok()
+        );
+
+        // Client abort: consumes reservation.
+        let budget = test_budget(1);
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut accounting = InferenceAccounting::new(reserve(&budget, 2), Arc::clone(&metrics));
+        accounting.settle_client_aborted();
+        drop(accounting);
+        let snapshot = metrics.snapshot(ActiveGauges::default());
+        assert_eq!(snapshot.inference_aborted_by_client_total, 1);
+        assert_eq!(snapshot.inference_responses_total, 0);
+        assert!(
+            budget
+                .try_reserve(
+                    Some("10.0.0.1".parse().expect("ip")),
+                    NodeId::new([9; 32]),
+                    std::time::Instant::now()
+                )
+                .is_err()
+        );
+
+        // Writer failure: consumes reservation.
+        let budget = test_budget(1);
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut accounting = InferenceAccounting::new(reserve(&budget, 3), Arc::clone(&metrics));
+        accounting.settle_writer_failed();
+        drop(accounting);
+        let snapshot = metrics.snapshot(ActiveGauges::default());
+        assert_eq!(snapshot.inference_write_failed_total, 1);
+        assert_eq!(snapshot.inference_aborted_by_client_total, 0);
+        assert!(
+            budget
+                .try_reserve(
+                    Some("10.0.0.1".parse().expect("ip")),
+                    NodeId::new([9; 32]),
+                    std::time::Instant::now()
+                )
+                .is_err()
+        );
+
+        // Timeout then delivered terminal error: both timed_out and responses,
+        // and the reservation stays consumed.
+        let budget = test_budget(1);
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut accounting = InferenceAccounting::new(reserve(&budget, 4), Arc::clone(&metrics));
+        accounting.mark_timeout();
+        accounting.settle_response();
+        drop(accounting);
+        let snapshot = metrics.snapshot(ActiveGauges::default());
+        assert_eq!(snapshot.inference_timed_out_total, 1);
+        assert_eq!(snapshot.inference_responses_total, 1);
+        assert_eq!(snapshot.inference_write_failed_total, 0);
+        assert!(
+            budget
+                .try_reserve(
+                    Some("10.0.0.1".parse().expect("ip")),
+                    NodeId::new([9; 32]),
+                    std::time::Instant::now()
+                )
+                .is_err()
+        );
+
+        // Timeout then write failure.
+        let budget = test_budget(1);
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut accounting = InferenceAccounting::new(reserve(&budget, 5), Arc::clone(&metrics));
+        accounting.mark_timeout();
+        accounting.settle_write_failed();
+        drop(accounting);
+        let snapshot = metrics.snapshot(ActiveGauges::default());
+        assert_eq!(snapshot.inference_timed_out_total, 1);
+        assert_eq!(snapshot.inference_write_failed_total, 1);
+        assert_eq!(snapshot.inference_responses_total, 0);
+    }
+
+    #[test]
+    fn inference_accounting_unsettled_drop_classifies_aborted_or_timeout_write_failed() {
+        // Unsettled drop (task abort/panic): aborted_by_client and budget consumed.
+        let budget = test_budget(1);
+        let metrics = Arc::new(ServerMetrics::new());
+        let accounting = InferenceAccounting::new(reserve(&budget, 10), Arc::clone(&metrics));
+        drop(accounting);
+        let snapshot = metrics.snapshot(ActiveGauges::default());
+        assert_eq!(snapshot.inference_aborted_by_client_total, 1);
+        assert_eq!(snapshot.inference_write_failed_total, 0);
+        assert_eq!(snapshot.inference_responses_total, 0);
+        assert!(
+            budget
+                .try_reserve(
+                    Some("10.0.0.1".parse().expect("ip")),
+                    NodeId::new([9; 32]),
+                    std::time::Instant::now()
+                )
+                .is_err()
+        );
+
+        // Timeout latched, then unsettled drop: classified write_failed and consumed.
+        let budget = test_budget(1);
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut accounting = InferenceAccounting::new(reserve(&budget, 11), Arc::clone(&metrics));
+        accounting.mark_timeout();
+        drop(accounting);
+        let snapshot = metrics.snapshot(ActiveGauges::default());
+        assert_eq!(snapshot.inference_timed_out_total, 1);
+        assert_eq!(snapshot.inference_write_failed_total, 1);
+        assert_eq!(snapshot.inference_aborted_by_client_total, 0);
+        assert!(
+            budget
+                .try_reserve(
+                    Some("10.0.0.1".parse().expect("ip")),
+                    NodeId::new([9; 32]),
+                    std::time::Instant::now()
+                )
+                .is_err()
+        );
     }
 }

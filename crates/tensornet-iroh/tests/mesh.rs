@@ -13,14 +13,16 @@ use tensornet_core::{ChatMessage, DeviceKind, DeviceProfile, NodeId, RequestId};
 use tensornet_crypto::Identity;
 use tensornet_engine::{Engine, MockEngine, mock_model};
 use tensornet_iroh::mesh::{
-    MeshAuth, MeshDirectoryMessage, MeshSyncRequest, read_mesh_directory_frame,
-    write_mesh_auth_frame, write_mesh_directory_frame,
+    MeshAuth, MeshDirectoryMessage, MeshSyncRequest, encode_mesh_directory_frame,
+    read_mesh_directory_frame, write_mesh_auth_frame, write_mesh_directory_frame,
 };
 use tensornet_iroh::{
-    ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH,
-    ALPN_INFERENCE_STREAM_MESH, AbuseConfig, EndpointAddr, EndpointOptions, IrohClient,
-    IrohClientConfig, IrohError, IrohNode, IrohServerConfig, MeshClientConfig, MeshServerConfig,
-    RateLimitConfig, SecretKey, TokenBucketConfig,
+    ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_MESH_MUX, ALPN_DIRECTORY_MUX, ALPN_DIRECTORY_V2,
+    ALPN_INFERENCE, ALPN_INFERENCE_MESH, ALPN_INFERENCE_MESH_MUX, ALPN_INFERENCE_MUX,
+    ALPN_INFERENCE_STREAM_MESH, ALPN_INFERENCE_STREAM_MESH_MUX, ALPN_INFERENCE_STREAM_MUX,
+    AbuseConfig, EndpointAddr, EndpointOptions, IrohClient, IrohClientConfig, IrohError, IrohNode,
+    IrohServerConfig, MeshClientConfig, MeshServerConfig, RateLimitConfig, SecretKey,
+    TokenBucketConfig,
 };
 use tensornet_ledger::Ledger;
 use tensornet_net::{
@@ -65,6 +67,8 @@ fn offline_server_config() -> IrohServerConfig {
         max_in_flight_requests: 8,
         max_in_flight_per_peer: 2,
         abuse: AbuseConfig::default(),
+        max_concurrent_streams: 16,
+        connection_idle_timeout: Duration::from_secs(30),
     }
 }
 
@@ -1270,6 +1274,39 @@ async fn mesh_cross_mesh_and_public_isolation() {
         .expect("timeout")
         .is_err()
     );
+    // Mux ALPNs preserve the public/mesh isolation.
+    for alpn in [
+        ALPN_DIRECTORY_MUX,
+        ALPN_INFERENCE_MUX,
+        ALPN_INFERENCE_STREAM_MUX,
+    ] {
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                raw_public.connect(mesh_a.addr(), alpn)
+            )
+            .await
+            .expect("timeout")
+            .is_err(),
+            "mesh node must reject public mux ALPN {alpn:?}"
+        );
+    }
+    for alpn in [
+        ALPN_DIRECTORY_MESH_MUX,
+        ALPN_INFERENCE_MESH_MUX,
+        ALPN_INFERENCE_STREAM_MESH_MUX,
+    ] {
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                raw_mesh.connect(public_node.addr(), alpn)
+            )
+            .await
+            .expect("timeout")
+            .is_err(),
+            "public node must reject mesh mux ALPN {alpn:?}"
+        );
+    }
     assert!(
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -2736,5 +2773,511 @@ async fn mesh_directory_overload_precedes_offered_revocation_denial() {
     let snapshot = node.metrics();
     assert_eq!(snapshot.mesh_auth_denied_total, 1);
     assert_eq!(snapshot.directory_active, 0);
+    node.shutdown().await.expect("shutdown node");
+}
+
+async fn wait_mesh_metrics(
+    node: &IrohNode,
+    label: &str,
+    predicate: impl Fn(&tensornet_iroh::ServerMetricsSnapshot) -> bool,
+) -> tensornet_iroh::ServerMetricsSnapshot {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let snapshot = node.metrics();
+        if predicate(&snapshot) {
+            return snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for mesh metrics ({label}): {snapshot:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn read_mux_mesh_stream_response(mut recv: iroh::endpoint::RecvStream) -> InferResponse {
+    let mut assembled = String::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut recv))
+            .await
+            .expect("stream timeout")
+            .expect("frame read")
+            .expect("frame");
+        match frame.body {
+            WireBody::StreamChunk(chunk) => assembled.push_str(&chunk.delta),
+            WireBody::Response(response) => {
+                assert_eq!(assembled, response.output);
+                assert!(!response.output.is_empty());
+                return *response;
+            }
+            WireBody::Error(remote) => panic!("stream failed: {remote:?}"),
+            other => panic!("unexpected streaming frame {other:?}"),
+        }
+    }
+}
+
+async fn write_mux_mesh_request(
+    connection: &Connection,
+    delegation: &MeshDelegation,
+    request: InferRequest,
+) -> iroh::endpoint::RecvStream {
+    let (mut send, recv) = connection.open_bi().await.expect("open mux bi");
+    write_mesh_auth_frame(
+        &mut send,
+        &MeshAuth {
+            delegation: delegation.clone(),
+        },
+    )
+    .await
+    .expect("write mesh auth");
+    write_frame(&mut send, &WireFrame::new(WireBody::Request(request)))
+        .await
+        .expect("write request");
+    let _ = send.finish();
+    recv
+}
+
+#[tokio::test]
+async fn mesh_mux_inference_streams_share_connection_with_auth_per_stream() {
+    let now = unix_ms_now().expect("clock");
+    let authority = authority_seed(250);
+    let seed = 145u8;
+    let mut config = offline_server_config();
+    config.abuse.mesh_auth_rate = high_rate();
+    let (node, _worker, invite) = start_mesh_node_with_config(seed, &authority, now, config).await;
+    let raw = raw_endpoint(250, Vec::new()).await;
+    let connection = raw
+        .connect(node.addr(), ALPN_INFERENCE_MESH_MUX)
+        .await
+        .expect("connect mesh mux inference");
+    let delegation = delegation_for(seed, invite, 250);
+    let mut streams = Vec::new();
+    for prompt in ["mesh-one", "mesh-two"] {
+        streams
+            .push(write_mux_mesh_request(&connection, &delegation, infer_request(prompt, 4)).await);
+    }
+    for mut recv in streams {
+        let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut recv))
+            .await
+            .expect("reply timeout")
+            .expect("frame read")
+            .expect("frame");
+        match frame.body {
+            WireBody::Response(response) => assert!(!response.output.is_empty()),
+            other => panic!("expected response, got {other:?}"),
+        }
+    }
+    let snapshot = wait_mesh_metrics(&node, "mesh mux responses", |m| {
+        m.inference_responses_total == 2 && m.streams_active == 0
+    })
+    .await;
+    assert_eq!(snapshot.connections_accepted_total, 1);
+    assert_eq!(snapshot.streams_accepted_total, 2);
+    assert_eq!(snapshot.mesh_auth_attempts_total, 2);
+    assert_eq!(snapshot.mesh_auth_active, 0);
+    assert_eq!(snapshot.connections_active, 1);
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn mesh_mux_streaming_inference_shares_connection() {
+    let now = unix_ms_now().expect("clock");
+    let authority = authority_seed(254);
+    let seed = 147u8;
+    let mut config = offline_server_config();
+    config.abuse.mesh_auth_rate = high_rate();
+    let (node, _worker, invite) = start_mesh_node_with_config(seed, &authority, now, config).await;
+    let raw = raw_endpoint(254, Vec::new()).await;
+    let connection = raw
+        .connect(node.addr(), ALPN_INFERENCE_STREAM_MESH_MUX)
+        .await
+        .expect("connect mesh mux stream");
+    let delegation = delegation_for(seed, invite, 254);
+    let mut streams = Vec::new();
+    for prompt in ["mesh-stream-one", "mesh-stream-two"] {
+        streams
+            .push(write_mux_mesh_request(&connection, &delegation, infer_request(prompt, 4)).await);
+    }
+    for mut recv in streams {
+        let mut assembled = String::new();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut recv))
+                .await
+                .expect("stream timeout")
+                .expect("frame read")
+                .expect("frame");
+            match frame.body {
+                WireBody::StreamChunk(chunk) => assembled.push_str(&chunk.delta),
+                WireBody::Response(response) => {
+                    assert_eq!(assembled, response.output);
+                    assert!(!response.output.is_empty());
+                    break;
+                }
+                other => panic!("unexpected streaming frame {other:?}"),
+            }
+        }
+    }
+    let snapshot = wait_mesh_metrics(&node, "mesh mux stream responses", |m| {
+        m.inference_responses_total == 2 && m.streams_active == 0
+    })
+    .await;
+    assert_eq!(snapshot.connections_accepted_total, 1);
+    assert_eq!(snapshot.streams_accepted_total, 2);
+    assert_eq!(snapshot.mesh_auth_attempts_total, 2);
+    assert_eq!(snapshot.connections_active, 1);
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn mesh_mux_pre_auth_overload_is_stream_scoped_and_connection_survives() {
+    let now = unix_ms_now().expect("clock");
+    let authority = authority_seed(252);
+    let seed = 146u8;
+    let mut config = offline_server_config();
+    config.io_timeout = Duration::from_secs(20);
+    config.request_timeout = Duration::from_secs(20);
+    config.abuse.max_mesh_auth_in_flight = 16;
+    config.abuse.max_mesh_auth_per_ip = 8;
+    config.abuse.max_mesh_auth_per_peer = 1;
+    config.abuse.mesh_auth_rate = high_rate();
+    let (node, _worker, invite) = start_mesh_node_with_config(seed, &authority, now, config).await;
+    let raw = raw_endpoint(252, Vec::new()).await;
+    let connection = raw
+        .connect(node.addr(), ALPN_INFERENCE_MESH_MUX)
+        .await
+        .expect("connect mesh mux inference");
+    let delegation = delegation_for(seed, invite, 252);
+    // Holder stream sends a valid auth preamble and then stalls before the
+    // request frame, keeping the single per-peer mesh-auth permit held.
+    let (mut holder_send, mut holder_recv) = connection.open_bi().await.expect("holder open");
+    write_mesh_auth_frame(
+        &mut holder_send,
+        &MeshAuth {
+            delegation: delegation.clone(),
+        },
+    )
+    .await
+    .expect("holder auth");
+    let snapshot = wait_mesh_metrics(&node, "holder mesh auth permit", |m| {
+        m.mesh_auth_active == 1 && m.mesh_auth_attempts_total == 1
+    })
+    .await;
+    assert_eq!(snapshot.connections_active, 1);
+
+    // A second stream on the same connection is denied at the per-stream gate
+    // with a structured Overloaded terminal; the connection stays open.
+    let mut denied_recv = write_mux_mesh_request(
+        &connection,
+        &delegation,
+        infer_request("denied-by-overload", 4),
+    )
+    .await;
+    let denied = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut denied_recv))
+        .await
+        .expect("denied timeout")
+        .expect("denied read")
+        .expect("denied frame");
+    match denied.body {
+        WireBody::Error(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::Overloaded);
+            assert_eq!(remote.message, "too many in-flight mesh auth requests");
+            assert_eq!(remote.request_id, None);
+        }
+        other => panic!("expected structured overloaded error, got {other:?}"),
+    }
+    let snapshot = wait_mesh_metrics(&node, "pre-auth denial metrics", |m| {
+        m.mesh_auth_attempts_total == 2 && m.mesh_auth_overloaded_total == 1
+    })
+    .await;
+    assert_eq!(snapshot.connections_active, 1);
+    assert_eq!(snapshot.connections_accepted_total, 1);
+    assert_eq!(snapshot.mesh_auth_active, 1);
+    assert_eq!(snapshot.inference_started_total, 0);
+
+    // The holder now sends its request and completes on the same connection;
+    // the denied stream never consumed inference budget.
+    write_frame(
+        &mut holder_send,
+        &WireFrame::new(WireBody::Request(infer_request("holder", 4))),
+    )
+    .await
+    .expect("holder request");
+    let _ = holder_send.finish();
+    let holder = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut holder_recv))
+        .await
+        .expect("holder timeout")
+        .expect("holder read")
+        .expect("holder frame");
+    match holder.body {
+        WireBody::Response(response) => assert!(!response.output.is_empty()),
+        other => panic!("expected holder response, got {other:?}"),
+    }
+    let snapshot = wait_mesh_metrics(&node, "holder completed", |m| {
+        m.inference_responses_total == 1 && m.streams_active == 0
+    })
+    .await;
+    assert_eq!(snapshot.streams_accepted_total, 2);
+    assert_eq!(snapshot.mesh_auth_attempts_total, 2);
+    assert_eq!(snapshot.mesh_auth_overloaded_total, 1);
+    assert_eq!(snapshot.mesh_auth_rate_limited_total, 0);
+    assert_eq!(snapshot.mesh_auth_denied_total, 0);
+    assert_eq!(snapshot.inference_started_total, 1);
+    assert_eq!(snapshot.connections_active, 1);
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn mesh_mux_pre_auth_rate_denial_is_stream_scoped() {
+    let now = unix_ms_now().expect("clock");
+    let authority = authority_seed(230);
+    let seed = 150u8;
+    let mut config = offline_server_config();
+    // Long refill interval makes the immediate second request deterministically
+    // hit the exhausted key bucket even on a loaded CI runner; the 2.3 s sleep
+    // is comfortably more than one refill interval before recovery.
+    config.abuse.mesh_auth_rate = rate_limit(bucket(64, 60_000), bucket(1, 2_000));
+    let (node, _worker, invite) = start_mesh_node_with_config(seed, &authority, now, config).await;
+    let raw = raw_endpoint(231, Vec::new()).await;
+    let connection = raw
+        .connect(node.addr(), ALPN_INFERENCE_STREAM_MESH_MUX)
+        .await
+        .expect("connect mesh mux streaming inference");
+    let delegation = delegation_for(150, invite, 231);
+
+    let first = write_mux_mesh_request(&connection, &delegation, infer_request("first", 4)).await;
+    let first_response = read_mux_mesh_stream_response(first).await;
+    assert!(!first_response.output.is_empty());
+
+    // Immediate second streaming stream hits the key bucket and is denied with
+    // a structured Overloaded terminal on that stream only.
+    let mut denied =
+        write_mux_mesh_request(&connection, &delegation, infer_request("second", 4)).await;
+    let denied_frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut denied))
+        .await
+        .expect("denied timeout")
+        .expect("denied read")
+        .expect("denied frame");
+    match denied_frame.body {
+        WireBody::Error(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::Overloaded);
+            assert_eq!(remote.message, "mesh auth rate limit exceeded");
+            assert_eq!(remote.request_id, None);
+        }
+        other => panic!("expected structured rate-limit error, got {other:?}"),
+    }
+    let snapshot = wait_mesh_metrics(&node, "rate denial metrics", |m| {
+        m.mesh_auth_attempts_total == 2
+            && m.mesh_auth_rate_limited_total == 1
+            && m.inference_responses_total == 1
+    })
+    .await;
+    assert_eq!(snapshot.connections_active, 1);
+    assert_eq!(snapshot.mesh_auth_overloaded_total, 0);
+    assert_eq!(snapshot.mesh_auth_denied_total, 0);
+    assert_eq!(snapshot.inference_started_total, 1);
+
+    // Timing-safe recovery: wait past the refill interval, then a fresh
+    // streaming stream on the same connection succeeds.
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    let third = write_mux_mesh_request(&connection, &delegation, infer_request("third", 4)).await;
+    let third_response = read_mux_mesh_stream_response(third).await;
+    assert!(!third_response.output.is_empty());
+    let snapshot = wait_mesh_metrics(&node, "recovered stream", |m| {
+        m.inference_responses_total == 2 && m.streams_active == 0
+    })
+    .await;
+    assert_eq!(snapshot.connections_accepted_total, 1);
+    assert_eq!(snapshot.connections_active, 1);
+    assert_eq!(snapshot.streams_accepted_total, 3);
+    assert_eq!(snapshot.mesh_auth_attempts_total, 3);
+    assert_eq!(snapshot.mesh_auth_rate_limited_total, 1);
+    assert_eq!(snapshot.inference_started_total, 2);
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+fn mesh_directory_mux_request(
+    authority: &Identity,
+    invitee_seed: u8,
+    invite: SignedMeshInvite,
+    delegate_seed: u8,
+) -> MeshDirectoryMessage {
+    MeshDirectoryMessage::SyncRequest(MeshSyncRequest {
+        delegation: delegation_for(invitee_seed, invite, delegate_seed),
+        offers: MeshDirectoryView {
+            mesh_id: mesh_id(authority),
+            members: Vec::new(),
+            revocations: Vec::new(),
+        },
+    })
+}
+
+#[tokio::test]
+async fn mesh_mux_directory_sync_shares_connection() {
+    let now = unix_ms_now().expect("clock");
+    let authority = authority_seed(234);
+    let seed = 152u8;
+    let mut config = offline_server_config();
+    config.abuse.mesh_auth_rate = high_rate();
+    let (node, _worker, invite) = start_mesh_node_with_config(seed, &authority, now, config).await;
+    let raw = raw_endpoint(235, Vec::new()).await;
+    let connection = raw
+        .connect(node.addr(), ALPN_DIRECTORY_MESH_MUX)
+        .await
+        .expect("connect mesh mux directory");
+    let request = mesh_directory_mux_request(&authority, seed, invite, 235);
+    let mut recvs = Vec::new();
+    for _ in 0..2 {
+        let (mut send, recv) = connection.open_bi().await.expect("open dir mux bi");
+        write_mesh_directory_frame(&mut send, &request)
+            .await
+            .expect("write mesh directory request");
+        let _ = send.finish();
+        recvs.push(recv);
+    }
+    for mut recv in recvs {
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_mesh_directory_frame(&mut recv),
+        )
+        .await
+        .expect("mesh dir timeout")
+        .expect("mesh dir read")
+        .expect("mesh dir frame");
+        match response {
+            MeshDirectoryMessage::SyncResponse(view) => {
+                assert!(
+                    view.members
+                        .iter()
+                        .any(|member| member.node_id() == node.node_id())
+                );
+            }
+            other => panic!("expected mesh directory sync response, got {other:?}"),
+        }
+    }
+    let snapshot = wait_mesh_metrics(&node, "mesh mux directory metrics", |m| {
+        m.directory_started_total == 2 && m.directory_active == 0 && m.streams_active == 0
+    })
+    .await;
+    assert_eq!(snapshot.connections_accepted_total, 1);
+    assert_eq!(snapshot.connections_active, 1);
+    assert_eq!(snapshot.streams_accepted_total, 2);
+    assert_eq!(snapshot.mesh_auth_attempts_total, 2);
+    assert_eq!(snapshot.mesh_auth_active, 0);
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn mesh_mux_directory_pre_auth_overload_is_stream_scoped() {
+    let now = unix_ms_now().expect("clock");
+    let authority = authority_seed(236);
+    let seed = 154u8;
+    let mut config = offline_server_config();
+    config.io_timeout = Duration::from_secs(20);
+    config.request_timeout = Duration::from_secs(20);
+    config.abuse.max_mesh_auth_in_flight = 16;
+    config.abuse.max_mesh_auth_per_ip = 8;
+    config.abuse.max_mesh_auth_per_peer = 1;
+    config.abuse.mesh_auth_rate = high_rate();
+    let (node, _worker, invite) = start_mesh_node_with_config(seed, &authority, now, config).await;
+    let raw = raw_endpoint(237, Vec::new()).await;
+    let connection = raw
+        .connect(node.addr(), ALPN_DIRECTORY_MESH_MUX)
+        .await
+        .expect("connect mesh mux directory");
+    let request = mesh_directory_mux_request(&authority, seed, invite, 237);
+    let encoded = encode_mesh_directory_frame(&request).expect("encode mesh dir request");
+
+    // Holder stream writes all but the last encoded byte, acquiring the single
+    // per-peer mesh-auth permit and then stalling while reading the frame.
+    let (mut holder_send, mut holder_recv) = connection.open_bi().await.expect("holder open");
+    holder_send
+        .write_all(&encoded[..encoded.len() - 1])
+        .await
+        .expect("holder partial directory frame");
+    wait_mesh_metrics(&node, "directory holder permit", |m| {
+        m.mesh_auth_active == 1 && m.mesh_auth_attempts_total == 1 && m.streams_active == 1
+    })
+    .await;
+
+    // Second stream is denied at the per-stream pre-auth gate with a structured
+    // MeshDirectoryMessage::Error on that stream only.
+    let (mut denied_send, mut denied_recv) = connection.open_bi().await.expect("denied open");
+    denied_send
+        .write_all(&encoded)
+        .await
+        .expect("denied directory frame");
+    let _ = denied_send.finish();
+    let denied = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_mesh_directory_frame(&mut denied_recv),
+    )
+    .await
+    .expect("denied timeout")
+    .expect("denied read")
+    .expect("denied frame");
+    match denied {
+        MeshDirectoryMessage::Error(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::Overloaded);
+            assert_eq!(remote.message, "too many in-flight mesh auth requests");
+            assert_eq!(remote.request_id, None);
+        }
+        other => panic!("expected structured mesh directory overload error, got {other:?}"),
+    }
+    let snapshot = wait_mesh_metrics(&node, "directory denial metrics", |m| {
+        m.mesh_auth_attempts_total == 2 && m.mesh_auth_overloaded_total == 1
+    })
+    .await;
+    assert_eq!(snapshot.connections_active, 1);
+    assert_eq!(snapshot.connections_accepted_total, 1);
+    assert_eq!(snapshot.directory_started_total, 0);
+    assert_eq!(snapshot.mesh_auth_active, 1);
+
+    // The holder finishes its frame and completes on the same connection.
+    holder_send
+        .write_all(&encoded[encoded.len() - 1..])
+        .await
+        .expect("holder final byte");
+    let _ = holder_send.finish();
+    let holder = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_mesh_directory_frame(&mut holder_recv),
+    )
+    .await
+    .expect("holder timeout")
+    .expect("holder read")
+    .expect("holder frame");
+    match holder {
+        MeshDirectoryMessage::SyncResponse(view) => {
+            assert!(
+                view.members
+                    .iter()
+                    .any(|member| member.node_id() == node.node_id())
+            );
+        }
+        other => panic!("expected holder sync response, got {other:?}"),
+    }
+    let snapshot = wait_mesh_metrics(&node, "directory holder completed", |m| {
+        m.directory_started_total == 1 && m.streams_active == 0 && m.mesh_auth_active == 0
+    })
+    .await;
+    assert_eq!(snapshot.connections_accepted_total, 1);
+    assert_eq!(snapshot.connections_active, 1);
+    assert_eq!(snapshot.streams_accepted_total, 2);
+    assert_eq!(snapshot.mesh_auth_attempts_total, 2);
+    assert_eq!(snapshot.mesh_auth_overloaded_total, 1);
+    assert_eq!(snapshot.mesh_auth_rate_limited_total, 0);
+    assert_eq!(snapshot.mesh_auth_denied_total, 0);
+    connection.close(0u32.into(), b"done");
+    raw.close().await;
     node.shutdown().await.expect("shutdown node");
 }
