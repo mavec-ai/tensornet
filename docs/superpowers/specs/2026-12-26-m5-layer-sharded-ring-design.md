@@ -1091,5 +1091,6 @@ green.
   KV checkpoint migration; replay/audit compute verification/tolerance (transcripts bind activation
   exchanges; final worker signs coordinator-supplied `output_text`); audit seed remains demo seed;
   call-driven worker TTL (bounded slots/KV until next shard call); no speedup/WAN benchmark claim.
-- CI: push and GitHub Actions run ID(s)/conclusion pending Task 13, to be recorded in the
-  follow-up `docs: record M5-A CI verification` commit and this Delivered record.
+- CI: docs commit `9d92b00` (covering all feature commits `d14dedc`..`fd7377d`) pushed to
+  `origin/main`; GitHub Actions run `51894449425` (`main CI`: fmt, clippy, test, docs) completed
+  **success** in 2m12s. Follow-up `docs: record M5-A CI verification` commit records this run.

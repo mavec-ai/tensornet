@@ -288,15 +288,16 @@
 
 ## Delivered record (2026-12-26)
 
-- Status: Tasks 1–11 implemented, tested, reviewed and committed; Task 12 docs/evidence
-  prepared for commit; Task 13 push/CI record pending. All work was executed inline with TDD (RED→GREEN
-  observed per task), full gates clean before each commit, and a fresh subagent review before
-  each commit (all findings fixed and re-confirmed; see spec Delivered record for review/fix
-  detail). The individual step checkboxes below are not ticked; this Delivered record and git
-  history supersede them.
+- Status: **all 13 tasks complete**. Tasks 1–11 implemented, tested, reviewed and committed;
+  Task 12 docs/evidence committed (`9d92b00`); Task 13 pushed to `origin/main` and CI run
+  `51894449425` completed **success** in 2m12s (follow-up commit records this run). All work was
+  executed inline with TDD (RED→GREEN observed per task), full gates clean before each commit,
+  and a fresh subagent review before each commit (all findings fixed and re-confirmed; see spec
+  Delivered record for review/fix detail). The individual step checkboxes below are not ticked;
+  this Delivered record and git history supersede them.
 - Commit map: Task 1 `d14dedc`; Task 2 `274807d`; Task 3 `4bbbc97`; Task 4 `dc25d2d`; Task 5
   `f1640bf`; Task 6 `c1ba4fe`; Task 7 `01d7f7b`; Task 8 `4d74a2b`; Task 9 `27bed24`; Task 10
-  `287e0c4`; Task 11 `fd7377d`; Task 12 docs/verification commit; Task 13 CI record commit.
+  `287e0c4`; Task 11 `fd7377d`; Task 12 `9d92b00`; Task 13 CI record commit `docs: record M5-A CI verification`.
 - Rulings/deviations (ledgered):
   - Task 7 included the two gateway `NodeError` match arms (`ShardConfig`/`Draft` → 500) so the
     workspace compiled/tests stayed green before Task 11; ring metadata and gateway tests stayed in
@@ -315,4 +316,5 @@
     completes; RAII `SessionMapGuard` covers Open/Close cancellation; forced-expiry cfg(test) hook
     replaces wall-clock subtraction.
   - Task 12 verification evidence and honest residuals recorded in README/architecture/protocol/
-    threat-model/roadmap + spec Delivered record; Task 13 records CI run IDs/conclusion after push.
+    threat-model/roadmap + spec Delivered record; Task 13 pushed `9d92b00` and recorded CI run
+    `51894449425` success (2m12s) in spec/roadmap/plan.

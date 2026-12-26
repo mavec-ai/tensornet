@@ -677,5 +677,6 @@ across meshes; no partial multi-mesh support is implied by M4-E-2.
   reference tests (described above), exact golden model/engine digests and greedy
   outputs `"honest peer honest woven"` / 12-token sequence verified against an independent
   from-spec oracle; all splits 4+4, 3+5, 1+7, 2+3+3 and 1×8 bit-exact to whole engine.
-- CI: push and GitHub Actions run ID(s) pending Task 13; recorded in the follow-up
-  `docs: record M5-A CI verification` commit/spec Delivered record.
+- CI: docs commit `9d92b00` (covering feature commits `d14dedc`..`fd7377d`) pushed to
+  `origin/main`; GitHub Actions run `51894449425` (`main CI`: fmt, clippy, test, docs) completed
+  **success** in 2m12s; the follow-up `docs: record M5-A CI verification` commit records this run.
