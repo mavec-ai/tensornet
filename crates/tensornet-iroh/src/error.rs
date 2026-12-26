@@ -24,6 +24,8 @@ pub enum IrohError {
     Revocation(String),
     #[error("mesh error: {0}")]
     Mesh(String),
+    #[error("state persistence error: {0}")]
+    State(String),
     #[error("remote error: {0}")]
     Remote(RemoteError),
 }

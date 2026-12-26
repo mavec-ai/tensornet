@@ -36,6 +36,7 @@
 //! whose manifest they serve (validated at [`IrohNode::start`]).
 
 mod abuse;
+mod cache;
 mod client;
 pub mod directory;
 mod endpoint;
@@ -55,6 +56,7 @@ pub use abuse::{
     DEFAULT_MAX_MESH_AUTH_PER_PEER, DEFAULT_MAX_TRACKED_RATE_KEYS, DEFAULT_MESH_AUTH_RATE,
     RateLimitConfig, TokenBucketConfig,
 };
+pub use cache::DirectoryCacheHandle;
 pub use client::{IrohClient, MeshClientConfig};
 
 pub use endpoint::{

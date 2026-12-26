@@ -19,6 +19,7 @@ postcard.workspace = true
 serde.workspace = true
 tensornet-core = { path = "../tensornet-core" }
 tensornet-net = { path = "../tensornet-net" }
+tensornet-store = { path = "../tensornet-store" }
 thiserror.workspace = true
 tokio.workspace = true
 

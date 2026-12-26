@@ -406,6 +406,9 @@ impl CliError {
             IrohError::Mesh(_) => {
                 "Check mesh tokens from `tensornet mesh invite`/`tensornet mesh revoke`, the mesh key, and the invited identity key."
             }
+            IrohError::State(_) => {
+                "Check --state-dir permissions, disk space, and that the stored state belongs to this node and mesh; corrupt state is never reset automatically."
+            }
         };
         Self {
             message: error.to_string(),

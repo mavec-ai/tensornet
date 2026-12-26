@@ -11,12 +11,13 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use tensornet_core::{NodeId, RequestId};
 use tensornet_net::{
     DirectoryCache, DirectoryView, InferRequest, InferResponse, MAX_CHUNK_BYTES,
-    MAX_DIRECTORY_REVOCATIONS, ManifestSource, MeshDelegation, MeshDirectoryCache, MeshMember,
-    NetError, NodeService, ObserveOutcome, RemoteError, RemoteErrorCode, STREAM_CHANNEL_CAPACITY,
-    SignedMeshInvite, SignedMeshRevocation, SignedNodeManifest, SignedRevocation, StreamChunk,
-    WireBody, WireFrame, canonicalize_mesh_revocations, read_frame, split_text_chunks, unix_ms_now,
-    write_frame,
+    MAX_DIRECTORY_REVOCATIONS, ManifestError, ManifestSource, MeshDelegation, MeshDirectoryCache,
+    MeshError, MeshId, MeshMember, NetError, NodeManifest, NodeService, ObserveOutcome,
+    RemoteError, RemoteErrorCode, STREAM_CHANNEL_CAPACITY, SignedMeshInvite, SignedMeshRevocation,
+    SignedNodeManifest, SignedRevocation, StreamChunk, WireBody, WireFrame,
+    canonicalize_mesh_revocations, read_frame, split_text_chunks, unix_ms_now, write_frame,
 };
+use tensornet_store::Store;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinError, JoinSet};
 
@@ -24,6 +25,7 @@ use crate::abuse::{
     AbortBudget, AbortReservation, ConnectionDenial, ConnectionLimiter, ConnectionPermit,
     RateLimiter, normalize_ip,
 };
+use crate::cache::DirectoryCacheHandle;
 use crate::directory::{
     DirectoryMessage, DirectoryMessageV2, MAX_MANIFESTS_PER_RESPONSE, encode_directory_frame,
     encode_directory_v2_frame, pack_directory_view, read_directory_frame, read_directory_v2_frame,
@@ -527,7 +529,7 @@ struct NodeState {
     node_id: NodeId,
     service: Arc<dyn NodeService>,
     manifests: Arc<dyn ManifestSource>,
-    directory: Mutex<DirectoryCache>,
+    directory: DirectoryCacheHandle,
     mesh: Option<Arc<MeshNodeState>>,
     abuse: AbuseState,
     config: IrohServerConfig,
@@ -605,11 +607,121 @@ async fn load_initial_manifests(
     })
 }
 
-fn build_initial_mesh_cache(
+fn same_manifest_body(a: &NodeManifest, b: &NodeManifest) -> bool {
+    a.schema == b.schema
+        && a.node_id == b.node_id
+        && a.device == b.device
+        && a.models == b.models
+        && a.engine_digest == b.engine_digest
+}
+
+fn observe_source_manifest(
+    cache: &mut DirectoryCache,
+    own_node_id: NodeId,
+    manifest: SignedNodeManifest,
+    now: u64,
+) -> Result<(), ManifestError> {
+    if manifest.manifest.node_id == own_node_id {
+        let skip = {
+            let cached = cache.cached_manifest(own_node_id);
+            cached.is_some_and(|cached| {
+                cached.verify_at(now).is_ok()
+                    && !cache.is_revoked(own_node_id)
+                    && same_manifest_body(&cached.manifest, &manifest.manifest)
+            })
+        };
+        if skip {
+            return Ok(());
+        }
+    }
+    cache.observe_manifest(manifest, now).map(|_| ())
+}
+
+fn load_directory_cache(state: Option<&Arc<Store>>, now: u64) -> Result<DirectoryCache, IrohError> {
+    match state {
+        Some(store) => DirectoryCache::load(Arc::clone(store), now)
+            .map_err(|err| IrohError::State(format!("cannot load directory state: {err}"))),
+        None => Ok(DirectoryCache::new()),
+    }
+}
+
+fn apply_initial_directory_state(
+    mut cache: DirectoryCache,
+    manifests: Vec<SignedNodeManifest>,
+    revocations: Vec<SignedRevocation>,
+    node_id: NodeId,
+    now: u64,
+) -> Result<DirectoryCache, IrohError> {
+    if let Some(pinned) = cache.pinned_node() {
+        if pinned != node_id {
+            return Err(IrohError::State(
+                "directory state belongs to a different node identity".to_owned(),
+            ));
+        }
+    } else {
+        cache
+            .pin_node(node_id)
+            .map_err(|err| IrohError::State(format!("cannot persist directory state: {err}")))?;
+    }
+    if revocations.len() > MAX_DIRECTORY_REVOCATIONS {
+        return Err(IrohError::Revocation(format!(
+            "too many initial revocations ({}, max {MAX_DIRECTORY_REVOCATIONS})",
+            revocations.len()
+        )));
+    }
+    for revocation in revocations {
+        match cache.observe_revocation(revocation, now) {
+            Ok(
+                ObserveOutcome::Accepted
+                | ObserveOutcome::Updated
+                | ObserveOutcome::Unchanged
+                | ObserveOutcome::Stale
+                | ObserveOutcome::Revoked,
+            ) => {}
+            Ok(ObserveOutcome::CapacityReached) => {
+                return Err(IrohError::Revocation("revocation cache is full".to_owned()));
+            }
+            Err(err) if err.is_persistence() => {
+                return Err(IrohError::State(
+                    "directory state persistence failed".to_owned(),
+                ));
+            }
+            Err(err) => return Err(IrohError::Revocation(err.to_string())),
+        }
+    }
+    if cache.is_revoked(node_id) {
+        return Err(IrohError::Revocation(
+            "cannot start a node whose own identity is revoked".to_owned(),
+        ));
+    }
+    for manifest in manifests {
+        match cache.observe_manifest(manifest, now) {
+            Ok(_) => {}
+            Err(err) if err.is_persistence() => {
+                return Err(IrohError::State(
+                    "directory state persistence failed".to_owned(),
+                ));
+            }
+            Err(err) => return Err(IrohError::Manifest(err.to_string())),
+        }
+    }
+    if !cache
+        .manifests_at(now)
+        .iter()
+        .any(|manifest| manifest.manifest.node_id == node_id)
+    {
+        return Err(IrohError::Config(
+            "endpoint identity does not have a valid own manifest".to_owned(),
+        ));
+    }
+    Ok(cache)
+}
+
+fn validate_mesh_server_config(
     mesh: &MeshServerConfig,
     node_id: NodeId,
     now: u64,
-) -> Result<Arc<Mutex<MeshDirectoryCache>>, IrohError> {
+) -> Result<Vec<SignedMeshRevocation>, IrohError> {
     let invite = &mesh.invite;
     if invite.invitee() != node_id {
         return Err(IrohError::Mesh(format!(
@@ -621,10 +733,54 @@ fn build_initial_mesh_cache(
         .verify_at(now)
         .map_err(|err| IrohError::Mesh(format!("invalid mesh invite: {err}")))?;
     let mesh_id = invite.mesh_id();
-    let revocations = canonicalize_mesh_revocations(mesh.initial_revocations.clone(), mesh_id, now)
-        .map_err(|err| IrohError::Mesh(format!("invalid initial mesh revocation: {err}")))?;
-    let mut cache = MeshDirectoryCache::new(mesh_id);
-    cache.pin_self(node_id, invite.nonce());
+    canonicalize_mesh_revocations(mesh.initial_revocations.clone(), mesh_id, now)
+        .map_err(|err| IrohError::Mesh(format!("invalid initial mesh revocation: {err}")))
+}
+
+fn map_mesh_state_error(err: MeshError) -> IrohError {
+    if err.is_persistence() || matches!(err, MeshError::InvalidState(_)) {
+        IrohError::State(format!("mesh state error: {err}"))
+    } else {
+        IrohError::Mesh(err.to_string())
+    }
+}
+
+fn load_mesh_cache(
+    state: Option<&Arc<Store>>,
+    mesh_id: MeshId,
+    now: u64,
+) -> Result<MeshDirectoryCache, IrohError> {
+    match state {
+        Some(store) => MeshDirectoryCache::load(Arc::clone(store), mesh_id, now)
+            .map_err(|err| IrohError::State(format!("cannot load mesh state: {err}"))),
+        None => Ok(MeshDirectoryCache::new(mesh_id)),
+    }
+}
+
+fn apply_initial_mesh_state(
+    mut cache: MeshDirectoryCache,
+    invite: &SignedMeshInvite,
+    revocations: Vec<SignedMeshRevocation>,
+    node_id: NodeId,
+    now: u64,
+) -> Result<MeshDirectoryCache, IrohError> {
+    match cache.pinned_self() {
+        None => cache
+            .pin_self(node_id, invite.nonce())
+            .map_err(map_mesh_state_error)?,
+        Some((pinned_node, pinned_nonce)) => {
+            if pinned_node != node_id {
+                return Err(IrohError::State(
+                    "mesh state belongs to a different node identity".to_owned(),
+                ));
+            }
+            if pinned_nonce != invite.nonce() {
+                cache
+                    .rotate_pinned_invite(node_id, invite.nonce())
+                    .map_err(map_mesh_state_error)?;
+            }
+        }
+    }
     for revocation in revocations {
         match cache.observe_revocation(revocation, now) {
             Ok(
@@ -637,6 +793,9 @@ fn build_initial_mesh_cache(
             Ok(ObserveOutcome::CapacityReached) => {
                 return Err(IrohError::Mesh("mesh revocation cache is full".to_owned()));
             }
+            Err(err) if err.is_persistence() => {
+                return Err(IrohError::State("mesh state persistence failed".to_owned()));
+            }
             Err(err) => return Err(IrohError::Mesh(err.to_string())),
         }
     }
@@ -645,7 +804,7 @@ fn build_initial_mesh_cache(
             "cannot start a node whose mesh membership is revoked".to_owned(),
         ));
     }
-    Ok(Arc::new(Mutex::new(cache)))
+    Ok(cache)
 }
 
 fn observe_own_mesh_members(
@@ -662,14 +821,32 @@ fn observe_own_mesh_members(
         if manifest.manifest.node_id != node_id {
             continue;
         }
+        let skip = {
+            let cached = guard.member(node_id);
+            cached.is_some_and(|member| {
+                member.verify_at(invite.mesh_id(), now).is_ok()
+                    && !guard.is_revoked(node_id, invite.nonce())
+                    && member.invite == *invite
+                    && same_manifest_body(&member.manifest.manifest, &manifest.manifest)
+            })
+        };
+        if skip {
+            continue;
+        }
         let member = MeshMember {
             invite: invite.clone(),
             manifest,
         };
-        if let Err(err) = guard.observe_member(member, now) {
-            return Err(IrohError::Mesh(format!(
-                "own mesh member is invalid: {err}"
-            )));
+        match guard.observe_member(member, now) {
+            Ok(_) => {}
+            Err(err) if err.is_persistence() => {
+                return Err(IrohError::State("mesh state persistence failed".to_owned()));
+            }
+            Err(err) => {
+                return Err(IrohError::Mesh(format!(
+                    "own mesh member is invalid: {err}"
+                )));
+            }
         }
     }
     if guard.pinned_member_active(now) {
@@ -685,63 +862,9 @@ fn observe_own_mesh_members(
     }
 }
 
-fn build_initial_cache(
-    manifests: Vec<SignedNodeManifest>,
-    revocations: Vec<SignedRevocation>,
-    node_id: NodeId,
-    now: u64,
-) -> Result<DirectoryCache, IrohError> {
-    if revocations.len() > MAX_DIRECTORY_REVOCATIONS {
-        return Err(IrohError::Revocation(format!(
-            "too many initial revocations ({}, max {MAX_DIRECTORY_REVOCATIONS})",
-            revocations.len()
-        )));
-    }
-    let mut cache = DirectoryCache::new();
-    cache.pin_node(node_id);
-    for revocation in revocations {
-        match cache.observe_revocation(revocation, now) {
-            Ok(
-                ObserveOutcome::Accepted
-                | ObserveOutcome::Updated
-                | ObserveOutcome::Unchanged
-                | ObserveOutcome::Stale
-                | ObserveOutcome::Revoked,
-            ) => {}
-            Ok(ObserveOutcome::CapacityReached) => {
-                return Err(IrohError::Revocation("revocation cache is full".to_owned()));
-            }
-            Err(err) => return Err(IrohError::Revocation(err.to_string())),
-        }
-    }
-    if cache.is_revoked(node_id) {
-        return Err(IrohError::Revocation(
-            "cannot start a node whose own identity is revoked".to_owned(),
-        ));
-    }
-    for manifest in manifests {
-        cache
-            .observe_manifest(manifest, now)
-            .map_err(|err| IrohError::Manifest(err.to_string()))?;
-    }
-    if !cache
-        .manifests_at(now)
-        .iter()
-        .any(|manifest| manifest.manifest.node_id == node_id)
-    {
-        return Err(IrohError::Config(
-            "endpoint identity does not have a valid own manifest".to_owned(),
-        ));
-    }
-    Ok(cache)
-}
-
 impl NodeState {
     fn with_directory<R>(&self, observe: impl FnOnce(&mut DirectoryCache) -> R) -> R {
-        let mut guard = self
-            .directory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.directory.lock();
         observe(&mut guard)
     }
 
@@ -1041,12 +1164,22 @@ impl NodeState {
             }
         };
         let merge = mesh.with_cache(|cache| cache.merge_view(request.offers, now));
-        let Ok(outcome) = merge else {
-            return MeshDirectoryMessage::Error(RemoteError::new(
-                None,
-                RemoteErrorCode::InvalidRequest,
-                "mesh id mismatch",
-            ));
+        let outcome = match merge {
+            Ok(outcome) => outcome,
+            Err(MeshError::Persistence(_) | MeshError::InvalidState(_)) => {
+                return MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::Internal,
+                    "mesh state persistence failed",
+                ));
+            }
+            Err(_) => {
+                return MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::InvalidRequest,
+                    "mesh id mismatch",
+                ));
+            }
         };
         let caller_revoked = outcome
             .revokes_member(caller_invitee, request.delegation.invite.nonce())
@@ -1104,11 +1237,18 @@ impl NodeState {
         if let Err(err) =
             observe_own_mesh_members(&mesh.cache, &mesh.invite, self.node_id, manifests, now)
         {
+            if matches!(err, IrohError::State(_)) {
+                return MeshDirectoryMessage::Error(RemoteError::new(
+                    None,
+                    RemoteErrorCode::Internal,
+                    "mesh state persistence failed",
+                ));
+            }
             return if mesh.own_membership_valid_at(self.node_id, now) {
                 MeshDirectoryMessage::Error(RemoteError::new(
                     None,
                     RemoteErrorCode::Internal,
-                    format!("own mesh member unavailable: {err}"),
+                    "own mesh member unavailable",
                 ))
             } else {
                 bump(&self.abuse.metrics.mesh_auth_denied_total);
@@ -2640,12 +2780,29 @@ impl NodeState {
                 ));
             }
         };
-        let (view, own_revoked) = self.with_directory(|cache| {
+        let (view, own_revoked, persistence_failed) = self.with_directory(|cache| {
+            let mut persistence_failed = false;
             for manifest in manifests {
-                let _ = cache.observe_manifest(manifest, now);
+                if let Err(err) = observe_source_manifest(cache, self.node_id, manifest, now)
+                    && err.is_persistence()
+                {
+                    persistence_failed = true;
+                    break;
+                }
             }
-            (cache.directory_view_at(now), cache.is_revoked(self.node_id))
+            (
+                cache.directory_view_at(now),
+                cache.is_revoked(self.node_id),
+                persistence_failed,
+            )
         });
+        if persistence_failed {
+            return DirectoryMessage::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::Internal,
+                "directory state persistence failed",
+            ));
+        }
         if own_revoked {
             return DirectoryMessage::Error(RemoteError::new(
                 None,
@@ -2693,7 +2850,16 @@ impl NodeState {
                 ));
             }
         };
-        self.with_directory(|cache| cache.merge_records(offers, now));
+        if self
+            .with_directory(|cache| cache.merge_records(offers, now))
+            .is_err()
+        {
+            return DirectoryMessageV2::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::Internal,
+                "directory state persistence failed",
+            ));
+        }
         let manifests = match self.fresh_source_manifests().await {
             Ok(manifests) => manifests,
             Err(message) => {
@@ -2714,12 +2880,29 @@ impl NodeState {
                 ));
             }
         };
-        let (view, own_revoked) = self.with_directory(|cache| {
+        let (view, own_revoked, persistence_failed) = self.with_directory(|cache| {
+            let mut persistence_failed = false;
             for manifest in manifests {
-                let _ = cache.observe_manifest(manifest, now);
+                if let Err(err) = observe_source_manifest(cache, self.node_id, manifest, now)
+                    && err.is_persistence()
+                {
+                    persistence_failed = true;
+                    break;
+                }
             }
-            (cache.directory_view_at(now), cache.is_revoked(self.node_id))
+            (
+                cache.directory_view_at(now),
+                cache.is_revoked(self.node_id),
+                persistence_failed,
+            )
         });
+        if persistence_failed {
+            return DirectoryMessageV2::Error(RemoteError::new(
+                None,
+                RemoteErrorCode::Internal,
+                "directory state persistence failed",
+            ));
+        }
         let own_record_present = if own_revoked {
             view.revocations
                 .iter()
@@ -3017,6 +3200,7 @@ pub struct IrohNode {
     endpoint: Endpoint,
     router: Router,
     node_id: NodeId,
+    directory_cache: DirectoryCacheHandle,
     mesh_cache: Option<MeshCacheHandle>,
     state: Arc<NodeState>,
 }
@@ -3054,10 +3238,99 @@ impl IrohNode {
         manifests: Arc<dyn ManifestSource>,
         revocations: Vec<SignedRevocation>,
     ) -> Result<Self, IrohError> {
+        Self::start_public_impl(secret_key, config, service, manifests, revocations, None).await
+    }
+
+    /// Like [`Self::start`], persisting directory freshness/revocation state
+    /// in `state` (`directory.snapshot`). The endpoint identity must match any
+    /// persisted pinned node id.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::start`], plus [`IrohError::State`]
+    /// for state load/persist or identity-mismatch errors and
+    /// [`IrohError::Revocation`] when a persisted revocation revokes the node's
+    /// own identity.
+    pub async fn start_with_state(
+        secret_key: SecretKey,
+        config: IrohServerConfig,
+        service: Arc<dyn NodeService>,
+        manifests: Arc<dyn ManifestSource>,
+        state: Arc<Store>,
+    ) -> Result<Self, IrohError> {
+        Self::start_public_impl(
+            secret_key,
+            config,
+            service,
+            manifests,
+            Vec::new(),
+            Some(state),
+        )
+        .await
+    }
+
+    /// Like [`Self::start_with_revocations`], additionally persisting directory
+    /// state in `state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::start_with_state`] plus
+    /// [`IrohError::Revocation`] for invalid/revoked initial revocations.
+    pub async fn start_with_revocations_and_state(
+        secret_key: SecretKey,
+        config: IrohServerConfig,
+        service: Arc<dyn NodeService>,
+        manifests: Arc<dyn ManifestSource>,
+        revocations: Vec<SignedRevocation>,
+        state: Arc<Store>,
+    ) -> Result<Self, IrohError> {
+        Self::start_public_impl(
+            secret_key,
+            config,
+            service,
+            manifests,
+            revocations,
+            Some(state),
+        )
+        .await
+    }
+
+    async fn start_public_impl(
+        secret_key: SecretKey,
+        config: IrohServerConfig,
+        service: Arc<dyn NodeService>,
+        manifests: Arc<dyn ManifestSource>,
+        revocations: Vec<SignedRevocation>,
+        state_store: Option<Arc<Store>>,
+    ) -> Result<Self, IrohError> {
         config.validate()?;
         let abuse = AbuseState::new(&config)?;
         let endpoint_id = secret_key.public();
         let node_id = NodeId::new(*endpoint_id.as_bytes());
+        let initial = tokio::time::timeout(config.io_timeout, manifests.manifests()).await;
+        let initial = match initial {
+            Ok(Ok(manifests)) => manifests,
+            Ok(Err(err)) => return Err(IrohError::Manifest(err.to_string())),
+            Err(_) => {
+                return Err(IrohError::Config(
+                    "manifest source timed out during startup".to_owned(),
+                ));
+            }
+        };
+        let initial = validate_served_manifests(initial, node_id).map_err(|err| {
+            IrohError::Config(format!(
+                "endpoint identity does not match served manifests: {err}"
+            ))
+        })?;
+        let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
+        let cache = load_directory_cache(state_store.as_ref(), now)?;
+        if let Some(pinned) = cache.pinned_node()
+            && pinned != node_id
+        {
+            return Err(IrohError::State(
+                "directory state belongs to a different node identity".to_owned(),
+            ));
+        }
         let transport = server_transport_config(config.max_concurrent_streams)?;
         let endpoint = bind_endpoint_with_alpns_and_transport(
             secret_key,
@@ -3066,50 +3339,19 @@ impl IrohNode {
             Some(transport),
         )
         .await?;
-
-        let initial = tokio::time::timeout(config.io_timeout, manifests.manifests()).await;
-        let initial = match initial {
-            Ok(Ok(manifests)) => manifests,
-            Ok(Err(err)) => {
-                endpoint.close().await;
-                return Err(IrohError::Manifest(err.to_string()));
-            }
-            Err(_) => {
-                endpoint.close().await;
-                return Err(IrohError::Config(
-                    "manifest source timed out during startup".to_owned(),
-                ));
-            }
-        };
-        let initial = match validate_served_manifests(initial, node_id) {
-            Ok(manifests) => manifests,
-            Err(err) => {
-                endpoint.close().await;
-                return Err(IrohError::Config(format!(
-                    "endpoint identity does not match served manifests: {err}"
-                )));
-            }
-        };
-        let now = match unix_ms_now() {
-            Ok(now) => now,
-            Err(err) => {
-                endpoint.close().await;
-                return Err(IrohError::Manifest(err.to_string()));
-            }
-        };
-        let cache = match build_initial_cache(initial, revocations, node_id, now) {
+        let cache = match apply_initial_directory_state(cache, initial, revocations, node_id, now) {
             Ok(cache) => cache,
             Err(err) => {
                 endpoint.close().await;
                 return Err(err);
             }
         };
-
+        let directory_cache = DirectoryCacheHandle::from_arc(Arc::new(Mutex::new(cache)));
         let state = Arc::new(NodeState {
             node_id,
             service,
             manifests,
-            directory: Mutex::new(cache),
+            directory: directory_cache.clone(),
             mesh: None,
             abuse,
             config,
@@ -3174,6 +3416,7 @@ impl IrohNode {
             endpoint,
             router,
             node_id,
+            directory_cache,
             mesh_cache: None,
             state,
         })
@@ -3194,18 +3437,53 @@ impl IrohNode {
         manifests: Arc<dyn ManifestSource>,
         mesh: MeshServerConfig,
     ) -> Result<Self, IrohError> {
+        Self::start_mesh_impl(secret_key, config, service, manifests, mesh, None).await
+    }
+
+    /// Like [`Self::start_mesh`], persisting mesh membership/revocation/
+    /// tombstone state in `state` (`mesh.snapshot`). The persisted mesh id and
+    /// pinned node id must match the invite; a renewed invite nonce for the
+    /// same node id rotates the pinned invite while preserving floors.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::start_mesh`], plus
+    /// [`IrohError::State`] for state load/persist/identity/mesh mismatch.
+    pub async fn start_mesh_with_state(
+        secret_key: SecretKey,
+        config: IrohServerConfig,
+        service: Arc<dyn NodeService>,
+        manifests: Arc<dyn ManifestSource>,
+        mesh: MeshServerConfig,
+        state: Arc<Store>,
+    ) -> Result<Self, IrohError> {
+        Self::start_mesh_impl(secret_key, config, service, manifests, mesh, Some(state)).await
+    }
+
+    async fn start_mesh_impl(
+        secret_key: SecretKey,
+        config: IrohServerConfig,
+        service: Arc<dyn NodeService>,
+        manifests: Arc<dyn ManifestSource>,
+        mesh: MeshServerConfig,
+        state_store: Option<Arc<Store>>,
+    ) -> Result<Self, IrohError> {
         config.validate()?;
         let abuse = AbuseState::new(&config)?;
         let endpoint_id = secret_key.public();
         let node_id = NodeId::new(*endpoint_id.as_bytes());
         let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
-        let cache = build_initial_mesh_cache(&mesh, node_id, now)?;
+        let revocations = validate_mesh_server_config(&mesh, node_id, now)?;
         let initial = load_initial_manifests(&manifests, node_id, config.io_timeout).await?;
-        let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
-        observe_own_mesh_members(&cache, &mesh.invite, node_id, initial, now)?;
-        // Bind only after mesh config, initial revocations, manifest source and
-        // own member validation have succeeded, so invalid startup has no
-        // network side effects.
+        let mesh_id = mesh.invite.mesh_id();
+        let cache = load_mesh_cache(state_store.as_ref(), mesh_id, now)?;
+        if let Some((pinned_node, _)) = cache.pinned_self()
+            && pinned_node != node_id
+        {
+            return Err(IrohError::State(
+                "mesh state belongs to a different node identity".to_owned(),
+            ));
+        }
         let transport = server_transport_config(config.max_concurrent_streams)?;
         let endpoint = bind_endpoint_with_alpns_and_transport(
             secret_key,
@@ -3214,16 +3492,36 @@ impl IrohNode {
             Some(transport),
         )
         .await?;
+        let cache = match apply_initial_mesh_state(cache, &mesh.invite, revocations, node_id, now) {
+            Ok(cache) => cache,
+            Err(err) => {
+                endpoint.close().await;
+                return Err(err);
+            }
+        };
+        let cache = Arc::new(Mutex::new(cache));
+        let now = match unix_ms_now() {
+            Ok(now) => now,
+            Err(err) => {
+                endpoint.close().await;
+                return Err(IrohError::Manifest(err.to_string()));
+            }
+        };
+        if let Err(err) = observe_own_mesh_members(&cache, &mesh.invite, node_id, initial, now) {
+            endpoint.close().await;
+            return Err(err);
+        }
 
         let mesh_state = Arc::new(MeshNodeState {
             invite: mesh.invite,
             cache: cache.clone(),
         });
+        let directory_cache = DirectoryCacheHandle::new(DirectoryCache::new());
         let state = Arc::new(NodeState {
             node_id,
             service,
             manifests,
-            directory: Mutex::new(DirectoryCache::new()),
+            directory: directory_cache.clone(),
             mesh: Some(mesh_state),
             abuse,
             config,
@@ -3276,6 +3574,7 @@ impl IrohNode {
             endpoint,
             router,
             node_id,
+            directory_cache,
             mesh_cache: Some(MeshCacheHandle::from_arc(cache)),
             state,
         })
@@ -3285,6 +3584,15 @@ impl IrohNode {
     #[must_use]
     pub fn metrics(&self) -> ServerMetricsSnapshot {
         self.state.metrics()
+    }
+
+    /// Shared directory cache handle for this node. Pass it to
+    /// [`crate::IrohClient::bind_with_cache_and_state`] so an in-process client
+    /// shares freshness/revocation observations and never writes an independent
+    /// `directory.snapshot`.
+    #[must_use]
+    pub fn directory_cache_handle(&self) -> DirectoryCacheHandle {
+        self.directory_cache.clone()
     }
 
     /// Shared mesh cache handle for this node in mesh mode, or `None` for a

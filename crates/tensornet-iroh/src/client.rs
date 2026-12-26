@@ -10,11 +10,14 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tensornet_core::{NodeId, RequestId};
 use tensornet_net::{
     DeltaSender, Directory, DirectoryCache, DirectoryView, InferRequest, InferResponse,
-    MAX_OUTPUT_BYTES, MeshDelegation, MeshDirectoryCache, NetError, NodeTransport, ObserveOutcome,
-    SignedMeshInvite, SignedMeshRevocation, SignedNodeManifest, SignedRevocation, WireBody,
-    WireError, WireFrame, canonicalize_mesh_revocations, read_frame, unix_ms_now, write_frame,
+    MAX_OUTPUT_BYTES, MeshDelegation, MeshDirectoryCache, MeshError, NetError, NodeTransport,
+    ObserveOutcome, SignedMeshInvite, SignedMeshRevocation, SignedNodeManifest, SignedRevocation,
+    WireBody, WireError, WireFrame, canonicalize_mesh_revocations, read_frame, unix_ms_now,
+    write_frame,
 };
+use tensornet_store::Store;
 
+use crate::cache::DirectoryCacheHandle;
 use crate::directory::{
     DirectoryMessage, DirectoryMessageV2, MAX_MANIFESTS_PER_RESPONSE, encode_directory_v2_frame,
     pack_directory_view, read_directory_frame, read_directory_v2_frame, write_directory_frame,
@@ -79,7 +82,7 @@ pub struct IrohClient {
     config: IrohClientConfig,
     pool: Arc<ConnectionPool>,
     peers: RwLock<BTreeMap<NodeId, EndpointAddr>>,
-    directory: Mutex<DirectoryCache>,
+    directory: DirectoryCacheHandle,
     mesh: Option<MeshClientState>,
 }
 
@@ -162,10 +165,8 @@ fn lock_peers(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn lock_directory(directory: &Mutex<DirectoryCache>) -> std::sync::MutexGuard<'_, DirectoryCache> {
-    directory
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn lock_directory(directory: &DirectoryCacheHandle) -> std::sync::MutexGuard<'_, DirectoryCache> {
+    directory.lock()
 }
 
 impl IrohClient {
@@ -182,8 +183,66 @@ impl IrohClient {
         config: IrohClientConfig,
         bootstraps: Vec<EndpointAddr>,
     ) -> Result<Self, IrohError> {
+        let directory = DirectoryCacheHandle::new(DirectoryCache::new());
+        Self::bind_with_handle(secret_key, config, bootstraps, directory, None).await
+    }
+
+    /// Binds a standalone client with a persisted directory cache loaded from
+    /// `state` (`directory.snapshot`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrohError::State`] for corrupt/claimed state, or the same
+    /// errors as [`Self::bind`].
+    pub async fn bind_with_state(
+        secret_key: SecretKey,
+        config: IrohClientConfig,
+        bootstraps: Vec<EndpointAddr>,
+        state: Arc<Store>,
+    ) -> Result<Self, IrohError> {
+        config.validate()?;
+        let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
+        let cache = DirectoryCache::load(Arc::clone(&state), now)
+            .map_err(|err| IrohError::State(format!("cannot load directory state: {err}")))?;
+        let directory = DirectoryCacheHandle::new(cache);
+        Self::bind_with_handle(secret_key, config, bootstraps, directory, Some(state)).await
+    }
+
+    /// Binds a client sharing `cache` (for example
+    /// [`crate::IrohNode::directory_cache_handle`]) and attaching `state` to
+    /// that shared cache. Used when a node and in-process client share
+    /// `directory.snapshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrohError::State`] for state attach/claim errors, or the same
+    /// errors as [`Self::bind`].
+    pub async fn bind_with_cache_and_state(
+        secret_key: SecretKey,
+        config: IrohClientConfig,
+        bootstraps: Vec<EndpointAddr>,
+        cache: DirectoryCacheHandle,
+        state: Arc<Store>,
+    ) -> Result<Self, IrohError> {
+        Self::bind_with_handle(secret_key, config, bootstraps, cache, Some(state)).await
+    }
+
+    async fn bind_with_handle(
+        secret_key: SecretKey,
+        config: IrohClientConfig,
+        bootstraps: Vec<EndpointAddr>,
+        directory: DirectoryCacheHandle,
+        state: Option<Arc<Store>>,
+    ) -> Result<Self, IrohError> {
         config.validate()?;
         let endpoint = bind_endpoint(secret_key, &config.endpoint).await?;
+        let attach_result = state.map(|store| directory.lock().attach_store(store));
+        if let Some(Err(error)) = attach_result {
+            endpoint.close().await;
+            return Err(IrohError::State(format!(
+                "cannot attach directory state: {error}"
+            )));
+        }
         let pool = Arc::new(ConnectionPool::new(
             endpoint.clone(),
             config.connect_timeout,
@@ -198,7 +257,7 @@ impl IrohClient {
             config,
             pool,
             peers: RwLock::new(peers),
-            directory: Mutex::new(DirectoryCache::new()),
+            directory,
             mesh: None,
         })
     }
@@ -241,6 +300,61 @@ impl IrohClient {
         mesh: MeshClientConfig,
         cache: MeshCacheHandle,
     ) -> Result<Self, IrohError> {
+        Self::bind_mesh_with_cache_impl(secret_key, config, bootstraps, mesh, cache, None).await
+    }
+
+    /// Binds a private-mesh client sharing `cache` and attaching `state` for
+    /// persistent mesh membership/revocation/tombstone state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrohError::State`] for attach/claim/persist/mismatch errors, or
+    /// the same errors as [`Self::bind_mesh_with_cache`].
+    pub async fn bind_mesh_with_cache_and_state(
+        secret_key: SecretKey,
+        config: IrohClientConfig,
+        bootstraps: Vec<EndpointAddr>,
+        mesh: MeshClientConfig,
+        cache: MeshCacheHandle,
+        state: Arc<Store>,
+    ) -> Result<Self, IrohError> {
+        Self::bind_mesh_with_cache_impl(secret_key, config, bootstraps, mesh, cache, Some(state))
+            .await
+    }
+
+    /// Binds a private-mesh client with a fresh cache loaded from `state`
+    /// (`mesh.snapshot`). A renewed invite for the same invitee rotates the
+    /// pinned invite while preserving revocation/tombstone floors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IrohError::State`] for state load/attach/persist/mismatch
+    /// errors, or the same errors as [`Self::bind_mesh_with_cache`].
+    pub async fn bind_mesh_with_state(
+        secret_key: SecretKey,
+        config: IrohClientConfig,
+        bootstraps: Vec<EndpointAddr>,
+        mesh: MeshClientConfig,
+        state: Arc<Store>,
+    ) -> Result<Self, IrohError> {
+        config.validate()?;
+        let mesh_id = mesh.delegation.invite.mesh_id();
+        let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
+        let cache = MeshDirectoryCache::load(Arc::clone(&state), mesh_id, now)
+            .map_err(|err| IrohError::State(format!("cannot load mesh state: {err}")))?;
+        let cache = MeshCacheHandle::from_arc(Arc::new(Mutex::new(cache)));
+        Self::bind_mesh_with_cache_impl(secret_key, config, bootstraps, mesh, cache, Some(state))
+            .await
+    }
+
+    async fn bind_mesh_with_cache_impl(
+        secret_key: SecretKey,
+        config: IrohClientConfig,
+        bootstraps: Vec<EndpointAddr>,
+        mesh: MeshClientConfig,
+        cache: MeshCacheHandle,
+        state: Option<Arc<Store>>,
+    ) -> Result<Self, IrohError> {
         config.validate()?;
         let endpoint_id = secret_key.public();
         let client_node = NodeId::new(*endpoint_id.as_bytes());
@@ -263,20 +377,56 @@ impl IrohClient {
             .map_err(|err| IrohError::Mesh(format!("invalid initial mesh revocation: {err}")))?;
         {
             let mut guard = cache.lock();
+            if let Some(store) = state.as_ref() {
+                guard
+                    .attach_store(Arc::clone(store))
+                    .map_err(|err| IrohError::State(format!("cannot attach mesh state: {err}")))?;
+            }
             if guard.mesh_id() != mesh_id {
-                return Err(IrohError::Mesh(
-                    "mesh cache does not match the delegation mesh".to_owned(),
-                ));
+                return if state.is_some() {
+                    Err(IrohError::State(
+                        "mesh state does not match the delegation mesh".to_owned(),
+                    ))
+                } else {
+                    Err(IrohError::Mesh(
+                        "mesh cache does not match the delegation mesh".to_owned(),
+                    ))
+                };
             }
             let expected_pin = (invite.invitee(), invite.nonce());
             match guard.pinned_self() {
                 Some(existing) if existing == expected_pin => {}
-                Some(_) => {
-                    return Err(IrohError::Mesh(
-                        "mesh cache is pinned to a different node or invite".to_owned(),
-                    ));
+                Some((pinned_node, _)) if state.is_some() && pinned_node == expected_pin.0 => {
+                    guard
+                        .rotate_pinned_invite(expected_pin.0, expected_pin.1)
+                        .map_err(|err| match err {
+                            MeshError::Persistence(_) | MeshError::InvalidState(_) => {
+                                IrohError::State(format!("cannot rotate mesh invite state: {err}"))
+                            }
+                            other => IrohError::Mesh(other.to_string()),
+                        })?;
                 }
-                None => guard.pin_self(expected_pin.0, expected_pin.1),
+                Some(_) => {
+                    return if state.is_some() {
+                        Err(IrohError::State(
+                            "mesh state is pinned to a different node or invite".to_owned(),
+                        ))
+                    } else {
+                        Err(IrohError::Mesh(
+                            "mesh cache is pinned to a different node or invite".to_owned(),
+                        ))
+                    };
+                }
+                None => {
+                    guard
+                        .pin_self(expected_pin.0, expected_pin.1)
+                        .map_err(|err| match err {
+                            MeshError::Persistence(_) => {
+                                IrohError::State(format!("cannot persist mesh state: {err}"))
+                            }
+                            other => IrohError::Mesh(other.to_string()),
+                        })?
+                }
             }
             for revocation in canonical {
                 match guard.observe_revocation(revocation, now) {
@@ -289,6 +439,9 @@ impl IrohClient {
                     ) => {}
                     Ok(ObserveOutcome::CapacityReached) => {
                         return Err(IrohError::Mesh("mesh revocation cache is full".to_owned()));
+                    }
+                    Err(err) if err.is_persistence() => {
+                        return Err(IrohError::State("mesh state persistence failed".to_owned()));
                     }
                     Err(err) => return Err(IrohError::Mesh(err.to_string())),
                 }
@@ -314,7 +467,7 @@ impl IrohClient {
             config,
             pool,
             peers: RwLock::new(peers),
-            directory: Mutex::new(DirectoryCache::new()),
+            directory: DirectoryCacheHandle::new(DirectoryCache::new()),
             mesh: Some(MeshClientState {
                 delegation: mesh.delegation,
                 invite,
@@ -367,6 +520,9 @@ impl IrohClient {
                 Err(IrohError::Revocation("revocation cache is full".to_owned()))
             }
             Ok(_) => Ok(()),
+            Err(err) if err.is_persistence() => Err(IrohError::State(
+                "directory state persistence failed".to_owned(),
+            )),
             Err(err) => Err(IrohError::Revocation(err.to_string())),
         }
     }
@@ -394,6 +550,9 @@ impl IrohClient {
                 Err(IrohError::Mesh("mesh revocation cache is full".to_owned()))
             }
             Ok(_) => Ok(()),
+            Err(err) if err.is_persistence() => {
+                Err(IrohError::State("mesh state persistence failed".to_owned()))
+            }
             Err(err) => Err(IrohError::Mesh(err.to_string())),
         }
     }
@@ -515,7 +674,11 @@ impl IrohClient {
                             .to_owned(),
                     ));
                 }
-                lock_directory(&self.directory).merge_records(view, now);
+                lock_directory(&self.directory)
+                    .merge_records(view, now)
+                    .map_err(|_| {
+                        IrohError::State("directory state persistence failed".to_owned())
+                    })?;
                 Ok(())
             }
             Some(DirectoryMessageV2::Error(remote)) => Err(IrohError::Remote(remote)),
@@ -611,7 +774,13 @@ impl IrohClient {
                 ));
             }
             for manifest in manifests {
-                let _ = cache.observe_manifest(manifest, now);
+                if let Err(err) = cache.observe_manifest(manifest, now)
+                    && err.is_persistence()
+                {
+                    return Err(IrohError::State(
+                        "directory state persistence failed".to_owned(),
+                    ));
+                }
             }
             Ok(())
         };
@@ -646,6 +815,7 @@ impl IrohClient {
                     Ok(connection) => self.directory_v2_legacy(connection, bootstrap_node).await,
                     Err(IrohError::Connect(v2_error)) => match self.sync_v1_from(bootstrap).await {
                         Ok(()) => Ok(()),
+                        Err(IrohError::State(message)) => Err(IrohError::State(message)),
                         Err(v1_error) => Err(IrohError::Connect(format!(
                             "v2 directory: {mux_error}; legacy v2: {v2_error}; v1 fallback: {v1_error}"
                         ))),
@@ -767,9 +937,17 @@ impl IrohClient {
                             .to_owned(),
                     ));
                 }
-                mesh.cache.lock().merge_view(view, now).map_err(|err| {
-                    IrohError::Protocol(format!("mesh directory merge failed: {err}"))
-                })?;
+                mesh.cache
+                    .lock()
+                    .merge_view(view, now)
+                    .map_err(|err| match err {
+                        MeshError::Persistence(_) | MeshError::InvalidState(_) => {
+                            IrohError::State("mesh state persistence failed".to_owned())
+                        }
+                        other => {
+                            IrohError::Protocol(format!("mesh directory merge failed: {other}"))
+                        }
+                    })?;
                 Ok(())
             }
             Some(MeshDirectoryMessage::Error(remote)) => Err(IrohError::Remote(remote)),

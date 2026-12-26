@@ -1,10 +1,13 @@
 //! Integration tests for M4-E-2 client connection pooling, multiplexed RPC
 //! routing, timeout coverage and legacy ALPN fallback.
 
+use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use iroh::endpoint::{Connection, presets};
@@ -29,6 +32,7 @@ use tensornet_net::{
     split_text_chunks, unix_ms_now, write_frame,
 };
 use tensornet_node::Worker;
+use tensornet_store::Store;
 use tokio::sync::{Semaphore, mpsc};
 
 fn device() -> DeviceProfile {
@@ -804,6 +808,63 @@ async fn directory_legacy_v2_and_v1_fallbacks_work_unpooled() {
     assert_eq!(v1_connections.load(Ordering::SeqCst), 1);
     client.close().await;
     router_v1.shutdown().await.expect("shutdown v1 server");
+}
+
+#[tokio::test]
+async fn legacy_v1_fallback_propagates_state_errors() {
+    let now = unix_ms_now().expect("clock");
+    let manifest_v1 = signed_manifest(132, now);
+    let endpoint_v1 = raw_endpoint(132, vec![ALPN_DIRECTORY]).await;
+    let addr_v1 = endpoint_v1.addr();
+    let v1_connections = Arc::new(AtomicUsize::new(0));
+    let router_v1 = Router::builder(endpoint_v1)
+        .accept(
+            ALPN_DIRECTORY,
+            RawDirectoryV1Handler {
+                message: DirectoryMessage::ManifestResponse(vec![manifest_v1]),
+                connections: Arc::clone(&v1_connections),
+            },
+        )
+        .spawn();
+    let base = std::env::temp_dir().join(format!(
+        "tensornet-iroh-v1-state-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    fs::create_dir_all(&base).expect("temp dir");
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let state = base.join("state");
+    let store = Arc::new(Store::open(&state).expect("open store"));
+    let client = IrohClient::bind_with_state(
+        secret(133),
+        client_config(),
+        vec![addr_v1],
+        Arc::clone(&store),
+    )
+    .await
+    .expect("bind state client");
+    // Block snapshot persistence so observing the valid v1 manifest fails.
+    fs::create_dir(state.join("directory.snapshot")).expect("block snapshot");
+    let error = client
+        .directory_view()
+        .await
+        .expect_err("v1 state persistence failure");
+    let message = error.to_string();
+    assert!(matches!(error, NetError::Transport(_)), "{error:?}");
+    assert!(
+        message.contains("state persistence error: directory state persistence failed"),
+        "{message}"
+    );
+    assert!(!message.contains("v1 fallback"), "{message}");
+    assert_eq!(v1_connections.load(Ordering::SeqCst), 1);
+    client.close().await;
+    drop(client);
+    drop(store);
+    router_v1.shutdown().await.expect("shutdown v1 server");
+    let _ = fs::remove_dir_all(Path::new(&base));
 }
 
 #[tokio::test]
