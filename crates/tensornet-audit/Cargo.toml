@@ -12,7 +12,9 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+hex.workspace = true
 serde.workspace = true
+tensornet-store = { path = "../tensornet-store" }
 tensornet-core = { path = "../tensornet-core" }
 tensornet-crypto = { path = "../tensornet-crypto" }
 tensornet-engine = { path = "../tensornet-engine" }
@@ -20,4 +22,5 @@ tensornet-trust = { path = "../tensornet-trust" }
 thiserror.workspace = true
 
 [dev-dependencies]
+blake3.workspace = true
 tokio.workspace = true

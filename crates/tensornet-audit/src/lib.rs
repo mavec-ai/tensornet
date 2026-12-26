@@ -14,9 +14,14 @@
 
 pub mod record;
 pub mod replay;
+pub mod store;
 
 pub use record::*;
 pub use replay::*;
+pub use store::*;
+
+#[cfg(test)]
+mod store_tests;
 
 #[cfg(test)]
 mod tests;
