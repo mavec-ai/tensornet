@@ -812,5 +812,7 @@ across meshes; no partial multi-mesh support is implied by M4-E-2.
   (first and restarted node both returned `"warm credit quiet quiet"`; restarted node retained
   `LOCK`/`worker.key`/`client.key`/`ledger.0.wal` [430 B]/`audit.0.wal`/`directory.snapshot`
   [589 B]); no leftover processes/llama-server.
-- CI: pending Task 9 (docs commit/run id/duration/status recorded in the follow-up
-  `docs: record M6-B CI verification` commit).
+- CI: docs commit `33c9d3f` (covering feature commits `a5ed056`, `9f906e2`, `04ff97d`,
+  `e9c593e`, `0c0f34e`, `0b9114d`, `4c88c63`) pushed to `origin/main`; GitHub Actions run
+  `51983975950` (`main CI`: fmt, clippy, test, docs) completed **success** in 2m24s; this
+  follow-up `docs: record M6-B CI verification` commit records the run.

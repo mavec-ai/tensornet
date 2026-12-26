@@ -241,17 +241,17 @@
 - [x] **Step 1: Update docs** per spec §6:
   - README status/quick start `--state-dir` usage/files/residuals; architecture store crate, durable ledger/audit/directory/mesh, iroh state constructors/handles, extension table; protocol local persistence formats/state dir/no wire change; threat-model new mitigations + explicit residuals (local single-writer, no replication/disk-loss, no rate/abort persistence, no global starter pool, no audit wire RPC, client.key deletion resets starter, remote-offer write amplification, backward clock fail-closed, mesh rotation cap residual); roadmap M6-B delivered record.
   - Spec delivered record; plan checkboxes/delivered record.
-- [ ] **Step 2: Fresh subagent docs review**; fix/re-review to no findings.
-- [ ] **Step 3: Commit** `docs: document M6-B persistence and restart safety`.
+- [x] **Step 2: Fresh subagent docs review**; fix/re-review to no findings.
+- [x] **Step 3: Commit** `docs: document M6-B persistence and restart safety`.
 
 ---
 
 ### Task 9: Push, CI, CI record
 
-- [ ] **Step 1: Final verification on committed code**: full gates, env-gated real tests (llama 5/5, iroh `real_llama` 2/2), CLI evidence (`demo --state-dir` twice, lock rejection, corrupt state fail-closed, P2P two-process restart with state dirs, no leftover llama-server).
-- [ ] **Step 2: Push `origin/main`**; monitor GitHub Actions until green; fix failures if any.
-- [ ] **Step 3: Fill CI placeholders** in roadmap/spec/plan (pushed docs commit id, run id/duration/status), commit `docs: record M6-B CI verification`, push, monitor follow-up CI green.
-- [ ] **Step 4: Verify clean tree, no leftover processes, update ledger.**
+- [x] **Step 1: Final verification on committed code**: full gates, env-gated real tests (llama 5/5, iroh `real_llama` 2/2), CLI evidence (`demo --state-dir` twice, lock rejection, corrupt state fail-closed, P2P two-process restart with state dirs, no leftover llama-server).
+- [x] **Step 2: Push `origin/main`**; monitor GitHub Actions until green; fix failures if any.
+- [x] **Step 3: Fill CI placeholders** in roadmap/spec/plan (pushed docs commit id, run id/duration/status), commit `docs: record M6-B CI verification`, push, monitor follow-up CI green.
+- [x] **Step 4: Verify clean tree, no leftover processes, update ledger.**
 
 ---
 
@@ -302,5 +302,7 @@ CLI evidence: `demo --state-dir` twice (same ids, persisted balances, audit WAL)
   unchanged; two-process mock P2P restart with state dirs and seeded revocation (both runs
   `"warm credit quiet quiet"`; restarted node retained `LOCK`/keys/`ledger.0.wal` [430 B]/
   `audit.0.wal`/`directory.snapshot` [589 B]); no leftover processes.
-- CI: pending Task 9 (docs commit/run id/duration/status recorded in the follow-up
-  `docs: record M6-B CI verification` commit).
+- CI: docs commit `33c9d3f` (covering feature commits `a5ed056`, `9f906e2`, `04ff97d`,
+  `e9c593e`, `0c0f34e`, `0b9114d`, `4c88c63`) pushed to `origin/main`; GitHub Actions run
+  `51983975950` (`main CI`: fmt, clippy, test, docs) completed **success** in 2m24s; this
+  follow-up `docs: record M6-B CI verification` commit records the run.
