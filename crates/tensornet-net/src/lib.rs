@@ -10,6 +10,7 @@ pub mod directory;
 pub mod manifest;
 pub mod mesh;
 pub mod revocation;
+pub mod shard;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -180,6 +181,17 @@ pub trait NodeTransport: Send + Sync {
         forward_text_deltas(&deltas, &response.output).await;
         Ok(response)
     }
+
+    /// Sends one layer-shard RPC to `node`.
+    ///
+    /// The default implementation reports that shard RPCs are unsupported.
+    async fn shard(
+        &self,
+        _node: NodeId,
+        _request: shard::ShardRequest,
+    ) -> Result<shard::ShardResponse, NetError> {
+        Err(NetError::Transport("shard RPC is not supported".to_owned()))
+    }
 }
 
 /// Server side of a node: handles inference requests.
@@ -203,6 +215,23 @@ pub trait NodeService: Send + Sync {
         let response = self.infer(request).await?;
         forward_text_deltas(&deltas, &response.output).await;
         Ok(response)
+    }
+
+    /// Serves one layer-shard RPC from a trusted local caller (no remote
+    /// owner identity). Services that do not support sharding return the
+    /// default handler error.
+    async fn shard(&self, _request: shard::ShardRequest) -> Result<shard::ShardResponse, NetError> {
+        Err(NetError::Handler("shard RPC is not supported".to_owned()))
+    }
+
+    /// Serves one layer-shard RPC from authenticated remote `caller`.
+    /// Defaults to [`Self::shard`] for services that do not use ownership.
+    async fn shard_from(
+        &self,
+        _caller: NodeId,
+        request: shard::ShardRequest,
+    ) -> Result<shard::ShardResponse, NetError> {
+        self.shard(request).await
     }
 }
 
@@ -323,6 +352,51 @@ impl LocalNetwork {
             return Err(NetError::Handler("node identity is revoked".to_owned()));
         }
         Ok(())
+    }
+
+    /// Routes one shard RPC to `node` through the shard frame codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetError::UnknownNode`] for a missing node,
+    /// [`NetError::Wire`] for invalid request/response frames or fields,
+    /// [`NetError::Remote`] when the handler failed, and
+    /// [`NetError::Handler`] when the node identity is revoked.
+    pub async fn shard(
+        &self,
+        node: NodeId,
+        request: shard::ShardRequest,
+    ) -> Result<shard::ShardResponse, NetError> {
+        let service = {
+            let nodes = self.nodes.read().await;
+            nodes
+                .get(&node)
+                .map(|registered| Arc::clone(&registered.service))
+                .ok_or(NetError::UnknownNode(node))?
+        };
+        self.reject_if_revoked(node).await?;
+        let request_bytes = shard::encode_shard_request_frame(&request).map_err(NetError::Wire)?;
+        let request = shard::decode_shard_request_frame(&request_bytes).map_err(NetError::Wire)?;
+        let request_id = request.request_id().clone();
+        let reply = match service.shard(request).await {
+            Ok(response) => shard::ShardReply::Ok(response),
+            Err(NetError::Handler(message)) => shard::ShardReply::Error(RemoteError::new(
+                Some(request_id),
+                RemoteErrorCode::HandlerFailed,
+                message,
+            )),
+            Err(other) => shard::ShardReply::Error(RemoteError::new(
+                Some(request_id),
+                RemoteErrorCode::Internal,
+                other.to_string(),
+            )),
+        };
+        let reply_bytes = shard::encode_shard_reply_frame(&reply).map_err(NetError::Wire)?;
+        let reply = shard::decode_shard_reply_frame(&reply_bytes).map_err(NetError::Wire)?;
+        match reply {
+            shard::ShardReply::Ok(response) => Ok(response),
+            shard::ShardReply::Error(error) => Err(NetError::Remote(error)),
+        }
     }
 
     /// Replaces the registered manifest for an existing node with a freshly
@@ -583,6 +657,14 @@ impl NodeTransport for LocalNetwork {
         deltas: DeltaSender,
     ) -> Result<InferResponse, NetError> {
         LocalNetwork::infer_stream(self, node, request, deltas).await
+    }
+
+    async fn shard(
+        &self,
+        node: NodeId,
+        request: shard::ShardRequest,
+    ) -> Result<shard::ShardResponse, NetError> {
+        LocalNetwork::shard(self, node, request).await
     }
 }
 
