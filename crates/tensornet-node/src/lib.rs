@@ -22,7 +22,8 @@ use tensornet_core::{
 };
 use tensornet_crypto::{Identity, SignedReceipt, digest, messages_digest, sign_receipt};
 use tensornet_engine::shard::{
-    REFERENCE_MAX_SEQUENCE, REFERENCE_MODEL_ID, ShardEngine, reference_model, reference_tokenize,
+    DraftProposer, REFERENCE_MAX_SEQUENCE, REFERENCE_MODEL_ID, ShardEngine, reference_model,
+    reference_tokenize,
 };
 use tensornet_engine::{Engine, Generation};
 use tensornet_ledger::{Account, Ledger, LedgerError};
@@ -41,6 +42,9 @@ use tokio::sync::mpsc;
 pub mod local;
 pub mod ring;
 pub mod shard;
+
+/// Maximum speculative draft tokens per ring round.
+pub const MAX_SPECULATION_TOKENS: u32 = 16;
 
 /// Errors from coordinator / worker orchestration.
 #[derive(Debug, Error)]
@@ -388,6 +392,8 @@ pub struct Coordinator {
     ledger: Mutex<Ledger>,
     audit: AuditSelector,
     max_attempts: usize,
+    speculation_k: u32,
+    draft: Option<Arc<dyn DraftProposer>>,
 }
 
 impl Coordinator {
@@ -418,7 +424,30 @@ impl Coordinator {
             ledger: Mutex::new(ledger),
             audit,
             max_attempts: 3,
+            speculation_k: 0,
+            draft: None,
         })
+    }
+
+    /// Enables speculative drafting with `k` draft tokens per round.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError::InvalidRequest`] unless `k` is in
+    /// `1..=MAX_SPECULATION_TOKENS`.
+    pub fn with_speculation(
+        mut self,
+        k: u32,
+        draft: Arc<dyn DraftProposer>,
+    ) -> Result<Self, NodeError> {
+        if k == 0 || k > MAX_SPECULATION_TOKENS {
+            return Err(NodeError::InvalidRequest(format!(
+                "speculation k must be 1..={MAX_SPECULATION_TOKENS}, got {k}"
+            )));
+        }
+        self.speculation_k = k;
+        self.draft = Some(draft);
+        Ok(self)
     }
 
     /// Client node id.

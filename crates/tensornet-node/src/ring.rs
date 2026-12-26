@@ -1,17 +1,19 @@
 //! Layer-sharded ring coordinator (fit-first placement, execution, receipts).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tensornet_core::{NodeId, RequestId, ShardForwardInput, ShardForwardOutput};
 use tensornet_crypto::{digest, messages_digest};
 use tensornet_engine::shard::{
     REFERENCE_HIDDEN, REFERENCE_VOCAB, reference_argmax, reference_detokenize,
+    reference_token_valid,
 };
 use tensornet_net::shard::{
-    ShardClose, ShardFinalize, ShardForward, ShardOpen, ShardRequest, ShardResponse,
+    ShardClose, ShardFinalize, ShardForward, ShardOpen, ShardRequest, ShardResponse, ShardRollback,
 };
-use tensornet_net::{DeltaSender, MAX_OUTPUT_BYTES, NetError};
+use tensornet_net::{DeltaSender, MAX_OUTPUT_BYTES, NetError, NodeTransport};
 use tensornet_sched::{RingPlan, plan_ring};
 use tensornet_trust::audit_seed_for;
 
@@ -59,6 +61,84 @@ fn map_call_failure(node: NodeId, error: NetError, emitted_any: bool) -> RingFai
         }
         other => stage_failure(node, other.to_string(), emitted_any),
     }
+}
+
+struct RingCleanupGuard {
+    transport: Arc<dyn NodeTransport>,
+    request_id: RequestId,
+    contacted: Vec<(NodeId, u32)>,
+    armed: bool,
+}
+
+impl RingCleanupGuard {
+    fn new(transport: Arc<dyn NodeTransport>, request_id: RequestId) -> Self {
+        Self {
+            transport,
+            request_id,
+            contacted: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn push(&mut self, node: NodeId, chunk: u32) {
+        self.contacted.push((node, chunk));
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RingCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.contacted.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let transport = Arc::clone(&self.transport);
+        let request_id = self.request_id.clone();
+        let contacted = self.contacted.clone();
+        drop(handle.spawn(async move {
+            for (node, chunk) in contacted {
+                let request = ShardRequest::Close(ShardClose {
+                    request_id: request_id.clone(),
+                    chunk,
+                });
+                let _ = tokio::time::timeout(RING_CLEANUP_TIMEOUT, transport.shard(node, request))
+                    .await;
+            }
+        }));
+    }
+}
+
+fn argmax_logit_row(
+    values: &[f32],
+    row: usize,
+    node: NodeId,
+    emitted_any: bool,
+) -> Result<u32, RingFailure> {
+    let width = REFERENCE_VOCAB as usize;
+    let start = row
+        .checked_mul(width)
+        .ok_or_else(|| stage_failure(node, "unexpected shard response", emitted_any))?;
+    let end = start
+        .checked_add(width)
+        .ok_or_else(|| stage_failure(node, "unexpected shard response", emitted_any))?;
+    let slice = values
+        .get(start..end)
+        .ok_or_else(|| stage_failure(node, "unexpected shard response", emitted_any))?;
+    let token =
+        reference_argmax(slice).map_err(|err| stage_failure(node, err.to_string(), emitted_any))?;
+    if !reference_token_valid(token) {
+        return Err(stage_failure(
+            node,
+            "invalid reference output token",
+            emitted_any,
+        ));
+    }
+    Ok(token)
 }
 
 fn validate_ring_forward_output(
@@ -258,7 +338,8 @@ impl Coordinator {
         prompt_tokens: u32,
         deltas: Option<&DeltaSender>,
     ) -> Result<ChatOutcome, RingAttemptError> {
-        let mut contacted = Vec::new();
+        let mut guard =
+            RingCleanupGuard::new(Arc::clone(&self.transport), prepared.request_id.clone());
         let result = self
             .execute_ring_inner(
                 prepared,
@@ -266,17 +347,23 @@ impl Coordinator {
                 ring_context,
                 prompt_tokens,
                 deltas,
-                &mut contacted,
+                &mut guard,
             )
             .await;
         match result {
-            Ok(outcome) => Ok(outcome),
+            Ok(outcome) => {
+                guard.disarm();
+                Ok(outcome)
+            }
             Err(RingFailure::Stage {
                 node,
                 message,
                 emitted_any,
             }) => {
-                let close_failed = self.close_contacted(&contacted, &prepared.request_id).await;
+                let close_failed = self
+                    .close_contacted(&guard.contacted, &prepared.request_id)
+                    .await;
+                guard.disarm();
                 Err(RingAttemptError::Stage {
                     node,
                     message,
@@ -285,12 +372,16 @@ impl Coordinator {
                 })
             }
             Err(RingFailure::Fatal(err)) => {
-                let _ = self.close_contacted(&contacted, &prepared.request_id).await;
+                let _ = self
+                    .close_contacted(&guard.contacted, &prepared.request_id)
+                    .await;
+                guard.disarm();
                 Err(RingAttemptError::Fatal(err))
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_ring_inner(
         &self,
         prepared: &PreparedChat,
@@ -298,7 +389,7 @@ impl Coordinator {
         ring_context: u32,
         prompt_tokens: u32,
         deltas: Option<&DeltaSender>,
-        contacted: &mut Vec<(NodeId, u32)>,
+        guard: &mut RingCleanupGuard,
     ) -> Result<ChatOutcome, RingFailure> {
         let request_id = prepared.request_id.clone();
         let messages = &prepared.request.messages;
@@ -312,7 +403,7 @@ impl Coordinator {
                 layer_hi: stage.layer_hi,
                 context_tokens: ring_context,
             });
-            contacted.push((stage.node, index as u32));
+            guard.push(stage.node, index as u32);
             match self.call_shard(stage.node, request, deltas).await {
                 Ok(ShardResponse::Opened) => {}
                 Ok(_) => {
@@ -374,7 +465,58 @@ impl Coordinator {
             .map_err(RingFailure::Fatal)?;
 
         while (emitted.len() as u32) < prepared.request.max_tokens {
-            let input_ids = vec![pending];
+            let remaining = prepared.request.max_tokens - emitted.len() as u32;
+            let k_round = if self.speculation_k > 0 {
+                self.speculation_k.min(remaining - 1)
+            } else {
+                0
+            };
+            let mut drafts: Vec<u32> = Vec::new();
+            if k_round > 0 {
+                let Some(draft) = self.draft.as_ref() else {
+                    return Err(RingFailure::Fatal(NodeError::Draft(
+                        "draft proposer is not configured".to_owned(),
+                    )));
+                };
+                let draft_call = tokio::time::timeout(
+                    RING_CALL_TIMEOUT,
+                    draft.propose(&prepared.model, messages, &emitted, k_round as usize),
+                );
+                let proposed = if let Some(deltas) = deltas {
+                    tokio::select! {
+                        biased;
+                        () = deltas.closed() => {
+                            return Err(RingFailure::Fatal(consumer_disconnected()));
+                        }
+                        proposed = draft_call => proposed,
+                    }
+                } else {
+                    draft_call.await
+                };
+                let proposed = match proposed {
+                    Ok(Ok(tokens)) => tokens,
+                    Ok(Err(message)) => {
+                        return Err(RingFailure::Fatal(NodeError::Draft(message)));
+                    }
+                    Err(_) => {
+                        return Err(RingFailure::Fatal(NodeError::Draft(format!(
+                            "draft proposer timed out after {RING_CALL_TIMEOUT:?}"
+                        ))));
+                    }
+                };
+                if proposed.len() != k_round as usize
+                    || proposed.iter().any(|&token| !reference_token_valid(token))
+                {
+                    return Err(RingFailure::Fatal(NodeError::Draft(
+                        "draft proposer returned invalid tokens".to_owned(),
+                    )));
+                }
+                drafts = proposed;
+            }
+            let draft_count = drafts.len() as u32;
+            let mut input_ids = Vec::with_capacity(1 + drafts.len());
+            input_ids.push(pending);
+            input_ids.extend_from_slice(&drafts);
             let (mut next_output, _) = self
                 .ring_forward_chain(
                     plan,
@@ -399,17 +541,61 @@ impl Coordinator {
                     emitted_any,
                 )
             })?;
-            let next = reference_argmax(&values)
-                .map_err(|err| stage_failure(last_node, err.to_string(), emitted_any))?;
-            if next >= REFERENCE_VOCAB {
-                return Err(stage_failure(
-                    last_node,
-                    "invalid reference output token",
-                    emitted_any,
-                ));
+            let mut new_tokens = Vec::new();
+            let mut rollback = 0u32;
+            let mut next_pending = 0u32;
+            let mut mismatched = false;
+            for (j, &draft_token) in drafts.iter().enumerate() {
+                let target = argmax_logit_row(&values, j, last_node, emitted_any)?;
+                new_tokens.push(target);
+                if target != draft_token {
+                    rollback = draft_count - j as u32;
+                    next_pending = target;
+                    mismatched = true;
+                    break;
+                }
             }
-            emitted.push(next);
-            pending = next;
+            if !mismatched {
+                let bonus =
+                    argmax_logit_row(&values, draft_count as usize, last_node, emitted_any)?;
+                new_tokens.push(bonus);
+                rollback = 0;
+                next_pending = bonus;
+            }
+            let Some(total) = emitted.len().checked_add(new_tokens.len()) else {
+                return Err(RingFailure::Fatal(NodeError::ReceiptMismatch(
+                    "completion tokens exceed max_tokens",
+                )));
+            };
+            if total > prepared.request.max_tokens as usize {
+                return Err(RingFailure::Fatal(NodeError::ReceiptMismatch(
+                    "completion tokens exceed max_tokens",
+                )));
+            }
+            if rollback > 0 {
+                for (index, stage) in plan.stages.iter().enumerate() {
+                    let request = ShardRequest::Rollback(ShardRollback {
+                        request_id: request_id.clone(),
+                        chunk: index as u32,
+                        tokens: rollback,
+                    });
+                    match self.call_shard(stage.node, request, deltas).await {
+                        Ok(ShardResponse::RolledBack) => {}
+                        Ok(_) => {
+                            return Err(stage_failure(
+                                stage.node,
+                                "unexpected shard response",
+                                emitted_any,
+                            ));
+                        }
+                        Err(err) => {
+                            return Err(map_call_failure(stage.node, err, emitted_any));
+                        }
+                    }
+                }
+            }
+            emitted.extend(new_tokens);
+            pending = next_pending;
             Self::emit_reference_text(deltas, &emitted, &mut prev_text_len, &mut emitted_any)
                 .await
                 .map_err(RingFailure::Fatal)?;
@@ -673,27 +859,33 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
     use tensornet_core::{
         ActivationEncoding, ActivationTensor, ChatMessage, DeviceKind, DeviceProfile,
-        GenerateRequest, NodeId, RequestId, ShardForwardOutput,
+        GenerateRequest, ModelProfile, NodeId, RequestId, ShardForwardInput, ShardForwardOutput,
     };
     use tensornet_crypto::{Identity, SignedReceipt, sign_receipt};
-    use tensornet_engine::shard::{REFERENCE_MODEL_ID, ReferenceShardEngine};
+    use tensornet_engine::shard::{
+        DraftProposer, REFERENCE_MODEL_ID, ReferenceDraftProposer, ReferenceShardEngine,
+        reference_continue_tokens,
+    };
     use tensornet_engine::{Engine, MockEngine};
     use tensornet_ledger::Ledger;
-    use tensornet_net::shard::{ShardRequest, ShardResponse};
+    use tensornet_net::shard::{ShardForward, ShardRequest, ShardResponse};
     use tensornet_net::{
-        Directory, InferRequest, InferResponse, LocalNetwork, MAX_CONTEXT_TOKENS, NetError,
-        NodeService, NodeTransport,
+        DeltaSender, Directory, InferRequest, InferResponse, LocalNetwork, MAX_CONTEXT_TOKENS,
+        NetError, NodeService, NodeTransport,
     };
     use tensornet_sched::SchedError;
     use tensornet_trust::{AuditSelector, TrustError, audit_seed_for, verify_chain};
+    use tokio::sync::{Notify, mpsc};
 
     use crate::local::build_local_swarm;
-    use crate::{ChatRequest, Coordinator, NodeError, Worker};
+    use crate::{ChatRequest, Coordinator, MAX_SPECULATION_TOKENS, NodeError, Worker};
 
     fn hello() -> Vec<ChatMessage> {
         vec![ChatMessage::new("user", "hello tensornet")]
@@ -758,28 +950,443 @@ mod tests {
         (worker, node_id)
     }
 
+    fn coordinator_raw(
+        network: &Arc<LocalNetwork>,
+        client_seed: u8,
+        starter_credit: u64,
+        audit_bps: u16,
+    ) -> Coordinator {
+        let identity = Arc::new(Identity::from_seed([client_seed; 32]));
+        let ledger = Ledger::new();
+        let audit = AuditSelector::new(audit_bps).expect("audit");
+        let directory: Arc<dyn Directory> = network.clone();
+        let transport: Arc<dyn NodeTransport> = network.clone();
+        Coordinator::new(
+            identity,
+            directory,
+            transport,
+            ledger,
+            audit,
+            starter_credit,
+        )
+        .expect("coordinator")
+    }
+
     fn coordinator(
         network: &Arc<LocalNetwork>,
         client_seed: u8,
         starter_credit: u64,
         audit_bps: u16,
     ) -> Arc<Coordinator> {
-        let identity = Arc::new(Identity::from_seed([client_seed; 32]));
-        let ledger = Ledger::new();
-        let audit = AuditSelector::new(audit_bps).expect("audit");
-        let directory: Arc<dyn Directory> = network.clone();
-        let transport: Arc<dyn NodeTransport> = network.clone();
+        Arc::new(coordinator_raw(
+            network,
+            client_seed,
+            starter_credit,
+            audit_bps,
+        ))
+    }
+
+    fn speculative_coordinator(
+        network: &Arc<LocalNetwork>,
+        client_seed: u8,
+        k: u32,
+        draft: Arc<dyn DraftProposer>,
+    ) -> Arc<Coordinator> {
         Arc::new(
-            Coordinator::new(
-                identity,
-                directory,
-                transport,
-                ledger,
-                audit,
-                starter_credit,
-            )
-            .expect("coordinator"),
+            coordinator_raw(network, client_seed, 100_000, 0)
+                .with_speculation(k, draft)
+                .expect("speculation config"),
         )
+    }
+
+    async fn register_custom(
+        network: &LocalNetwork,
+        worker: &Arc<Worker>,
+        service: Arc<dyn NodeService>,
+    ) -> NodeId {
+        let manifest = worker.signed_manifest().expect("manifest");
+        let node_id = manifest.manifest.node_id;
+        network.register(manifest, service).await.expect("register");
+        node_id
+    }
+
+    #[derive(Default)]
+    struct Counts {
+        open: usize,
+        forward: usize,
+        rollback_calls: usize,
+        rollback_tokens: u32,
+        finalize: usize,
+    }
+
+    struct CountingService {
+        inner: Arc<Worker>,
+        counts: Arc<Mutex<Counts>>,
+    }
+
+    impl CountingService {
+        async fn handle(
+            &self,
+            caller: Option<NodeId>,
+            request: ShardRequest,
+        ) -> Result<ShardResponse, NetError> {
+            {
+                let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+                match &request {
+                    ShardRequest::Open(_) => counts.open += 1,
+                    ShardRequest::Forward(_) => counts.forward += 1,
+                    ShardRequest::Rollback(rollback) => {
+                        counts.rollback_calls += 1;
+                        counts.rollback_tokens += rollback.tokens;
+                    }
+                    ShardRequest::Finalize(_) => counts.finalize += 1,
+                    ShardRequest::Close(_) => {}
+                }
+            }
+            self.inner.handle_shard(caller, request).await
+        }
+    }
+
+    #[async_trait]
+    impl NodeService for CountingService {
+        async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+            self.inner.handle_infer(request).await
+        }
+
+        async fn infer_stream(
+            &self,
+            request: InferRequest,
+            deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            self.inner.handle_infer_stream(request, deltas).await
+        }
+
+        async fn shard(&self, request: ShardRequest) -> Result<ShardResponse, NetError> {
+            self.handle(None, request).await
+        }
+
+        async fn shard_from(
+            &self,
+            caller: NodeId,
+            request: ShardRequest,
+        ) -> Result<ShardResponse, NetError> {
+            self.handle(Some(caller), request).await
+        }
+    }
+
+    async fn register_counted_worker(
+        network: &LocalNetwork,
+        seed: u8,
+        usable_mb: u64,
+        counts: Arc<Mutex<Counts>>,
+    ) -> (NodeId, ReferenceShardEngine) {
+        let (worker, engine, _) = reference_worker(seed, usable_mb);
+        let service: Arc<dyn NodeService> = Arc::new(CountingService {
+            inner: worker.clone(),
+            counts,
+        });
+        let node = register_custom(network, &worker, service).await;
+        (node, engine)
+    }
+
+    struct WrongDraft;
+
+    #[async_trait]
+    impl DraftProposer for WrongDraft {
+        async fn propose(
+            &self,
+            _model: &ModelProfile,
+            messages: &[ChatMessage],
+            generated: &[u32],
+            count: usize,
+        ) -> Result<Vec<u32>, String> {
+            let count = u32::try_from(count).map_err(|err| err.to_string())?;
+            let oracle = reference_continue_tokens(messages, generated, count)
+                .map_err(|err| err.to_string())?;
+            Ok(oracle.into_iter().map(|token| (token + 1) % 16).collect())
+        }
+    }
+
+    struct PrefixDraft {
+        accept: usize,
+    }
+
+    #[async_trait]
+    impl DraftProposer for PrefixDraft {
+        async fn propose(
+            &self,
+            _model: &ModelProfile,
+            messages: &[ChatMessage],
+            generated: &[u32],
+            count: usize,
+        ) -> Result<Vec<u32>, String> {
+            let count_u32 = u32::try_from(count).map_err(|err| err.to_string())?;
+            let oracle = reference_continue_tokens(messages, generated, count_u32)
+                .map_err(|err| err.to_string())?;
+            Ok(oracle
+                .into_iter()
+                .enumerate()
+                .map(|(index, token)| {
+                    if index < self.accept {
+                        token
+                    } else {
+                        (token + 1) % 16
+                    }
+                })
+                .collect())
+        }
+    }
+
+    enum BadDraft {
+        Short,
+        Long,
+        InvalidToken,
+        Error,
+    }
+
+    #[async_trait]
+    impl DraftProposer for BadDraft {
+        async fn propose(
+            &self,
+            _model: &ModelProfile,
+            _messages: &[ChatMessage],
+            _generated: &[u32],
+            count: usize,
+        ) -> Result<Vec<u32>, String> {
+            match self {
+                Self::Short => Ok(vec![0; count.saturating_sub(1)]),
+                Self::Long => Ok(vec![0; count + 1]),
+                Self::InvalidToken => Ok(vec![16; count]),
+                Self::Error => Err("draft exploded".to_owned()),
+            }
+        }
+    }
+
+    struct BlockingForwardService {
+        inner: Arc<Worker>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl BlockingForwardService {
+        async fn handle(
+            &self,
+            caller: Option<NodeId>,
+            request: ShardRequest,
+        ) -> Result<ShardResponse, NetError> {
+            if matches!(
+                &request,
+                ShardRequest::Forward(ShardForward {
+                    input: ShardForwardInput::Prompt { .. },
+                    ..
+                })
+            ) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.handle_shard(caller, request).await
+        }
+    }
+
+    #[async_trait]
+    impl NodeService for BlockingForwardService {
+        async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+            self.inner.handle_infer(request).await
+        }
+
+        async fn infer_stream(
+            &self,
+            request: InferRequest,
+            deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            self.inner.handle_infer_stream(request, deltas).await
+        }
+
+        async fn shard(&self, request: ShardRequest) -> Result<ShardResponse, NetError> {
+            self.handle(None, request).await
+        }
+
+        async fn shard_from(
+            &self,
+            caller: NodeId,
+            request: ShardRequest,
+        ) -> Result<ShardResponse, NetError> {
+            self.handle(Some(caller), request).await
+        }
+    }
+
+    struct BlockOpenService {
+        inner: Arc<Worker>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl BlockOpenService {
+        async fn handle(
+            &self,
+            caller: Option<NodeId>,
+            request: ShardRequest,
+        ) -> Result<ShardResponse, NetError> {
+            if matches!(&request, ShardRequest::Open(_)) {
+                let response = self.inner.handle_shard(caller, request).await?;
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Ok(response);
+            }
+            self.inner.handle_shard(caller, request).await
+        }
+    }
+
+    #[async_trait]
+    impl NodeService for BlockOpenService {
+        async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+            self.inner.handle_infer(request).await
+        }
+
+        async fn infer_stream(
+            &self,
+            request: InferRequest,
+            deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            self.inner.handle_infer_stream(request, deltas).await
+        }
+
+        async fn shard(&self, request: ShardRequest) -> Result<ShardResponse, NetError> {
+            self.handle(None, request).await
+        }
+
+        async fn shard_from(
+            &self,
+            caller: NodeId,
+            request: ShardRequest,
+        ) -> Result<ShardResponse, NetError> {
+            self.handle(Some(caller), request).await
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum FailPoint {
+        Open,
+        Prompt,
+        Tokens,
+        Finalize,
+    }
+
+    struct FailOnceService {
+        inner: Arc<Worker>,
+        point: FailPoint,
+        failed: Arc<AtomicBool>,
+    }
+
+    impl FailOnceService {
+        fn matches(point: FailPoint, request: &ShardRequest) -> bool {
+            match point {
+                FailPoint::Open => matches!(request, ShardRequest::Open(_)),
+                FailPoint::Prompt => matches!(
+                    request,
+                    ShardRequest::Forward(ShardForward {
+                        input: ShardForwardInput::Prompt { .. },
+                        ..
+                    })
+                ),
+                FailPoint::Tokens => matches!(
+                    request,
+                    ShardRequest::Forward(ShardForward {
+                        input: ShardForwardInput::Tokens { .. },
+                        ..
+                    })
+                ),
+                FailPoint::Finalize => matches!(request, ShardRequest::Finalize(_)),
+            }
+        }
+
+        async fn handle(
+            &self,
+            caller: Option<NodeId>,
+            request: ShardRequest,
+        ) -> Result<ShardResponse, NetError> {
+            if Self::matches(self.point, &request) && !self.failed.swap(true, Ordering::SeqCst) {
+                return Err(NetError::Handler("synthetic stage failure".to_owned()));
+            }
+            self.inner.handle_shard(caller, request).await
+        }
+    }
+
+    #[async_trait]
+    impl NodeService for FailOnceService {
+        async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+            self.inner.handle_infer(request).await
+        }
+
+        async fn infer_stream(
+            &self,
+            request: InferRequest,
+            deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            self.inner.handle_infer_stream(request, deltas).await
+        }
+
+        async fn shard(&self, request: ShardRequest) -> Result<ShardResponse, NetError> {
+            self.handle(None, request).await
+        }
+
+        async fn shard_from(
+            &self,
+            caller: NodeId,
+            request: ShardRequest,
+        ) -> Result<ShardResponse, NetError> {
+            self.handle(Some(caller), request).await
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum CloseMode {
+        Fail,
+        Hang,
+    }
+
+    struct BrokenCloseService {
+        inner: Arc<Worker>,
+        mode: CloseMode,
+    }
+
+    #[async_trait]
+    impl NodeService for BrokenCloseService {
+        async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+            self.inner.handle_infer(request).await
+        }
+
+        async fn shard(&self, request: ShardRequest) -> Result<ShardResponse, NetError> {
+            if matches!(&request, ShardRequest::Close(_)) {
+                match self.mode {
+                    CloseMode::Fail => {
+                        return Err(NetError::Handler("close failed".to_owned()));
+                    }
+                    CloseMode::Hang => {
+                        return std::future::pending::<Result<ShardResponse, NetError>>().await;
+                    }
+                }
+            }
+            self.inner.handle_shard(None, request).await
+        }
+    }
+
+    async fn wait_sessions_closed(engines: &[ReferenceShardEngine]) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if engines.iter().all(|engine| engine.session_count() == 0) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "engines did not close in time: {:?}",
+                engines
+                    .iter()
+                    .map(ReferenceShardEngine::session_count)
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     async fn whole_reference(messages: &[ChatMessage], max_tokens: u32) -> String {
@@ -1431,5 +2038,674 @@ mod tests {
             "got {error:?}"
         );
         assert_eq!(coordinator.balance(payer).expect("payer").spent, 0);
+    }
+
+    #[tokio::test]
+    async fn with_speculation_validates_k_and_oracle_all_accepts() {
+        let network = Arc::new(LocalNetwork::new());
+        let base = coordinator_raw(&network, 90, 100_000, 0);
+        assert!(matches!(
+            base.with_speculation(0, Arc::new(ReferenceDraftProposer)),
+            Err(NodeError::InvalidRequest(message)) if message == "speculation k must be 1..=16, got 0"
+        ));
+        let base = coordinator_raw(&network, 90, 100_000, 0);
+        assert!(matches!(
+            base.with_speculation(17, Arc::new(ReferenceDraftProposer)),
+            Err(NodeError::InvalidRequest(message)) if message == "speculation k must be 1..=16, got 17"
+        ));
+        assert_eq!(MAX_SPECULATION_TOKENS, 16);
+
+        let counts = Arc::new(Mutex::new(Counts::default()));
+        let (node_a, engine_a) =
+            register_counted_worker(&network, 1, 64, Arc::clone(&counts)).await;
+        let (node_b, engine_b) =
+            register_counted_worker(&network, 2, 64, Arc::clone(&counts)).await;
+        let coordinator =
+            speculative_coordinator(&network, 90, 3, Arc::new(ReferenceDraftProposer));
+        let payer = coordinator.node_id();
+        let outcome = coordinator
+            .chat(reference_request(hello(), 64, 10))
+            .await
+            .expect("oracle all-accept");
+        assert_eq!(outcome.output, whole_reference(&hello(), 10).await);
+        assert_eq!(outcome.completion_tokens, 10);
+        {
+            let counts = counts.lock().expect("counts");
+            assert_eq!(counts.open, 2);
+            assert_eq!(counts.forward, 8);
+            assert_eq!(counts.rollback_calls, 0);
+            assert_eq!(counts.rollback_tokens, 0);
+            assert_eq!(counts.finalize, 2);
+        }
+        assert_eq!(coordinator.balance(payer).expect("payer").spent, 80);
+        for node in [node_a, node_b] {
+            assert_eq!(coordinator.balance(node).expect("worker").earned, 40);
+        }
+        wait_sessions_closed(&[engine_a, engine_b]).await;
+
+        // k > remaining - 1 caps the round at remaining - 1 drafts.
+        let network = Arc::new(LocalNetwork::new());
+        let counts = Arc::new(Mutex::new(Counts::default()));
+        register_counted_worker(&network, 1, 64, Arc::clone(&counts)).await;
+        register_counted_worker(&network, 2, 64, Arc::clone(&counts)).await;
+        let coordinator =
+            speculative_coordinator(&network, 91, 16, Arc::new(ReferenceDraftProposer));
+        let outcome = coordinator
+            .chat(reference_request(hello(), 64, 2))
+            .await
+            .expect("k capped");
+        assert_eq!(outcome.output, whole_reference(&hello(), 2).await);
+        {
+            let counts = counts.lock().expect("counts");
+            assert_eq!(counts.forward, 4, "prompt + one non-spec round");
+            assert_eq!(counts.rollback_calls, 0);
+        }
+        assert_eq!(
+            coordinator
+                .balance(coordinator.node_id())
+                .expect("payer")
+                .spent,
+            16
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_mismatch_rolls_back_exact_tokens() {
+        // Always-wrong draft: every speculative round mismatches at j=0.
+        let network = Arc::new(LocalNetwork::new());
+        let counts = Arc::new(Mutex::new(Counts::default()));
+        register_counted_worker(&network, 1, 64, Arc::clone(&counts)).await;
+        register_counted_worker(&network, 2, 64, Arc::clone(&counts)).await;
+        let coordinator = speculative_coordinator(&network, 90, 3, Arc::new(WrongDraft));
+        let outcome = coordinator
+            .chat(reference_request(hello(), 64, 6))
+            .await
+            .expect("wrong draft still matches whole");
+        assert_eq!(outcome.output, whole_reference(&hello(), 6).await);
+        {
+            let counts = counts.lock().expect("counts");
+            assert_eq!(counts.rollback_calls, 8, "4 mismatch rounds x 2 stages");
+            assert_eq!(counts.rollback_tokens, 18, "2 * (3+3+2+1)");
+            assert_eq!(counts.forward, 12, "prompt + 5 rounds per stage");
+        }
+        assert_eq!(
+            coordinator
+                .balance(coordinator.node_id())
+                .expect("payer")
+                .spent,
+            48
+        );
+
+        // Mixed draft: accept 1 then mismatch at j=1.
+        let network = Arc::new(LocalNetwork::new());
+        let counts = Arc::new(Mutex::new(Counts::default()));
+        register_counted_worker(&network, 1, 64, Arc::clone(&counts)).await;
+        register_counted_worker(&network, 2, 64, Arc::clone(&counts)).await;
+        let coordinator =
+            speculative_coordinator(&network, 90, 3, Arc::new(PrefixDraft { accept: 1 }));
+        let outcome = coordinator
+            .chat(reference_request(hello(), 64, 6))
+            .await
+            .expect("partial accept");
+        assert_eq!(outcome.output, whole_reference(&hello(), 6).await);
+        {
+            let counts = counts.lock().expect("counts");
+            assert_eq!(counts.rollback_calls, 4, "2 mismatch rounds x 2 stages");
+            assert_eq!(counts.rollback_tokens, 6, "2 * (2+1)");
+            assert_eq!(counts.forward, 8, "prompt + 3 rounds per stage");
+        }
+        assert_eq!(
+            coordinator
+                .balance(coordinator.node_id())
+                .expect("payer")
+                .spent,
+            48
+        );
+    }
+
+    struct PendingDraft {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl DraftProposer for PendingDraft {
+        async fn propose(
+            &self,
+            _model: &ModelProfile,
+            _messages: &[ChatMessage],
+            _generated: &[u32],
+            count: usize,
+        ) -> Result<Vec<u32>, String> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(vec![0; count])
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_draft_times_out_fatally() {
+        let network = Arc::new(LocalNetwork::new());
+        let counts = Arc::new(Mutex::new(Counts::default()));
+        let (node_a, engine_a) =
+            register_counted_worker(&network, 1, 64, Arc::clone(&counts)).await;
+        let (node_b, engine_b) =
+            register_counted_worker(&network, 2, 64, Arc::clone(&counts)).await;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let coordinator =
+            speculative_coordinator(&network, 90, 2, Arc::new(PendingDraft { entered, release }));
+        let payer = coordinator.node_id();
+        let error = coordinator
+            .chat(reference_request(hello(), 64, 4))
+            .await
+            .expect_err("draft timeout");
+        assert!(
+            matches!(error, NodeError::Draft(ref message) if message == "draft proposer timed out after 150s"),
+            "got {error:?}"
+        );
+        assert_eq!(coordinator.balance(payer).expect("payer").spent, 0);
+        assert_eq!(coordinator.balance(node_a).expect("a").earned, 0);
+        assert_eq!(coordinator.balance(node_b).expect("b").earned, 0);
+        assert_eq!(engine_a.session_count(), 0);
+        assert_eq!(engine_b.session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn streaming_speculation_and_pending_draft_cancel() {
+        let expected = whole_reference(&hello(), 6).await;
+        let network = Arc::new(LocalNetwork::new());
+        let counts = Arc::new(Mutex::new(Counts::default()));
+        register_counted_worker(&network, 1, 64, Arc::clone(&counts)).await;
+        register_counted_worker(&network, 2, 64, Arc::clone(&counts)).await;
+        let coordinator =
+            speculative_coordinator(&network, 90, 2, Arc::new(ReferenceDraftProposer));
+        let payer = coordinator.node_id();
+        let (tx, mut rx) = mpsc::channel(16);
+        let outcome = coordinator
+            .chat_stream(reference_request(hello(), 64, 6), tx)
+            .await
+            .expect("streaming speculation");
+        let mut deltas = Vec::new();
+        while let Some(delta) = rx.recv().await {
+            deltas.push(delta);
+        }
+        assert_eq!(outcome.output, expected);
+        assert_eq!(deltas.first().map(String::as_str), Some("honest"));
+        assert_eq!(deltas.concat(), outcome.output);
+        assert_eq!(coordinator.balance(payer).expect("payer").spent, 48);
+        {
+            let counts = counts.lock().expect("counts");
+            assert_eq!(counts.rollback_calls, 0);
+            assert!(counts.forward > 4, "speculative rounds occurred");
+            assert_eq!(counts.finalize, 2);
+        }
+
+        // Pending draft cancelled by consumer drop during streaming.
+        let network = Arc::new(LocalNetwork::new());
+        let (node_a, engine_a, _) = reference_worker(1, 64);
+        let (node_b, engine_b, _) = reference_worker(2, 64);
+        register_custom(&network, &node_a, node_a.clone()).await;
+        register_custom(&network, &node_b, node_b.clone()).await;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let coordinator = speculative_coordinator(
+            &network,
+            91,
+            2,
+            Arc::new(PendingDraft {
+                entered: Arc::clone(&entered),
+                release,
+            }),
+        );
+        let payer = coordinator.node_id();
+        let (tx, mut rx) = mpsc::channel(1);
+        let task_coordinator = Arc::clone(&coordinator);
+        let task = tokio::spawn(async move {
+            task_coordinator
+                .chat_stream(reference_request(hello(), 64, 4), tx)
+                .await
+        });
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first delta wait")
+            .expect("first delta");
+        assert_eq!(first, "honest");
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("draft entered");
+        drop(rx);
+        let error = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("task finished")
+            .expect("join")
+            .expect_err("consumer dropped during draft");
+        assert!(
+            matches!(error, NodeError::Transport(_))
+                && error.to_string().contains("stream consumer disconnected"),
+            "got {error:?}"
+        );
+        assert_eq!(coordinator.balance(payer).expect("payer").spent, 0);
+        assert_eq!(engine_a.session_count(), 0);
+        assert_eq!(engine_b.session_count(), 0);
+        wait_sessions_closed(&[engine_a, engine_b]).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_draft_is_fatal_no_settlement() {
+        let cases = [
+            (BadDraft::Short, "draft proposer returned invalid tokens"),
+            (BadDraft::Long, "draft proposer returned invalid tokens"),
+            (
+                BadDraft::InvalidToken,
+                "draft proposer returned invalid tokens",
+            ),
+            (BadDraft::Error, "draft exploded"),
+        ];
+        for (index, (bad, expected)) in cases.into_iter().enumerate() {
+            let network = Arc::new(LocalNetwork::new());
+            let counts = Arc::new(Mutex::new(Counts::default()));
+            let (node_a, engine_a) =
+                register_counted_worker(&network, 1, 64, Arc::clone(&counts)).await;
+            let (node_b, engine_b) =
+                register_counted_worker(&network, 2, 64, Arc::clone(&counts)).await;
+            let coordinator = speculative_coordinator(&network, 90 + index as u8, 2, Arc::new(bad));
+            let payer = coordinator.node_id();
+            let error = coordinator
+                .chat(reference_request(hello(), 64, 4))
+                .await
+                .expect_err("invalid draft");
+            assert!(
+                matches!(error, NodeError::Draft(ref message) if message == expected),
+                "got {error:?}"
+            );
+            assert_eq!(coordinator.balance(payer).expect("payer").spent, 0);
+            assert_eq!(coordinator.balance(node_a).expect("a").earned, 0);
+            assert_eq!(coordinator.balance(node_b).expect("b").earned, 0);
+            wait_sessions_closed(&[engine_a, engine_b]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_emits_first_token_and_max_tokens_one_settles() {
+        let network = Arc::new(LocalNetwork::new());
+        let (_, node_a, engine_a) = register_reference(&network, 1, 64).await;
+        let (_, node_b, engine_b) = register_reference(&network, 2, 64).await;
+        let coordinator = coordinator(&network, 90, 100_000, 0);
+        let payer = coordinator.node_id();
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let outcome = coordinator
+            .chat_stream(reference_request(hello(), 64, 1), tx)
+            .await
+            .expect("stream max 1");
+        let mut deltas = Vec::new();
+        while let Some(delta) = rx.recv().await {
+            deltas.push(delta);
+        }
+        assert_eq!(outcome.output, whole_reference(&hello(), 1).await);
+        assert_eq!(deltas, vec![outcome.output.clone()]);
+        assert_eq!(outcome.completion_tokens, 1);
+        assert_eq!(outcome.cost, 8);
+        assert_eq!(outcome.stages.len(), 2);
+        assert!(outcome.stages.iter().all(|stage| stage.cost == 4));
+        assert_eq!(coordinator.balance(payer).expect("payer").spent, 8);
+        assert_eq!(coordinator.balance(node_a).expect("a").earned, 4);
+        assert_eq!(coordinator.balance(node_b).expect("b").earned, 4);
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let outcome = coordinator
+            .chat_stream(reference_request(hello(), 64, 4), tx)
+            .await
+            .expect("stream max 4");
+        let mut deltas = Vec::new();
+        while let Some(delta) = rx.recv().await {
+            deltas.push(delta);
+        }
+        assert_eq!(deltas.first().map(String::as_str), Some("honest"));
+        assert_eq!(deltas.concat(), outcome.output);
+        assert_eq!(outcome.output, whole_reference(&hello(), 4).await);
+        assert_eq!(coordinator.balance(payer).expect("payer").spent, 40);
+        assert_eq!(coordinator.balance(node_a).expect("a").earned, 20);
+        assert_eq!(coordinator.balance(node_b).expect("b").earned, 20);
+        wait_sessions_closed(&[engine_a, engine_b]).await;
+    }
+
+    #[tokio::test]
+    async fn consumer_closed_before_delta_cancels_pending_and_no_settlement() {
+        let network = Arc::new(LocalNetwork::new());
+        let (worker_a, engine_a, node_a) = reference_worker(1, 70);
+        let (worker_b, engine_b, node_b) = reference_worker(2, 64);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let service: Arc<dyn NodeService> = Arc::new(BlockingForwardService {
+            inner: worker_a.clone(),
+            entered: Arc::clone(&entered),
+            release,
+        });
+        register_custom(&network, &worker_a, service).await;
+        register_custom(&network, &worker_b, worker_b.clone()).await;
+        let coordinator = coordinator(&network, 90, 100_000, 0);
+        let payer = coordinator.node_id();
+        let (tx, rx) = mpsc::channel::<String>(4);
+        let task_coordinator = Arc::clone(&coordinator);
+        let task = tokio::spawn(async move {
+            task_coordinator
+                .chat_stream(reference_request(hello(), 64, 4), tx)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("prompt forward entered");
+        drop(rx);
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("task finished")
+            .expect("join");
+        let error = result.expect_err("consumer closed");
+        assert!(
+            matches!(error, NodeError::Transport(_))
+                && error.to_string().contains("stream consumer disconnected"),
+            "got {error:?}"
+        );
+        assert_eq!(coordinator.balance(payer).expect("payer").spent, 0);
+        assert_eq!(coordinator.balance(node_a).expect("a").earned, 0);
+        assert_eq!(coordinator.balance(node_b).expect("b").earned, 0);
+        wait_sessions_closed(&[engine_a, engine_b]).await;
+    }
+
+    #[tokio::test]
+    async fn consumer_drop_mid_stream_no_settlement() {
+        let network = Arc::new(LocalNetwork::new());
+        let (_, node_a, engine_a) = register_reference(&network, 1, 64).await;
+        let (_, node_b, engine_b) = register_reference(&network, 2, 64).await;
+        let coordinator = coordinator(&network, 90, 100_000, 0);
+        let payer = coordinator.node_id();
+        let (tx, mut rx) = mpsc::channel(1);
+        let task_coordinator = Arc::clone(&coordinator);
+        let task = tokio::spawn(async move {
+            task_coordinator
+                .chat_stream(reference_request(hello(), 64, 4), tx)
+                .await
+        });
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first delta wait")
+            .expect("first delta");
+        assert_eq!(first, "honest");
+        drop(rx);
+        let error = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("task finished")
+            .expect("join")
+            .expect_err("mid-stream drop");
+        assert!(
+            matches!(error, NodeError::Transport(_))
+                && error.to_string().contains("stream consumer disconnected"),
+            "got {error:?}"
+        );
+        assert_eq!(coordinator.balance(payer).expect("payer").spent, 0);
+        assert_eq!(coordinator.balance(node_a).expect("a").earned, 0);
+        assert_eq!(coordinator.balance(node_b).expect("b").earned, 0);
+        wait_sessions_closed(&[engine_a, engine_b]).await;
+    }
+
+    #[tokio::test]
+    async fn future_abort_drop_spawns_close_cleanup() {
+        let network = Arc::new(LocalNetwork::new());
+        let (worker_a, engine_a, _) = reference_worker(1, 70);
+        let (worker_b, engine_b, _) = reference_worker(2, 64);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let service: Arc<dyn NodeService> = Arc::new(BlockOpenService {
+            inner: worker_a.clone(),
+            entered: Arc::clone(&entered),
+            release,
+        });
+        register_custom(&network, &worker_a, service).await;
+        register_custom(&network, &worker_b, worker_b.clone()).await;
+        let coordinator = coordinator(&network, 90, 100_000, 0);
+        let payer = coordinator.node_id();
+        let task_coordinator = Arc::clone(&coordinator);
+        let task = tokio::spawn(async move {
+            task_coordinator
+                .chat(reference_request(hello(), 64, 4))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("open entered");
+        task.abort();
+        assert!(task.await.expect_err("aborted").is_cancelled());
+        wait_sessions_closed(&[engine_a, engine_b]).await;
+        assert_eq!(coordinator.balance(payer).expect("payer").spent, 0);
+    }
+
+    #[tokio::test]
+    async fn non_stream_hot_spare_retries_failed_stage() {
+        let expected = whole_reference(&hello(), 4).await;
+        let cases = [
+            (FailPoint::Open, false),
+            (FailPoint::Prompt, true),
+            (FailPoint::Tokens, true),
+            (FailPoint::Finalize, false),
+        ];
+        for (index, (point, target_is_a)) in cases.into_iter().enumerate() {
+            let network = Arc::new(LocalNetwork::new());
+            let (worker_a, engine_a, node_a) = reference_worker(1, 70);
+            let (worker_b, engine_b, node_b) = reference_worker(2, 69);
+            let (worker_c, engine_c, node_c) = reference_worker(3, 64);
+            let fail = |worker: &Arc<Worker>| -> Arc<dyn NodeService> {
+                Arc::new(FailOnceService {
+                    inner: worker.clone(),
+                    point,
+                    failed: Arc::new(AtomicBool::new(false)),
+                })
+            };
+            if target_is_a {
+                register_custom(&network, &worker_a, fail(&worker_a)).await;
+                register_custom(&network, &worker_b, worker_b.clone()).await;
+                register_custom(&network, &worker_c, worker_c.clone()).await;
+            } else {
+                register_custom(&network, &worker_a, worker_a.clone()).await;
+                register_custom(&network, &worker_b, fail(&worker_b)).await;
+                register_custom(&network, &worker_c, worker_c.clone()).await;
+            }
+            let coordinator = coordinator(&network, 90 + index as u8, 100_000, 0);
+            let payer = coordinator.node_id();
+            let outcome = coordinator
+                .chat(reference_request(hello(), 64, 4))
+                .await
+                .expect("hot spare non-stream");
+            assert_eq!(outcome.output, expected);
+            let (expected_nodes, failed_node, spare_a) = if target_is_a {
+                (vec![node_b, node_c], node_a, node_b)
+            } else {
+                (vec![node_a, node_c], node_b, node_a)
+            };
+            assert_eq!(
+                outcome.stages.iter().map(|s| s.node).collect::<Vec<_>>(),
+                expected_nodes
+            );
+            assert_eq!(coordinator.balance(payer).expect("payer").spent, 32);
+            assert_eq!(coordinator.balance(failed_node).expect("failed").earned, 0);
+            assert_eq!(coordinator.balance(spare_a).expect("spare a").earned, 16);
+            assert_eq!(coordinator.balance(node_c).expect("c").earned, 16);
+            wait_sessions_closed(&[engine_a, engine_b, engine_c]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_hot_spare_pre_token0_retries_and_midround_no_retry() {
+        let expected = whole_reference(&hello(), 4).await;
+        // Pre-token0 failure retries with spare B,C and streams full output.
+        let network = Arc::new(LocalNetwork::new());
+        let (worker_a, engine_a, node_a) = reference_worker(1, 70);
+        let (worker_b, engine_b, node_b) = reference_worker(2, 69);
+        let (worker_c, engine_c, node_c) = reference_worker(3, 64);
+        let fail = Arc::new(FailOnceService {
+            inner: worker_a.clone(),
+            point: FailPoint::Prompt,
+            failed: Arc::new(AtomicBool::new(false)),
+        });
+        register_custom(&network, &worker_a, fail).await;
+        register_custom(&network, &worker_b, worker_b.clone()).await;
+        register_custom(&network, &worker_c, worker_c.clone()).await;
+        let coord_pre = coordinator(&network, 90, 100_000, 0);
+        let payer_pre = coord_pre.node_id();
+        let (tx, mut rx) = mpsc::channel(16);
+        let outcome = coord_pre
+            .chat_stream(reference_request(hello(), 64, 4), tx)
+            .await
+            .expect("pre-token0 retry");
+        let mut deltas = Vec::new();
+        while let Some(delta) = rx.recv().await {
+            deltas.push(delta);
+        }
+        assert_eq!(outcome.output, expected);
+        assert_eq!(deltas.concat(), outcome.output);
+        assert_eq!(
+            outcome.stages.iter().map(|s| s.node).collect::<Vec<_>>(),
+            vec![node_b, node_c]
+        );
+        assert_eq!(coord_pre.balance(payer_pre).expect("payer").spent, 32);
+        assert_eq!(coord_pre.balance(node_a).expect("a").earned, 0);
+        assert_eq!(coord_pre.balance(node_b).expect("b").earned, 16);
+        assert_eq!(coord_pre.balance(node_c).expect("c").earned, 16);
+        wait_sessions_closed(&[engine_a, engine_b, engine_c]).await;
+
+        // Mid-round failure after token0 delta emitted: no retry, no settle.
+        let network = Arc::new(LocalNetwork::new());
+        let (worker_a, engine_a, node_a) = reference_worker(1, 70);
+        let (worker_b, engine_b, node_b) = reference_worker(2, 69);
+        let (worker_c, engine_c, node_c) = reference_worker(3, 64);
+        let fail = Arc::new(FailOnceService {
+            inner: worker_a.clone(),
+            point: FailPoint::Tokens,
+            failed: Arc::new(AtomicBool::new(false)),
+        });
+        register_custom(&network, &worker_a, fail).await;
+        register_custom(&network, &worker_b, worker_b.clone()).await;
+        register_custom(&network, &worker_c, worker_c.clone()).await;
+        let coord_mid = coordinator(&network, 90, 100_000, 0);
+        let payer_mid = coord_mid.node_id();
+        let (tx, mut rx) = mpsc::channel(16);
+        let error = coord_mid
+            .chat_stream(reference_request(hello(), 64, 4), tx)
+            .await
+            .expect_err("mid-round failure");
+        let mut deltas = Vec::new();
+        while let Some(delta) = rx.recv().await {
+            deltas.push(delta);
+        }
+        assert_eq!(deltas, vec!["honest".to_owned()]);
+        assert!(
+            matches!(error, NodeError::NoHealthyNode { attempts: 1, .. }),
+            "got {error:?}"
+        );
+        assert_eq!(coord_mid.balance(payer_mid).expect("payer").spent, 0);
+        for node in [node_a, node_b, node_c] {
+            assert_eq!(coord_mid.balance(node).expect("node").earned, 0);
+        }
+        wait_sessions_closed(&[engine_a, engine_b, engine_c]).await;
+    }
+
+    #[tokio::test]
+    async fn close_failure_and_timeout_exclude_nodes() {
+        for mode in [CloseMode::Fail, CloseMode::Hang] {
+            let network = Arc::new(LocalNetwork::new());
+            let (worker_a, engine_a, node_a) = reference_worker(1, 70);
+            let (worker_b, engine_b, node_b) = reference_worker(2, 69);
+            let (worker_c, engine_c, node_c) = reference_worker(3, 64);
+            let fail = Arc::new(FailOnceService {
+                inner: worker_a.clone(),
+                point: FailPoint::Prompt,
+                failed: Arc::new(AtomicBool::new(false)),
+            });
+            register_custom(&network, &worker_a, fail).await;
+            let broken: Arc<dyn NodeService> = Arc::new(BrokenCloseService {
+                inner: worker_b.clone(),
+                mode,
+            });
+            register_custom(&network, &worker_b, broken).await;
+            register_custom(&network, &worker_c, worker_c.clone()).await;
+            let coordinator = coordinator(&network, 90, 100_000, 0);
+            let payer = coordinator.node_id();
+            let started = Instant::now();
+            let error = coordinator
+                .chat(reference_request(hello(), 64, 4))
+                .await
+                .expect_err("cleanup close failure excludes spare");
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(error, NodeError::NoHealthyNode { attempts: 1, .. }),
+                "got {error:?}"
+            );
+            if matches!(mode, CloseMode::Hang) {
+                assert!(
+                    elapsed >= Duration::from_millis(1_800) && elapsed < Duration::from_secs(5),
+                    "cleanup timeout should be bounded ~2s, got {elapsed:?}"
+                );
+            }
+            assert_eq!(coordinator.balance(payer).expect("payer").spent, 0);
+            for node in [node_a, node_b, node_c] {
+                assert_eq!(coordinator.balance(node).expect("node").earned, 0);
+            }
+            // A closed; B's close failed/hung so its session waits for TTL;
+            // C was never contacted.
+            assert_eq!(engine_a.session_count(), 0);
+            assert_eq!(engine_b.session_count(), 1);
+            assert_eq!(engine_c.session_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn all_nodes_failing_exhausts_attempts_and_concurrent_requests_settle() {
+        // Five nodes, each failing Open once: three attempts each exclude one
+        // node, then attempts are exhausted with no settlement.
+        let network = Arc::new(LocalNetwork::new());
+        let mut engines = Vec::new();
+        for seed in 1u8..=5 {
+            let (worker, engine, _) = reference_worker(seed, 64);
+            let service: Arc<dyn NodeService> = Arc::new(FailOnceService {
+                inner: worker.clone(),
+                point: FailPoint::Open,
+                failed: Arc::new(AtomicBool::new(false)),
+            });
+            register_custom(&network, &worker, service).await;
+            engines.push(engine);
+        }
+        let coord_fail = coordinator(&network, 90, 100_000, 0);
+        let payer_fail = coord_fail.node_id();
+        let error = coord_fail
+            .chat(reference_request(hello(), 64, 4))
+            .await
+            .expect_err("all fail");
+        assert!(
+            matches!(error, NodeError::NoHealthyNode { attempts: 3, .. }),
+            "got {error:?}"
+        );
+        assert_eq!(coord_fail.balance(payer_fail).expect("payer").spent, 0);
+        wait_sessions_closed(&engines).await;
+
+        // Two concurrent ring requests share workers and serialize settlement.
+        let network = Arc::new(LocalNetwork::new());
+        let (_, node_a, engine_a) = register_reference(&network, 1, 64).await;
+        let (_, node_b, engine_b) = register_reference(&network, 2, 64).await;
+        let coord_ok = coordinator(&network, 91, 100_000, 0);
+        let payer_ok = coord_ok.node_id();
+        let (first, second) = tokio::join!(
+            coord_ok.chat(reference_request(hello(), 64, 4)),
+            coord_ok.chat(reference_request(hello(), 64, 4))
+        );
+        let first = first.expect("first concurrent");
+        let second = second.expect("second concurrent");
+        let expected = whole_reference(&hello(), 4).await;
+        assert_eq!(first.output, expected);
+        assert_eq!(second.output, expected);
+        assert_eq!(coord_ok.balance(payer_ok).expect("payer").spent, 64);
+        assert_eq!(coord_ok.balance(node_a).expect("a").earned, 32);
+        assert_eq!(coord_ok.balance(node_b).expect("b").earned, 32);
+        wait_sessions_closed(&[engine_a, engine_b]).await;
     }
 }
