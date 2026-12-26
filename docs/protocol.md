@@ -1,4 +1,4 @@
-# Protocol (M6-A)
+# Protocol (M6-B)
 
 ## Canonical encoding
 
@@ -1294,17 +1294,123 @@ decoding untrusted bytes cap input first and budget replay work, which can match
   `tensornet-audit`; `tensornet-trust` deps add workspace serde/getrandom; no wire/ALPN/receipt/
   manifest/HTTP-route/CLI-flag changes.
 
+## M6-B — local persistence formats (no wire change)
+
+M6-B adds no ALPN, frame, RPC, schema, token or HTTP-route change. Persistence is private local
+state under a single-writer state directory (CLI `--state-dir`); nothing in this section is
+transmitted between peers. Files are regular `0600` files inside a `0700` directory owned by the
+effective user, opened with `O_NOFOLLOW | O_NONBLOCK` + owner/mode/`fstat` dev/ino checks; a
+non-blocking `File::try_lock` on `LOCK` enforces one process per directory, and per-snapshot
+in-process `Store::claim` guards prevent two caches attaching the same snapshot name.
+
+### Snapshot envelope (`tensornet-store`)
+
+60-byte header + payload:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `TNSN` |
+| 4 | 2 | version `u16` BE (`1`) |
+| 6 | 2 | reserved `u16` BE (must be `0`) |
+| 8 | 8 | generation `u64` BE |
+| 16 | 8 | last sequence `u64` BE |
+| 24 | 4 | payload length `u32` BE |
+| 28 | 32 | BLAKE3 checksum over domain `tensornet.store.snapshot.v1` + header[0..28] + payload |
+
+Writes always use a unique same-directory temp file (`create_new`, `0600`, fsync), then rename
+over the target (commit point), then directory fsync. `SnapshotWrite::Durable` and
+`SnapshotWrite::PublishedUnsynced { path, source }` are both committed outcomes (the rename
+happened; only the directory fsync failed); any error before rename leaves the prior snapshot
+intact. Payload size is capped by the store (256 MiB hard envelope limit) and per consumer
+(ledger snapshot 256 MiB; directory/mesh snapshot 32 MiB and writers refuse larger payloads;
+audit snapshot bounded by `max_bytes`). Generation/last-seq are consumer-defined (ledger/audit
+use generation rotation; directory/mesh write generation 0, last_seq 0).
+
+### WAL frames (`tensornet-store`)
+
+84-byte header + payload per frame:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `TNWL` |
+| 4 | 2 | version `u16` BE (`1`) |
+| 6 | 1 | kind (`0` = record) |
+| 7 | 1 | reserved (`0`) |
+| 8 | 8 | sequence `u64` BE |
+| 16 | 4 | payload length `u32` BE |
+| 20 | 32 | BLAKE3 header checksum over domain `tensornet.store.wal.header.v1` + header[0..20] |
+| 52 | 32 | BLAKE3 frame checksum over domain `tensornet.store.wal.v1` + header[0..52] + payload |
+
+Sequence starts at the consumer-provided first sequence (1 for new WALs), must increase by one,
+and is checked along with record/total byte caps and overflow-safe arithmetic. Replay truncates
+only an incomplete final/header-truncated tail (torn write); a complete frame with bad magic,
+version/kind/reserved, checksum, sequence, or oversized lengths fails closed
+(`StoreError::Corrupt`/`Sequence`/`TooLarge`). Each append writes one frame and fsyncs.
+
+### Consumer state files
+
+- **Ledger**: `ledger.snapshot` (generation, last_seq) payload = postcard
+  `LedgerSnapshot { schema: 1, journal: Vec<JournalEntry>, slashed_total: u64 }`; WAL
+  `ledger.<generation>.wal` frames = postcard `LedgerWalRecord { schema: 1, entries:
+  Vec<JournalEntry> }`. One WAL record per mutation; a batch settlement is one record with all
+  entries. Opening requires the snapshot's journal to validate and `slashed_total` to match, and
+  fails closed when `ledger.snapshot` is missing/stale while a non-empty higher-generation
+  `ledger.*.wal` exists. Replay applies records in sequence. Pre-append compaction triggers at
+  `128` WAL records or `64 KiB` WAL bytes (16 MiB WAL cap, 4 MiB per-record cap): create the
+  new-generation WAL (`ledger.<newgen>.wal`, new first seq), commit the new snapshot generation,
+  swap the active WAL/generation, and remove the old WAL (best-effort; the active WAL is never
+  truncated). The applied state is updated only after the WAL append
+  succeeds; store failures return `LedgerError::Persistence` without mutating memory.
+- **Audit evidence store**: `audit.snapshot` payload = postcard `AuditSnapshot { schema: 1,
+  records: Vec<AuditRecord> }`; WAL `audit.<generation>.wal` frames = postcard `AuditWalRecord
+  { schema: 1, record: AuditRecord }`. On load every record envelope and `audit_id` is
+  validated (duplicates rejected/collapsed consistently); full deterministic replay is explicit
+  via `verify_record`/`verify_all`. Configurable bounds (`AuditStoreConfig { max_records,
+  max_bytes, compact_records, compact_bytes }`; defaults 256 records/64 MiB and 64 records/16 MiB
+  compaction; maxima 4096 records/256 MiB; hard 8 MiB record, 32 MiB WAL). Records are deduped by
+  `audit_id` and FIFO-evicted at record/byte caps; appending a still-retained id is a no-op (no
+  order change and no WAL write), while a duplicate record re-appended in the WAL after eviction
+  is skipped and refreshes its FIFO position on replay; compaction runs before append at
+  thresholds with generation rotation. Opening reads
+  the snapshot under the global max caps even when configured smaller (config shrink trims), and
+  fails closed on missing/stale snapshot with non-empty higher-generation WAL. Coordinator
+  appends validated audit records (verified, unavailable, mismatch evidence, forced canary)
+  before replay verification; an append failure returns `NodeError::AuditStore` with no replay,
+  slash, or settlement.
+- **Directory/mesh caches**: `directory.snapshot` payload = postcard `DirectoryCacheState
+  { schema: 1, pinned_node, manifests, revocations }`; `mesh.snapshot` payload = postcard
+  `MeshDirectoryCacheState { schema: 1, mesh_id, members, revocations, tombstones, pinned_node,
+  pinned_invite }` (all generation 0/last_seq 0, no WAL). `from_state` re-validates all
+  signatures/timestamps/containment/caps on load (see architecture); snapshots encode expired
+  records as freshness floors. Mesh caps: 64 remote members; 64 remote full revocations plus
+  pinned member/invite revocation slots (up to 66 total); 64 local-only tombstone subjects.
+  Missing snapshot + attached empty cache writes nothing until first mutation; non-empty attach
+  writes once; existing snapshot must equal the cache state and is never overwritten.
+
+### State directory layout and errors
+
+`--state-dir` holds `LOCK`, `worker.key`, `client.key` (TNID identity files), `ledger.snapshot`,
+`ledger.*.wal`, `audit.snapshot`, `audit.*.wal`, `directory.snapshot`, and `mesh.snapshot` (P2P
+modes). `StoreError::{Locked, AlreadyClaimed, InsecureDirectory, InsecurePermissions, WrongOwner,
+NotRegularFile, Corrupt, UnsupportedVersion, Sequence, TooLarge, Io, ...}` are mapped to
+actionable CLI help; state is never reset automatically. Gateway maps `NodeError::Ledger`
+persistence/corrupt to HTTP 500 `ledger_error` with fixed sanitized messages (no paths) and
+`NodeError::AuditStore` to HTTP 500 `audit_store_error`; other ledger/audit errors keep their
+existing mappings. `IrohError::State` carries state load/persist/identity-mismatch errors;
+remote handlers expose only fixed-string `RemoteError::Internal` messages.
+
 ## Open protocol items (M5-B/M6)
 
 - WAN/scale benchmark evidence (`bench-net` supports WAN; only local loopback numbers are
   claimed), `n>1` multi-choice streaming, and gateway HTTP rate limits (M6).
 - Gossip transport addresses (not signed/carried; tickets carry them), multi-mesh membership
-  (single mesh per process; research note in `docs/roadmap.md`), persisted
-  directory/mesh/revocation floors/tombstones, persisted rate/abort state (M6).
+  (single mesh per process; research note in `docs/roadmap.md`), local persistence of
+  directory/mesh/revocation floors/tombstones/ledger/audit **delivered in M6-B** (single-writer,
+  non-replicated); replicated state/global economy and persisted rate/abort state remain (M6).
 - Partial billing/settlement or hard engine cancellation for aborted streams; pre-handshake
   connection/rate filtering; per-IP visibility for relay-only peers; Sybil resistance beyond
   bounded tables/per-IP caps (M6/future).
-- M6-A delivered deterministic mock/reference replay, pre-settlement gate with scoped local slashing, canary probe and gateway/CLI `audit_replay`; remaining M6 audit research: llama.cpp/quantized replay with calibrated tolerances, public randomness beacon/VRF with commitment/reveal freshness, audit record wire RPC/persistence, auditor pool/bonds/two-auditor rule and external/third-party slashing with attested traces.
+- M6-A/M6-B delivered deterministic mock/reference replay, pre-settlement gate with scoped local slashing, canary probe, gateway/CLI `audit_replay`, and local snapshot+WAL audit evidence persistence; remaining M6 audit research: llama.cpp/quantized replay with calibrated tolerances, public randomness beacon/VRF with commitment/reveal freshness, audit record wire RPC, auditor pool/bonds/two-auditor rule and external/third-party slashing with attested traces.
 - M5-B: native llama.cpp layer-shard adapter (stock 1.1.0 lacks layer-range/hidden-state API), mesh-mode sharding, generic non-reference tokenizer/coordinator contract, cross-token overlap/direct-return routing, KV checkpoint migration.
 - Model artifact fetch with provenance verification, hardware-bound identities.
-- Ledger persistence/replication and global starter pool.
+- Ledger replication and global starter pool (local durable ledger delivered in M6-B).

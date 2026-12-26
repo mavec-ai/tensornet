@@ -1,4 +1,87 @@
-# Architecture (M6-A)
+# Architecture (M6-B)
+
+## Scope of M6-B
+
+M6-B adds crash-safe **local** persistence and restart safety without changing wire v2, shard
+wire v1, directory/mesh frames, `NodeManifest`/receipt/audit/mesh schemas, ALPNs, gateway routes,
+existing CLI flags/commands, or in-memory behavior when no store/state directory is attached:
+
+- **Local state store (`tensornet-store`, new workspace crate)**: private `0700` state
+  directory (checked owner/private mode; reject symlinks/non-regular state files), single-writer
+  `LOCK` via `File::try_lock`, per-snapshot `ClaimGuard` from `Store::claim` (prevents two
+  in-process caches attaching/writing the same snapshot), `Store::read_snapshot`/`write_snapshot`
+  with generation + last-seq envelope, atomic temp-file + fsync + rename + dir-fsync commit point
+  (`SnapshotWrite::{Durable, PublishedUnsynced}`; `PublishedUnsynced` is committed),
+  generation/last-seq envelope fields (generation rotation is a consumer compaction step),
+  private open flags (`O_NOFOLLOW`/`O_NONBLOCK`, owner/0600/`fstat` dev/ino checks), payload/name
+  validation, sorted UTF-8 listing (non-UTF-8 fails closed; no entry-count cap; state dir is
+  operator-controlled; `LOCK`/temp files skipped), `remove_file`/`file_exists`/`file_len`/
+  `list_files`.
+  Checked WAL with an 84-byte header (magic/version/flags/sequence/lengths + BLAKE3 header and
+  frame checksums), record/total caps, checked sequence/arithmetic; torn-tail truncation vs
+  fail-closed corruption (`StoreError`).
+- **Durable ledger (`tensornet-ledger`)**: `Ledger::open(Arc<Store>)` claims `ledger.snapshot`,
+  loads/validates snapshot + WAL, fails closed on missing/stale snapshots with non-empty
+  higher-generation WALs, validates journal and `slashed_total`, persists each mutation as one
+  WAL record **before** applying it in memory, compacts automatically before append at 128
+  records / 64 KiB (writes a new snapshot generation, creates/swaps a new-generation WAL, removes
+  the old WAL best-effort; 16 MiB WAL cap), exposes `compact()`/`is_persistent()`; batch settlement
+  remains one record/atomic; `Ledger::new()` remains in-memory. `LedgerError::{Persistence,
+  Corrupt}` map to sanitized errors.
+- **Bounded audit evidence store (`tensornet-audit`)**: `AuditStore::open(Arc<Store>,
+  AuditStoreConfig)` with snapshot+WAL, deduped bounded records (defaults 256 records/64 MiB;
+  max 4096/256 MiB; hard 8 MiB record cap), FIFO eviction (retained duplicate append is a no-op;
+  duplicate WAL re-append after eviction refreshes FIFO order on replay), threshold pre-append
+  compaction with generation rotation (default 64 records/16 MiB), global-cap snapshot read
+  for config shrink, `ClaimGuard`, `AuditStoreError`, query/export and explicit
+  `verify_record`/`verify_all`. `Coordinator::with_audit_store` appends validated records
+  **before** replay verification (verified, unavailable, mismatch evidence, forced canaries);
+  store failure returns `NodeError::AuditStore` without replay, slash, or settlement.
+  `LocalSwarmConfig`/`build_swarm_with_config` and `build_coordinator*_with_ledger` builders
+  wire durable ledger/audit store.
+- **Directory/mesh anti-rollback persistence (`tensornet-net`)**: `DirectoryCacheState`/
+  `MeshDirectoryCacheState` snapshot schemas, `verify_signature` helpers, `from_state`/`load`/
+  `attach_store`/`persist`/`snapshot_state`. `load` claims first and reads once; `attach_store`
+  never overwrites an existing snapshot and drops the claim on any error; a missing snapshot
+  attaches empty (first mutation persists) or persists a non-empty in-memory state. Validation
+  enforces signatures, future-skew (saturating), expired floors retained, revoked invariants,
+  pinned identity/mesh mismatch fail-closed, tombstones (zero nonce rejected; pinned subjects
+  allowed), remote caps (directory 64/64; mesh 64 remote members, 64 remote full revocations
+  plus pinned member/invite revocations = up to 66), per-revocation mesh-id checks, and rejects
+  encoded snapshots over `MAX_*_SNAPSHOT_BYTES` (32 MiB) before writing so restart can always
+  load. Public `Clone` detaches store/claim while internal rollback preserves them; mutations
+  roll back on pre-rename failure; `PublishedUnsynced` is committed; `rotate_pinned_invite`
+  renews the same pinned node id, preserves revocation/tombstone floors, and fails closed if the
+  old invite revocation would exceed the remote cap; zero-nonce `pin_self`/rotation rejected
+  with `InvalidNonce`.
+- **Iroh integration (`tensornet-iroh`)**: `IrohError::State`; `DirectoryCacheHandle` +
+  `IrohNode::directory_cache_handle`; state constructors `IrohNode::{start_with_state,
+  start_with_revocations_and_state, start_mesh_with_state}` and `IrohClient::{bind_with_state,
+  bind_with_cache_and_state, bind_mesh_with_state, bind_mesh_with_cache_and_state}`. Node and
+  client share one directory cache handle in CLI public P2P (and mesh handle in mesh mode);
+  node and standalone state loads validate cached state read-only before bind; shared-handle
+  client attach runs after bind and closes the endpoint on error; pinned identity/mesh mismatch
+  fails closed; node startup rotates own invite/pins after validation/bind, applies initial
+  records, and closes the endpoint on any post-bind error; persistence errors map to
+  `IrohError::State`/sanitized fixed-string
+  `RemoteError::Internal`; own manifest/member refresh skips observing a cached valid same-body
+  manifest/invite (prevents per-request snapshot rewrites); `fetch_directory_from` propagates
+  `State`.
+- **Node/gateway/CLI**: `NodeError::AuditStore(String)`; gateway maps ledger/audit store
+  persistence/corrupt errors to sanitized HTTP 500 (`ledger_error`/`audit_store_error`, no local
+  paths) while keeping existing mappings. CLI adds additive `--state-dir` on `demo`/`serve`
+  (local/P2P/mesh): opens one `Store` per process, persists `worker.key` (unless
+  `--identity-key`) and `client.key` (its `NodeKey` also supplies the P2P endpoint secret),
+  durable `Ledger`, `AuditStore`, and P2P directory/mesh snapshots; lock/claimed/insecure/
+  corrupt errors produce actionable help and never auto-reset state.
+- **Honest residuals**: local single-writer, non-replicated state; no protection against disk
+  loss, whole-directory rollback, same-user attackers or host compromise; deleting
+  `client.key`/state dir resets the starter grant; no global starter pool or ledger
+  journal pruning; audit store load validates envelopes/IDs only (full replay explicit and can
+  cost a generation); no rate/abort/connection/metrics persistence; no multi-mesh state;
+  rotation fails closed if old invite revocation would exceed remote cap; backward clock steps
+  can fail closed; remote peers offering genuinely newer valid records can still trigger
+  snapshot writes (bounded by directory rate limits); M6-A/M5-B residuals unchanged.
 
 ## Scope of M6-A
 
@@ -625,26 +708,31 @@ tensornet-core          types, activation tensors/F16, shard I/O, postcard codec
 tensornet-crypto        Ed25519 identities, BLAKE3 digests, SignedReceipt
 tensornet-identity      TNID key files, atomic 0600 creation, NodeKey/TransportSecret (M4-A/B)
 tensornet-trust         verify_chain, AuditSelector (single + chain), seed/beacon types, LocalBeacon
-tensornet-ledger        credits + stake + append-only journal, atomic batch settlement (in-memory)
+tensornet-store         private local state dir, single-writer lock/claim, checksummed WAL + atomic snapshots (new in M6-B)
+tensornet-ledger        credits + stake + append-only journal, atomic batch settlement, optional durable snapshot+WAL ledger
 tensornet-sched         fit-first whole-model ranking + ring placement
 tensornet-engine        Engine trait + MockEngine + ShardEngine/DraftProposer + deterministic ReferenceShardEngine
-tensornet-audit         AuditRecord universal validation/audit_id, DeterministicReplay (mock whole + reference whole/ring)
+tensornet-audit         AuditRecord universal validation/audit_id, DeterministicReplay (mock whole + reference whole/ring), bounded AuditStore snapshot+WAL
 tensornet-llama         GGUF scanner, ModelManifest, Unix HTTP client (incl. incremental streaming), SSE engine, LlamaServerEngine
-tensornet-net           transport/service traits, directory/mesh/revocations, manifests, wire v2, shard RPC/frame codec, LocalNetwork
-tensornet-iroh          iroh/QUIC transport: IrohNode/IrohClient, legacy+mux ALPNs incl. public-only shard, pool, directory/mesh, tickets/revocation/mesh tokens
-tensornet-node          Worker shard sessions + receipts, ring coordinator (speculation/streaming/hot-spare/trace), audit gate + scoped slash + canary, LocalSwarm builders
+tensornet-net           transport/service traits, directory/mesh/revocations (+validated snapshot state), manifests, wire v2, shard RPC/frame codec, LocalNetwork
+tensornet-iroh          iroh/QUIC transport: IrohNode/IrohClient, legacy+mux ALPNs incl. public-only shard, pool, directory/mesh (+state constructors/handles), tickets/revocation/mesh tokens
+tensornet-node          Worker shard sessions + receipts, ring coordinator (speculation/streaming/hot-spare/trace), audit gate + audit store append + scoped slash + canary, LocalSwarm/ledger builders
 tensornet-gateway       axum router: /health, /v1/models, /v1/chat/completions (JSON + incremental SSE)
-tensornet-cli           `tensornet` binary: demo (audit_replay/audit_id), serve, bench-net, id, revoke, mesh init|invite|revoke, bench, --identity-key
+tensornet-cli           `tensornet` binary: demo (audit_replay/audit_id), serve, bench-net, id, revoke, mesh init|invite|revoke, bench, --identity-key, --state-dir
 ```
 
 Rules:
 
 - `tensornet-core` is pure data: it has no workspace dependencies and performs no I/O.
-- Dependencies point downward in the list above (plus crypto/trust/ledger are leaves of node).
+- Dependencies point downward in the list above (plus crypto/trust/store are leaves of node).
   `tensornet-identity` depends only on `tensornet-crypto` (plus small syscall/file helpers);
-  `tensornet-net` owns transport-agnostic signed manifests, traits, and the inference wire
-  contract; `tensornet-iroh` depends on `tensornet-net` + iroh and implements the traits;
-  `tensornet-audit` depends on core/crypto/trust/engine only; `tensornet-node` depends on traits + audit, not on iroh; `tensornet-cli` wires iroh into `serve`.
+  `tensornet-store` depends only on blake3/libc/rustix/thiserror (no workspace crates, no transport/node deps); `tensornet-ledger` and
+  `tensornet-audit` depend on `tensornet-store`; `tensornet-net` owns transport-agnostic signed
+  manifests, traits, the inference wire contract, and validated directory/mesh cache snapshot
+  state (depends on `tensornet-store`); `tensornet-iroh` depends on `tensornet-net` +
+  `tensornet-store` + iroh and implements the traits; `tensornet-audit` depends on
+  core/crypto/trust/engine/store only; `tensornet-node` depends on traits + audit + store, not
+  on iroh; `tensornet-cli` wires iroh/store/ledger/audit into `serve`/`demo`.
 - `unsafe_code = "forbid"` workspace-wide; every crate also has `#![forbid(unsafe_code)]`.
   `tensornet-llama` currently requires Unix (Unix domain sockets); other platforms fail at
   compile time with an explicit message.
@@ -1277,21 +1365,139 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
   `ChatCompletionRequest` deserializes optional `stream_options`/`n`; validation rejects
   `n != 1` before preparation; the finish chunk always includes usage + `x_tensornet`.
 
+## M6-B local persistence and restart safety
+
+M6-B is local durability, not replication. Nothing on the wire changes; all state files are
+private local files under a single-writer state directory (CLI `--state-dir`).
+
+### Store (`tensornet-store`)
+
+- `Store::open(path)` creates/validates a private `0700` directory owned by the effective user,
+  acquires a non-blocking exclusive `LOCK` (`File::try_lock`; second process → `StoreError::Locked`),
+  and exposes checked file/snapshot/WAL operations. Private file opens use
+  `O_NOFOLLOW | O_NONBLOCK`, owner/0600 checks, and `fstat` dev/ino comparison against lstat;
+  names are validated (no separators/traversal), symlinks and non-regular files fail closed,
+  and `list_files` returns sorted UTF-8 entries (non-UTF-8 fails closed; no entry-count cap;
+  state dir is operator-controlled; `LOCK`/temp files are skipped).
+- Snapshots (`read_snapshot`/`write_snapshot(name, generation, last_seq, payload)`) use a
+  versioned envelope; writing goes to a same-directory unique temp file (create_new, 0600,
+  fsync), then `rename` is the commit point, then directory fsync. Both `Durable` and
+  `PublishedUnsynced` are committed; errors before rename leave any previous snapshot intact.
+  `Store::claim(name)` returns a `ClaimGuard` stored by the in-process owner (see each cache/ledger)
+  so two independent in-process caches cannot attach/write the same snapshot name; claims are
+  released on drop/rollback. Cross-process exclusivity is the directory `LOCK`.
+- WAL (`Wal`): 84-byte header (magic/version/sequence/record/total metadata + BLAKE3 header
+  checksum), length-framed records with sequence numbers and BLAKE3 frame checksums, record/total
+  caps, checked arithmetic. Replay stops at a torn/corrupt tail only for an incomplete final
+  frame (truncated tolerant case); checksum/sequence/size corruption fails closed with
+  `StoreError::Corrupt`/`Sequence`/`TooLarge`. Writes append one frame and fsync.
+- `StoreError` covers lock, insecure directory/permissions/owner, non-regular path, corrupt,
+  unsupported version, sequence, too-large, I/O, already-exists, WAL-not-replayed, poisoned,
+  invalid name, and unsupported platform.
+
+### Durable ledger and audit store
+
+- `Ledger::open(Arc<Store>)` claims `ledger.snapshot` (missing snapshot + non-empty higher-generation
+  WAL fails closed), reads snapshot + WAL, re-validates snapshot/journal/`slashed_total`, and
+  replays journal entries. Each mutation (single settlement, batch settlement as one record,
+  stake lock, slash, starter grant) is encoded and appended+fsynced as one WAL record before the
+  in-memory map/journal is updated; store failures return `LedgerError::Persistence` and
+  oversize WAL records return `LedgerError::Corrupt`, with no state change. Before append,
+  compaction triggers at 128 records or 64 KiB WAL (create new-generation WAL, commit snapshot,
+  swap active WAL/generation, remove old WAL best-effort; no active-WAL truncation; WAL cap
+  16 MiB). `compact()` and `is_persistent()` are public;
+  `Ledger::new()` remains in-memory and has no files.
+- `AuditStore::open(Arc<Store>, AuditStoreConfig)` claims `audit.snapshot`, loads snapshot+WAL,
+  enforces configured bounds (`max_records`, `max_bytes`, `compact_records`, `compact_bytes`;
+  defaults 256/64 MiB, 64/16 MiB; max 4096/256 MiB; hard record cap 8 MiB), deduplicates by
+  `audit_id` with FIFO eviction (retained duplicate append is a no-op; duplicate WAL re-append
+  after eviction refreshes FIFO order on replay), compacts before append at thresholds with
+  generation rotation, reads global-cap snapshots when config shrinks, and exposes
+  `len`/`is_empty`/`records`/`ids`/`get`/`export`/`verify_record`/`verify_all`; persistence
+  failures return `AuditStoreError` and leave in-memory state unchanged.
+- Coordinator: when an `AuditStore` is attached, `audit_completion` validates the record then
+  appends it (persist before in-memory mutate) **before** replay verification. Store failure
+  returns `NodeError::AuditStore` with no replay call, no slash, no settlement; verified,
+  unavailable, mismatch evidence and forced canaries are all stored. Gateway maps
+  `NodeError::Ledger` persistence/corrupt to sanitized `ledger_error` 500,
+  `NodeError::AuditStore` to `audit_store_error` 500, and keeps existing mappings for other
+  ledger/audit errors.
+
+### Directory/mesh persistence and iroh state constructors
+
+- `DirectoryCache` and `MeshDirectoryCache` own optional `Arc<Store>` + `ClaimGuard`.
+  `snapshot_state()` produces deterministic sorted state; `from_state` validates every signature
+  and timestamp at explicit `now` (future skew rejected with saturating arithmetic; expired
+  manifests/members retained as anti-rollback floors; revoked/duplicate invariants; pinned
+  slot/caps; mesh per-revocation mesh-id, tombstone zero-nonce rejection and pinned-subject
+  tombstones; remote caps with pinned slots excluded, mesh total ≤ `MAX_MESH_REVOCATIONS + 2`).
+  `load` claims first and reads once (claim released on any error); `attach_store` attaches an
+  empty cache without writing, persists a non-empty cache once if no snapshot exists, and never
+  overwrites an existing snapshot (must validate and equal this cache's state, else
+  `InvalidState`; claim conflicts map to `InvalidState`). `persist` encodes and checks
+  `MAX_*_SNAPSHOT_BYTES` (32 MiB) before writing. Mutations clone attached state, persist once if
+  changed, and restore on failure; `PublishedUnsynced` stays committed. Public `Clone` yields a
+  detached in-memory cache (store/claim `None`). `rotate_pinned_invite(node, nonce)` keeps the
+  same pinned node id, drops a differing own member, retains revocations/tombstones, and fails
+  closed with `InvalidState` if moving the old invite revocation to the remote set would exceed
+  `MAX_MESH_REVOCATIONS`; zero nonces are rejected with `InvalidNonce`.
+- `IrohNode`: state constructors load state (public `directory.snapshot` or mesh `mesh.snapshot`)
+  before bind/after manifest fetch; pinned identity/mesh mismatch fails closed (`IrohError::State`);
+  first startup pins self, renewed invite rotates pinned invite after validation/bind; initial
+  revocations/own records apply after bind; any error after `bind_endpoint*` closes the endpoint.
+  Directory/mesh handlers map persistence failures to fixed-string `RemoteError::Internal`
+  (never ignored or path-leaking); own-manifest/member observation skips cached valid same-body
+  records to avoid per-request snapshot rewrites. `IrohNode::directory_cache_handle()` exposes
+  the shared `DirectoryCacheHandle` (alongside `MeshCacheHandle`).
+- `IrohClient`: `bind_with_state` (standalone owns directory cache), `bind_with_cache_and_state`
+  (shared node handle + same store attach/claim), `bind_mesh_with_state`,
+  `bind_mesh_with_cache_and_state`; bind-time cache errors → `IrohError::State`; persistence
+  failures during sync/merge/v1 fetch propagate as `State` (not wrapped in fallback connect
+  errors); endpoint closed on post-bind bind errors.
+
+### CLI `--state-dir`
+
+- Additive on `demo`/`serve` (local/P2P/mesh). Opens one `Store` per process (`LOCK`), loads or
+  creates `worker.key` (unless `--identity-key`; mesh mode requires an existing worker key and
+  never creates it), `client.key`, local `Ledger` and `AuditStore`;
+  P2P `serve` shares the node's directory handle with the client and mesh shares `MeshCacheHandle`,
+  with the client `NodeKey` also supplying the P2P endpoint secret. Node/standalone state loads
+  validate read-only before bind (shared-handle client attach runs after bind with endpoint
+  close on error); lock/claimed/insecure/corrupt/state-help errors carry actionable help and
+  never auto-reset. Without `--state-dir` behavior is unchanged in-memory/ephemeral.
+
+### M6-B threading and residuals
+
+- Store/cache locks are short-lived; no cache/ledger/audit mutex is held across `.await`.
+  `IrohNode`/`IrohClient` share `Arc<Mutex<DirectoryCache>>` via `DirectoryCacheHandle` in the
+  CLI so both observe the same mutations/claim; standalone users must share the handle or use
+  separate state dirs. `Store::claim` rejects a second in-process owner; `Store::open`'s lock
+  rejects a second process.
+- **Residuals (explicit)**: local single-writer non-replicated state; no protection against disk
+  loss, whole-directory rollback, same-user attackers or host compromise; deleting
+  `client.key`/state dir resets the starter grant; no global starter pool or journal pruning;
+  audit load validates envelopes/IDs only (full replay explicit and can cost a generation); no
+  rate/abort/connection/metrics persistence; no multi-mesh state; rotation can fail closed if old
+  invite revocation would exceed the remote cap; backward clock steps can fail closed; remote
+  peers offering genuinely newer valid records can still trigger snapshot writes (bounded by
+  directory rate limits); M6-A/M5-B residuals remain (llama replay unavailable, single-operator
+  local beacon, local slashing, no auditor pool/wire audit RPC, no native llama sharding).
+
 ## Extension points (why this is reusable)
 
-| Trait / type | Current state (M6-A) | Next implementation |
+| Trait / type | Current state (M6-B) | Next implementation |
 |---|---|---|
 | `Engine`/`ShardEngine` (`tensornet-engine`) | `MockEngine`, `LlamaServerEngine` + `generate_stream`; generic `ShardEngine`/`DraftProposer` + deterministic `ReferenceShardEngine` (whole + shard) | native llama.cpp shard adapter; mesh sharding; generic non-reference tokenizer contract (M5-B) |
-| `Directory`, `DirectoryView`, `DirectoryCache` (`tensornet-net`) | `LocalNetwork` (loopback + revocations) and `IrohClient`/`IrohNode` (QUIC v2 gossip + v1 fallback, bounded freshness/revocation cache) | multi-mesh routing; persisted freshness/revocation state (M6) |
-| `MeshDirectoryCache`, `MeshDirectoryView`, `MeshDelegation`, `MeshCacheHandle` (`tensornet-net::mesh`, `tensornet-iroh`) | private-mesh admission, mesh-scoped gossip, shared node/client cache, authority revocation incl. bounded tombstone floor | multi-mesh membership; persisted mesh state / larger bounded stores (M6) |
+| `Directory`, `DirectoryView`, `DirectoryCache` (`tensornet-net`) | `LocalNetwork` (loopback + revocations) and `IrohClient`/`IrohNode` (QUIC v2 gossip + v1 fallback, bounded freshness/revocation cache); optional validated `directory.snapshot` persistence (`from_state`/`load`/`attach_store`/`persist`, shared `DirectoryCacheHandle`) | multi-mesh routing; larger/persistent replicated directory state |
+| `MeshDirectoryCache`, `MeshDirectoryView`, `MeshDelegation`, `MeshCacheHandle` (`tensornet-net::mesh`, `tensornet-iroh`) | private-mesh admission, mesh-scoped gossip, shared node/client cache, authority revocation incl. bounded tombstone floor; optional validated `mesh.snapshot` persistence (expired floors, tombstones, pinned self, invite rotation) | multi-mesh membership; larger bounded stores |
 | `NodeTransport`, `NodeService` (`tensornet-net`) | `LocalNetwork` and `IrohClient`/`IrohNode` for non-streaming/streaming + shard RPC incl. `shard_from` caller ownership; revoked-target refusal, pooled mux connections (shard public-only, no legacy fallback), RPC timeout coverage, shared admission/abort budgets | WAN benchmark evidence/scale tuning; partial billing (M6); mesh sharding/native adapter (M5-B); multi-mesh routing |
 | `ManifestSource` (`tensornet-net`) | `Worker` signs fresh manifests; `IrohNode` caches/gossips them alongside revocations and refreshes own `MeshMember` in mesh mode | artifact provenance (M6) |
-| `Identity` store | `tensornet-identity` TNID key files + `TransportSecret`; CLI `--identity-key`/`revoke`/`id`/`mesh`; iroh key binding; public self-revocation and mesh authority invite/revocation tokens | OS keystore / device-bound identity, authority rotation/threshold (M6) |
-| Node manifest + revocation | `SignedNodeManifest`, `SignedRevocation` and `SignedMeshInvite`/`SignedMeshRevocation`/`MeshDelegation`/`MeshMember` verified at register/startup, refresh, server send, sync merge, client cache, admission, and coordinator view filtering | persisted anti-rollback/mesh floors (M6) |
+| `Identity` store | `tensornet-identity` TNID key files + `TransportSecret`; CLI `--identity-key`/`--state-dir` `worker.key`/`client.key`/`revoke`/`id`/`mesh`; iroh key binding (client `NodeKey` doubles as P2P endpoint secret); public self-revocation and mesh authority invite/revocation tokens | OS keystore / device-bound identity, authority rotation/threshold (M6) |
+| Node manifest + revocation | `SignedNodeManifest`, `SignedRevocation` and `SignedMeshInvite`/`SignedMeshRevocation`/`MeshDelegation`/`MeshMember` verified at register/startup, refresh, server send, sync merge, client cache, admission, and coordinator view filtering; optional persisted directory/mesh snapshots retain expired floors/revocations/tombstones with `from_state` validation | larger stores/replicated persistence |
 | Wire contract | framed v2 inference (non-stream + `StreamChunk`) + directory v1/v2 snapshots + version-1 mesh auth/directory frames + M5-A shard RPC frames (5 MiB cap) over QUIC on legacy and mux ALPNs (shard public-only); 64/64 caps, 8 KiB auth / 256 KiB directory caps, packing, timeouts, global/per-IP/per-peer in-flight caps (mesh keyed by invitee), per-IP/per-key token buckets, connection caps, mesh pre-auth gate (legacy close codes vs mux stream-scoped structured errors), stream cap/idle/churn limit/code 5, typed writer/terminal resets, `InferenceAccounting`, 26-field `ServerMetricsSnapshot`, pool/fallback/verification (`bench-net`) | partial billing (M6); broader WAN/scale evidence; multi-mesh routing |
-| `Ledger` | in-memory map + journal + atomic single/batch work settlement; audit gate runs before settlement with attributed `Mismatch` scoped stake slash under one ledger lock | persistent ledger, global starter pool (M6) |
+| `Ledger` | map + journal + atomic single/batch work settlement; optional durable `Ledger::open(Arc<Store>)` snapshot+WAL persisting each mutation before apply, one-record batches, 128 records/64 KiB pre-append compaction, claim guard, `Ledger::compact`; `Ledger::new()` in-memory; audit gate runs before settlement with attributed `Mismatch` scoped stake slash under one ledger lock | replicated ledger, global starter pool, journal pruning (M6) |
 | `AuditSelector` + `AuditSeedSource` | single/chain selection via `selects`; pluggable seed sources (`DemoAuditSeedSource` default derived from request id, signed single-operator `LocalBeacon`, `with_audit_seed_source`) | public randomness beacon/VRF revealed after commitment with freshness/anchor (M6) |
-| `ReplayVerifier` (`tensornet-audit`) | `DeterministicReplay` exact mock whole + reference whole/ring replay with attributed `Mismatch`; coordinator pre-settlement gate + canary (`with_replay_verifier` pluggable) | llama.cpp/quantized calibrated tolerance replay, auditor pool/bonds/two-auditor/third-party slashing, persisted/attested audit records (M6) |
+| `ReplayVerifier` (`tensornet-audit`) | `DeterministicReplay` exact mock whole + reference whole/ring replay with attributed `Mismatch`; coordinator pre-settlement gate + canary (`with_replay_verifier` pluggable); bounded deduped `AuditStore` snapshot+WAL evidence with FIFO cap/compaction/claim guard/query/export/explicit verify | llama.cpp/quantized calibrated tolerance replay, auditor pool/bonds/two-auditor/third-party slashing, worker-attested traces/audit wire RPC (M6) |
 | `Placement` (`tensornet-sched`) | whole-model fit-first + contiguous layer ring planner (`plan_ring`/`choose_placement_excluding`, exclusions, checked memory formula) | non-reference ring tokenizer/runtime + native llama.cpp shard adapter (M5-B) |
 | `Tiers` | `Public` only at the gateway | Verified / Confidential / Private (M6) |
 | `ModelManifest` (`tensornet-llama`) | local GGUF scan + BLAKE3 pin; model digests advertised in signed node manifests | artifact fetch/provenance/allowlists (M6) |

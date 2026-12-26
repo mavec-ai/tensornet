@@ -662,6 +662,50 @@ across meshes; no partial multi-mesh support is implied by M4-E-2.
   untrusted record decode caps/replay work budgeting, zero-token selected mock rejection (free,
   no slash), coordinator-local slashing attribution only; prior M5-B/M6 residuals remain.
 
+### M6-B delivered (2026-12-26): crash-safe local persistence and restart safety
+
+- **Delivered**: new crate `tensornet-store` (private 0700 dir, `LOCK` single-writer via
+  `File::try_lock`, per-snapshot `ClaimGuard`, 60-byte `TNSN` snapshot envelope with BLAKE3
+  checksum, 84-byte `TNWL` WAL frames with header+frame BLAKE3 checksums/sequence/caps,
+  torn-tail truncation vs fail-closed corruption, atomic temp+fsync+rename+dir-fsync commit
+  point with `SnapshotWrite::{Durable, PublishedUnsynced}`,
+  `O_NOFOLLOW`/`O_NONBLOCK` + owner/0600/`fstat` dev/ino checks, fail-closed names/symlinks/
+  non-regular files, sorted UTF-8 listing without an entry-count cap);
+  `tensornet-ledger` local `Ledger::open(Arc<Store>)` (snapshot+WAL replay, pre-apply
+  persistence, one-record batch settlement, 128 records/64 KiB compaction with new-generation
+  WAL rotation, 16 MiB WAL cap, claim guard, missing/stale snapshot with non-empty
+  higher-generation WAL fails closed);
+  `tensornet-audit::AuditStore` bounded deduped snapshot+WAL evidence (defaults 256 records/
+  64 MiB, max 4096/256 MiB, 8 MiB record cap, FIFO eviction, WAL duplicate re-append after
+  eviction refreshes FIFO order on replay, configurable compaction with generation rotation,
+  global-cap load for shrink, query/export/explicit verify, claim guard); `tensornet-node` coordinator appends validated audit records before replay (store
+  failure `NodeError::AuditStore` without replay/slash/settlement), `LocalSwarmConfig`/
+  `build_swarm_with_config`, `build_coordinator*_with_ledger`; `tensornet-gateway` sanitized
+  `ledger_error`/`audit_store_error` 500s; `tensornet-net` validated directory/mesh snapshot
+  state (`from_state`/`load`/`attach_store`/`persist`, expired floors, caps, tombstones,
+  pinned self, zero-nonce rejection, 32 MiB write cap, rollback, detached `Clone`,
+  `rotate_pinned_invite`); `tensornet-iroh` `IrohError::State`, `DirectoryCacheHandle`,
+  node/client state constructors, shared directory cache, own-manifest/member refresh skip,
+  sanitized persistence errors, endpoint close on post-bind failure; `tensornet-cli` additive
+  `--state-dir` for `demo`/`serve` (local/P2P/mesh) with persistent worker/client keys, ledger,
+  audit store, directory/mesh caches, actionable locked/insecure/corrupt/claimed errors and
+  never-auto-reset semantics.
+- **Evidence**: workspace **655 passed + 7 ignored**; env-gated real tests **5/5** llama
+  + **2/2** iroh `real_llama`; CLI/P2P evidence (demo `--state-dir` twice: same ids,
+  persisted balances/starter-once, audit WAL; lock rejection; corrupt state fail-closed;
+  two-process mock P2P restart: `"warm credit quiet quiet"`, state files retained, no leftover
+  processes); full fmt/clippy/test/doc gates clean; local loopback only, no speedup/WAN/
+  LLM-quality/privacy claims.
+- **Honest residuals**: local single-writer/non-replicated state (no disk-loss/whole-directory
+  rollback/same-user/host-compromise protection; deleting `client.key`/state dir resets the
+  starter grant); audit load validates envelopes/IDs only (full replay explicit); no
+  rate/abort/connection/metrics persistence; no ledger journal pruning/global starter pool; no
+  multi-mesh state; mesh invite rotation fails closed if old invite revocation would exceed the
+  remote revocation cap; backward clock steps can fail closed; genuinely newer valid remote
+  records can still trigger snapshot writes (bounded by directory rate limits); M6-A/M5-B
+  residuals remain (llama/quantized replay tolerance, public beacon/VRF, audit wire RPC,
+  auditor pool/bonds/two-auditor/third-party slashing, native llama sharding).
+
 - Public randomness beacon/VRF with commitment/reveal for audits/ring assignment; auditor pool,
   bonds, two-auditor rule, persisted audit service/traces, third-party slashing; calibrated
   tolerance research for quantized pipelines (M6-A already delivers deterministic mock/reference
@@ -672,8 +716,9 @@ across meshes; no partial multi-mesh support is implied by M4-E-2.
   Crypto-2PC, Private; client-side sensitive-data guard.
 - Device-bound identities, global starter pool, PoW/attestation gates, Sybil/PoW-gated abuse controls beyond M4-E-1 transport limits.
 - Signed model manifests with provenance, allowlists, deep model-artifact scanning.
-- Persisted directory freshness floors and revocation state (survive restarts).
-- Persistent replicated ledger, global credit economy, multi-mesh/private-tier economics and persisted mesh state, real TUI, SDK.
+- Remaining M6 persistence work: replicated ledger, global credit economy, persisted rate/abort
+  state, multi-mesh/private-tier economics and persisted multi-mesh state, real TUI, SDK
+  (M6-B delivered local single-writer directory/mesh/ledger/audit persistence).
 
 
 ## M5-A delivered record (2026-12-26)
@@ -733,3 +778,39 @@ across meshes; no partial multi-mesh support is implied by M4-E-2.
 - CI: docs commit `90ec234` (covering feature commits `c806a95`..`bd4a9e2`) pushed to
   `origin/main`; GitHub Actions run `51948935664` (`main CI`: fmt, clippy, test, docs) completed
   **success** in 1m56s; this follow-up CI record commit records the run.
+
+## M6-B delivered record (2026-12-26)
+
+- Feature commits: `a5ed056` (`tensornet-store`), `9f906e2` (durable ledger), `04ff97d` (bounded
+  audit evidence store), `e9c593e` (node audit gate / gateway sanitized errors), `0c0f34e`
+  (directory/mesh anti-rollback snapshot persistence), `0b9114d` (iroh state integration),
+  `4c88c63` (CLI `--state-dir`), plus docs/verification commits.
+- Reviews: builder-check 2 rounds -> No High/Medium (21 Lows folded); fresh subagent review
+  before every commit. Fixes folded: store/ledger/audit review cycles (claim guards, FIFO
+  duplicate replay order, 64 KiB threshold, drop/lock details); node/gateway audit slash
+  persistence + no-replay/no-slash store-failure tests + builder durability tests; net snapshots
+  32 MiB write cap, zero-nonce pin/rotation rejection, rotate rollback + store-attached
+  cap-failure reload tests, claim-first single-read load, pinned-tombstone/bad-signature/foreign
+  mesh tests; iroh state review fixes (server mesh load/rotation `InvalidState` -> `State`,
+  client state-backed attach/mesh-id/pin mismatches -> `State`, missing error-mapping/
+  sanitized-remote/v1-fallback/tombstone-persistence tests, `DirectoryCacheHandle::from_arc`,
+  duplicate dev-dep removal, start_with_state docs, own-member revoked predicate; CLI state-dir
+  review Lows fixed: state-dir-aware mesh missing-worker-key help, narrowed `NodeError::Ledger`
+  state help to `Persistence|Corrupt`, deterministic attached audit-record persistence test,
+  corrupt ledger/audit WAL + audit snapshot + `--identity-key` precedence coverage, Unix gating
+  of filesystem unit tests). Re-reviewed to No findings after each fix round.
+- Gates: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace --locked` (**655 passed + 7 ignored**), `RUSTDOCFLAGS="-D
+  warnings" cargo doc --workspace --no-deps` clean. Env-gated real tests: `tensornet-llama` 5/5
+  and `tensornet-iroh --test real_llama` 2/2 passed.
+- CLI/P2P evidence (post-commit working tree, local loopback): `demo --state-dir` twice with
+  `--max-tokens 4` (same worker/client ids, cost 48 each, client available 99952 → 99904,
+  worker earned 48 → 96, files `LOCK`/`worker.key`/`client.key`/`ledger.0.wal`/`audit.0.wal`);
+  lock rejection while local `serve` held the state dir (exit 1, `locked` + `--state-dir`
+  help); corrupt `ledger.snapshot` fail-closed with bytes unchanged; two-process mock P2P
+  restart with `--state-dir` on both nodes and a seeded third-party revocation on first start
+  (first and restarted node both returned `"warm credit quiet quiet"`; restarted node retained
+  `LOCK`/`worker.key`/`client.key`/`ledger.0.wal` [430 B]/`audit.0.wal`/`directory.snapshot`
+  [589 B]); no leftover processes/llama-server.
+- CI: pending Task 9 (docs commit/run id/duration/status recorded in the follow-up
+  `docs: record M6-B CI verification` commit).

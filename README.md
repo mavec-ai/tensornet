@@ -2,81 +2,87 @@
 
 **Fit-first, verifiable, credit-reciprocal P2P inference swarm.** Rust workspace, Apache-2.0.
 
-> **Status: M6-A — audit replay, compute verification and audit seed foundation.**
-> M6-A builds on M5-A without changing wire v2, shard wire v1, directory/mesh frames, `NodeManifest`
-> schema 1, receipt schema 1, whole-model engines, CLI flags/commands or HTTP routes:
-> - `tensornet-trust` adds `AuditSeed`/`AuditSeedSource`, `DemoAuditSeedSource`, a signed local
->   demo `LocalBeacon` (`tensornet.beacon.v1`, monotonic round, OS seed, Ed25519 self-signature),
->   `TrustError::InvalidBeacon` and `AuditSelector::selects` (single/chain domains unchanged).
->   `LocalBeacon` is single-operator and self-attested only; a public randomness beacon/VRF,
->   freshness and trusted signer anchor remain future work.
-> - New workspace crate `tensornet-audit`: bounded, versioned `AuditRecord` (whole/ring trace,
->   stages/receipts, seed) with universal envelope validation and canonical `audit_id`, plus
->   `DeterministicReplay` (`ReplayVerifier`) for exact mock whole and reference whole/ring replay
->   (speculation/rollback trace, transcript digest checks, single ascending stage loop, replay
->   bounds and reference sequence cap before engine work). Trusted replay profiles are identified
->   by reserved model id then exact canonical profile; unknown models return `Unsupported`.
-> - `tensornet-node` gates settlement on audit replay for selected completions and forced canary
->   probes: `ChatOutcome` gains `audit_replay` (`not_selected`/`verified`/`unavailable`) and
->   `audit_record`; `NodeError::Audit` wraps `AuditError`. Selected supported completions must
->   replay before settlement; attributed `Mismatch` rejects with no settlement and slashes only
->   that stage/node's locked stake up to its stage cost under one ledger lock; selected
->   unsupported engines (e.g. llama.cpp) report `unavailable` and settle without a compute
->   claim; non-`Mismatch` errors never slash. Non-forced `audit_bps = 0` skips
->   seed/verifier/record; rate > 0 validates the seed before selection (a forced canary still
->   runs at rate 0). Streaming audit is raced against consumer disconnect and rechecked before
->   settlement. Reserved model ids `mock-tiny`/`shard-ref-tiny` require the exact canonical
->   profile: `models()` omits non-canonical reserved entries; `prepare_chat` ignores same-digest
->   altered entries and rejects only-altered reserved profiles (`InvalidRequest`); differing
->   digests preserve `ConflictingModelDigest`; candidate filtering requires canonical profiles;
->   whole output length and all-model context hints are validated. Ring execution records the
->   exact forward/rollback trace used for replay. `Coordinator::canary_probe(model)` runs a fixed deterministic probe
->   forcing replay regardless of audit rate (`CanaryReport` with `audit_id`), and
->   `Coordinator::{with_audit_seed_source,with_replay_verifier}` configure the pluggable source
->   and verifier.
-> - `tensornet-gateway` adds `x_tensornet.audit_replay` alongside `audit_selected` in JSON and SSE
->   finish metadata (no audit record/id exposed); `NodeError::Audit` maps to HTTP 502
->   `verification_failed`. `verified: true` still means receipt-chain/binding verification, not
->   compute replay, which is reported separately by `audit_replay`.
-> - `tensornet-cli`: demo JSON adds `audit_replay` and `audit_id` (64-hex or null); the human
->   receipt line reports audit replay status; `NodeError::Audit` gets dedicated help. No new
->   commands or flags.
-> - **Verification:** workspace **575 passed + 7 ignored**; env-gated real tests **5/5** llama +
->   **2/2** iroh `real_llama`; public two-process P2P smoke (real llama node A + mock node B over
->   QUIC) returned `"The capital of France is Paris."` (8 completion tokens, prompt 35, cost 240,
->   verified, `audit_replay: not_selected`, both nodes exited 0, no leftover llama-server); CLI
->   demo evidence: 60 mock runs (54 `not_selected`, 6 `verified` with 64-hex `audit_id`) and a
->   selected real llama run (`"The capital of France is Paris."`, 8 tokens, cost 240,
->   `audit_replay: unavailable`, `audit_id` present); full fmt/clippy/test/doc gates clean.
-> - **Explicit M6-A residuals:** no llama.cpp/quantized replay or calibrated tolerance (selected
->   llama completions settle as `unavailable`, never `verified`); no public randomness beacon/VRF
->   (local beacon is single-operator signed OS randomness without freshness/round anchor); no
->   audit wire RPC, persistence, auditor pool/bonds/two-auditor rule or third-party slashing
->   (slashing is coordinator-local attributed `Mismatch` only; audit records carry coordinator
->   trace, not independently attested worker traces); unsupported/large-field records settle as
->   `unavailable` after universal validation; untrusted record decoding requires caller-side size
->   caps and replay cost can match a generation; zero-token selected mock completions are rejected
->   as replay mismatches (cost 0, no slash); no privacy tiers/OS sandbox/multi-mesh.
+> **Status: M6-B — crash-safe local persistence and restart safety.**
+> M6-B builds on M6-A without changing wire v2, shard wire v1, directory/mesh frames, schemas,
+> ALPNs, gateway routes, existing CLI flags/commands or in-memory behavior when no store/state
+> directory is attached:
+> - New workspace crate `tensornet-store`: private `0700` state directory, single-writer
+>   `File::try_lock` lock, per-snapshot `ClaimGuard`; checksummed WAL frames with an 84-byte
+>   header (header + frame BLAKE3 checksums, sequence numbers, record/total caps, checked
+>   arithmetic), torn-tail truncation vs fail-closed corruption; atomic snapshots with
+>   generation/last-seq envelope and rename commit point (`SnapshotWrite::{Durable,
+>   PublishedUnsynced}`; generation rotation is done by ledger/audit compaction); private file
+>   checks (`O_NOFOLLOW`/`O_NONBLOCK`, owner/0600/`fstat` dev/ino), temp + fsync + rename + dir
+>   fsync, fail-closed names/symlinks/non-regular files, sorted UTF-8 listing (no entry-count
+>   cap).
+> - `tensornet-ledger`: `Ledger::open(Arc<Store>)` claims `ledger.snapshot`, replays validated
+>   snapshot + WAL, rejects missing/stale snapshots with non-empty higher-generation WALs,
+>   validates journal/`slashed_total`, persists each mutation before applying it in memory, keeps
+>   batch settlement as one WAL record, compacts before append at 128 records/64 KiB (16 MiB WAL
+>   cap; new snapshot generation + new-generation WAL, old WAL removed best-effort), exposes
+>   `Ledger::compact`/`is_persistent`; `Ledger::new()` remains in-memory.
+> - `tensornet-audit::AuditStore`: bounded deduplicated audit evidence (defaults 256 records/
+>   64 MiB; max 4096/256 MiB with 8 MiB hard record cap), FIFO eviction (retained duplicate
+>   append is a no-op; duplicate WAL re-append after eviction refreshes FIFO order on replay),
+>   configurable threshold compaction with generation rotation (default 64 records/16 MiB), global-cap
+>   snapshot read for config shrink, query/export and explicit `verify_record`/`verify_all`,
+>   claim guard, `AuditStoreError`.
+> - `tensornet-node` / `tensornet-gateway`: `Coordinator::with_audit_store` appends validated
+>   records before replay verification (verified, unavailable, mismatch evidence and forced
+>   canaries); store failure returns `NodeError::AuditStore` without replay, slash or settlement;
+>   gateway maps to HTTP 500 `audit_store_error` and sanitizes `LedgerError::Persistence|Corrupt`
+>   (no local paths over HTTP); `LocalSwarmConfig`/`build_swarm_with_config` and
+>   `build_coordinator*_with_ledger` builders.
+> - `tensornet-net`: validated `DirectoryCache`/`MeshDirectoryCache` snapshots
+>   (`from_state`/`load`/`attach_store`/`persist`) preserving expired floors, future-skew checks,
+>   remote caps (mesh 64 remote + pinned member/invite revocations = up to 66), tombstone floor,
+>   pinned identity/mesh mismatch fail-closed, attach never overwriting existing state, rollback
+>   on pre-rename persistence errors, detached public `Clone`, `rotate_pinned_invite` renewal
+>   preserving floors; snapshot claims for directory/mesh.
+> - `tensornet-iroh`: `IrohError::State`; `DirectoryCacheHandle` +
+>   `IrohNode::directory_cache_handle`; `start_with_state`/`start_with_revocations_and_state`/
+>   `start_mesh_with_state`; `IrohClient::{bind_with_state, bind_with_cache_and_state,
+>   bind_mesh_with_state, bind_mesh_with_cache_and_state}`; shared public node+client directory
+>   cache; own manifest/member refresh skip (no per-request snapshot rewrite); invite rotation;
+>   fixed-string persistence errors; node/standalone state loads validate read-only before bind
+>   (shared-handle client attach runs after bind) with endpoint close on errors.
+> - `tensornet-cli`: additive `--state-dir` on `demo`/`serve` (local and P2P) with persistent
+>   `worker.key`/`client.key` (the client `NodeKey` also supplies the P2P endpoint secret),
+>   `Ledger`, `AuditStore`, and P2P directory/mesh caches; default behavior unchanged; actionable
+>   errors for locked/insecure/corrupt/claimed state (never auto-reset).
+> - **Verification:** workspace **655 passed + 7 ignored**; env-gated real tests **5/5** llama +
+>   **2/2** iroh `real_llama`; CLI/P2P state evidence: `demo --state-dir` twice (same ids,
+>   persisted balances/starter-once, `LOCK`/keys/ledger/audit WAL), lock rejection, corrupt state
+>   fail-closed, and a two-process mock P2P restart smoke (restarted node kept state files and
+>   returned `"warm credit quiet quiet"`; no leftover processes); full fmt/clippy/test/doc gates
+>   clean.
+> - **Explicit M6-B residuals:** local single-writer, non-replicated state ("durable" here means
+>   fsynced local WAL/snapshot files, not power-loss/disk-failure guarantees; no protection
+>   against disk loss, whole-directory rollback, same-user attackers, or host compromise;
+>   deleting `client.key`/the state directory resets the starter grant); audit store load validates
+>   envelopes/IDs only (full replay is explicit and can cost a generation); no rate/abort/
+>   connection/metrics persistence; no ledger journal pruning/replication/global starter pool;
+>   no multi-mesh state; mesh invite rotation fails closed if the old invite revocation would
+>   exceed the remote revocation cap; backward clock steps can fail closed; remote peers offering
+>   genuinely newer valid records can still trigger snapshot writes (bounded by directory rate
+>   limits); `LocalBeacon` remains single-operator; no public randomness beacon/VRF, audit wire
+>   RPC, auditor pool/bonds/two-auditor rule, third-party slashing, worker-attested traces or
+>   llama.cpp/quantized replay tolerance; no privacy tiers/OS sandbox/native llama sharding.
 >
 > M5-B residual (explicit): stock llama.cpp 1.1.0 exposes no arbitrary layer-range or hidden-state
-> I/O API and the workspace forbids `unsafe`, so the native llama.cpp sharded worker
-> (custom/upstream native backend), mesh-mode sharding (`MeshAuth` per shard RPC), generic
-> non-reference tokenizer contract, cross-token pipeline overlap/direct-return routing and KV
-> checkpoint migration remain deferred. M5-A ring execution is reference-model-only; M5-A and all
-> earlier milestone details remain included and documented in `docs/roadmap.md`,
+> I/O API and the workspace forbids `unsafe`, so native llama.cpp sharded workers, mesh-mode
+> sharding, generic non-reference tokenizer contracts, cross-token pipeline overlap/KV migration
+> remain deferred. Earlier M4/M5/M6-A details are documented in `docs/roadmap.md`,
 > `docs/architecture.md`, `docs/protocol.md` and `docs/threat-model.md`.
 >
 > Other deferred items remain unchanged: WAN/scale benchmark claims (local loopback only),
 > `n>1` multi-choice streaming, background pool reaper/pooling of legacy peers/capability cache,
 > partial billing and hard llama-server cancellation, pre-handshake filtering, relay-only per-IP
-> visibility, Sybil resistance beyond bounded tables/per-IP caps, persisted
-> directory/mesh/revocation/rate/ledger state, multi-mesh membership, public revocation
-> authority/OS keystore, GGUF artifact transfer/provenance, privacy tiers/economics/global
-> starter pool/OS syscall sandbox, and custom relay/multi-operator bootstrap governance. Mesh
-> admission is access control/isolation, not anonymity; invites are identity-bound reusable
-> capabilities; a single authority key is the trust root; mesh revocations only affect receiving
-> nodes and metadata is visible to relays.
-
+> visibility, Sybil resistance beyond bounded tables/per-IP caps, persisted rate/abort state,
+> replicated ledger/global economy, multi-mesh membership, public revocation authority/OS
+> keystore, GGUF artifact transfer/provenance, privacy tiers/global starter pool/OS syscall
+> sandbox, and custom relay/multi-operator bootstrap governance. Mesh admission is access
+> control/isolation, not anonymity.
 ## Quick start
 
 Requires Rust 1.96.1 (`rust-toolchain.toml` pins it).
@@ -88,7 +94,19 @@ cargo run -p tensornet-cli -- demo --json
 
 # 2. Start an OpenAI-compatible gateway backed by the mock swarm
 cargo run -p tensornet-cli -- serve --addr 127.0.0.1:8080
+
+# 3. Persist local state (0700 dir, single writer): keys, ledger, audit records, P2P caches
+cargo run -p tensornet-cli -- demo --state-dir "$HOME/.config/tensornet/state"
+cargo run -p tensornet-cli -- serve --addr 127.0.0.1:8080 --state-dir "$HOME/.config/tensornet/state"
 ```
+
+With `--state-dir`, the CLI creates/loads `worker.key` (unless `--identity-key` is given; mesh
+mode requires an existing worker key and never creates it), `client.key`, `ledger.*`/`audit.*`
+snapshot/WAL state, and in P2P mode `directory.snapshot`/`mesh.snapshot` under a private `0700`
+directory with `0600` files. Restarts keep the same
+identities/balances/audit evidence and P2P revocation floors; a second process using the same
+directory is rejected by the lock, corrupt state fails closed and is never reset automatically.
+Without `--state-dir` behavior remains in-memory/ephemeral as before.
 
 Real model (requires `llama-server` from llama.cpp in `PATH`, or `--llama-server <path>`, or
 `TENSORNET_LLAMA_SERVER`, plus a GGUF v2/v3 model file):
@@ -119,7 +137,8 @@ cargo run -p tensornet-cli --release -- serve --addr 127.0.0.1:8080 --model "$MO
 Do not place the key directly in a shared directory such as `/tmp`: the key file must have no
 group/other permission bits (created `0600`), be owned by you, and live inside a parent
 directory owned by you and not group/other writable (`chmod 700`). Loose permissions, symlinks, foreign owners, and shared parents are rejected
-with an actionable error. Without `--identity-key`, identities stay ephemeral.
+with an actionable error. Without `--identity-key` or `--state-dir`, identities stay ephemeral
+(`--state-dir` persists `worker.key`/`client.key` and local ledger/audit/P2P state).
 
 ### Two-process P2P over QUIC (offline direct)
 
@@ -212,7 +231,8 @@ cargo run -p tensornet-cli -- mesh invite --mesh-key "$HOME/.config/tensornet/me
 cargo run -p tensornet-cli -- mesh invite --mesh-key "$HOME/.config/tensornet/mesh.key" \
   --invitee '<node-id-B>' --ttl-hours 24
 
-# 4. Start private mesh nodes (mesh mode requires an existing --identity-key; public
+# 4. Start private mesh nodes (mesh mode requires an existing worker key via --identity-key
+#    or a pre-existing --state-dir worker.key; mesh never creates worker.key; public
 #    --revocation cannot be combined with --mesh-invite)
 cargo run -p tensornet-cli --release -- serve --addr 127.0.0.1:8080 --model "$MODEL" \
   --identity-key "$HOME/.config/tensornet/a.key" --p2p --p2p-offline --p2p-bind 127.0.0.1:0 \
@@ -230,10 +250,12 @@ cargo run -p tensornet-cli -- mesh revoke --mesh-key "$HOME/.config/tensornet/me
 
 `mesh invite` prints the invite token, invite id (nonce hex), mesh id, and expiry. Older
 invites remain valid until they expire or are explicitly revoked; rotate by revoking the old
-`--invite-id`. `serve --mesh-invite` requires the matching existing `--identity-key`, rejects
-wrong-mesh/expired/tampered tokens and revoked own membership/invite before binding or
-starting the engine, and uses a fresh delegated ephemeral client key for its gateway so the
-local coordinator can query its own worker over mesh ALPNs without iroh self-connect. Mesh
+`--invite-id`. `serve --mesh-invite` requires the matching existing worker key
+(`--identity-key` or a pre-existing `--state-dir` `worker.key`; mesh mode never creates one),
+rejects wrong-mesh/expired/tampered tokens and revoked own membership/invite before binding or
+starting the engine, and uses a fresh delegated client key for its gateway (persistent
+`client.key` when `--state-dir` is set, ephemeral otherwise) so the local coordinator can query
+its own worker over mesh ALPNs without iroh self-connect. Mesh
 nodes are not publicly discoverable; public clients cannot query them and mesh clients never
 fall back to public directory/inference.
 
@@ -372,9 +394,9 @@ cargo test -p tensornet-llama -- --ignored --nocapture
 cargo test -p tensornet-iroh --test real_llama -- --ignored --nocapture
 ```
 
-## What works in M6-A — and what is still deferred
+## What works in M6-B — and what is still deferred
 
-| Area | Status in M6-A | Where |
+| Area | Status in M6-B | Where |
 |---|---|---|
 | Canonical encoding + limits | **Real** — postcard, schema versioning, trailing bytes rejected; shared limits (64 messages, 256 KiB/content, 1 MiB total, model id `[A-Za-z0-9._-]{1,64}`); validating `RequestId` deserialization | `tensornet-core` |
 | Ed25519 identities + signed receipts | **Real** — domain-separated Ed25519 signatures | `tensornet-crypto` |
@@ -387,14 +409,15 @@ cargo test -p tensornet-iroh --test real_llama -- --ignored --nocapture
 | Abuse controls + server metrics | **Real (M4-E-1/E-2)** — `AbuseConfig` defaults validated before bind (connections 64/32/8; inference 8/4/2; directory 16/8/4; mesh-auth 16/8/4; rate buckets and abort budget table in `docs/architecture.md`); integer token buckets with atomic IP+key debit, bounded fail-closed tables (`max_tracked_rate_keys` 4096), idle-full/partial-remainder semantics, request-key prune exclusion and no-reinsert refunds; legacy pre-auth gate closes codes 3/4, mux pre-auth gate returns per-stream structured Overloaded errors without closing the pooled connection; concurrency-first gates preserving overload messages; abort budget reserve/refund with `InferenceAccounting` guard (exactly-once settlement, deterministic under abort/panic), typed writer/terminal outcomes and explicit send resets; `IrohNode::metrics()`/`ServerMetricsSnapshot` (26 fields incl. `streams_active`, `streams_accepted_total`, `connections_idle_closed_total`) with quiescent partition accounting; wire frames unchanged | `tensornet-iroh::abuse`, `metrics`, `limiter`, `server`, `pool` |
 | Connection pool + RPC routing | **Real (M4-E-2/M5-A)** — shard RPCs use the same pool keyed by `(node, ALPN_SHARD_MUX)` with no legacy fallback; `tensornet-iroh::pool`, `IrohClientConfig.pool`, `IrohClient::pool_stats()`; per-`(NodeId, mux ALPN)` entries with `connect_lock` single-flight, healthy reuse while leased or before idle timeout, actual-taken replacement counting, failed-connect/cancelled-connect empty-entry cleanup, LRU eviction of sole-Arc idle entries, pool-full fail-closed, `close_all` lock-ordered store/cleanup race safety, generation-safe lease drops/invalidate; client exchanges use reset/stop guard on timeout/cancel/protocol error; directory v2 → legacy v2 → v1 only on Connect, inference/stream and mesh analogous, timeout/pool-full/closed/post-connect errors never downgrade; open retry once only for reused leases | `tensornet-iroh::pool`, `client` |
 | Network benchmark `bench-net` | **Real (M4-E-2)** — `tensornet bench-net --peer <ticket>` with prompt/model/max-tokens/requests/concurrency/warmup/stream/offline/bind/json; verifies every response's request id, single receipt chain (`verify_chain` with model layers), signer == peer, manifest `verify_at(now)`, model/engine/input/output digests, `completion_tokens == signed accepted_tokens <= max_tokens`; retries only rate/in-flight `Overloaded` with 50→500 ms backoff inside 150 s per-request deadline and reports retry/overload counts; latency min/p50/p95/p99/max, throughput, signed-token tok/s, deltas, directory ms, pool stats; local loopback evidence below, WAN support without WAN claims | `tensornet-cli`, `tensornet-trust` |
-| Directory freshness + gossip | **Real (M4-D-1)** — `DirectoryCache` bounded 64 remote manifests + 64 remote revocations (plus pinned own manifest/revocation slot); v2 single request/response snapshot sync (offers merge revocations before manifests; response must contain responder's own valid manifest or own valid revocation; bounded 256 KiB frames via shared packing); client cache persists across queries, enforces anti-rollback + revocation filtering, tries v2 then falls back to v1 on connect failure; legacy v1 handler still serves cached non-revoked manifests; straggler grace 1.5 s + 6 s directory timeout preserved | `tensornet-net::directory`, `tensornet-iroh::directory`, `tensornet-iroh::server`, `tensornet-iroh::client` |
+| Directory freshness + gossip | **Real (M4-D-1/M6-B)** — `DirectoryCache` bounded 64 remote manifests + 64 remote revocations (plus pinned own manifest/revocation slot); v2 single request/response snapshot sync (offers merge revocations before manifests; response must contain responder's own valid manifest or own valid revocation; bounded 256 KiB frames via shared packing); client cache persists across queries and optionally across restarts via validated `directory.snapshot` (`from_state`/`load`/`attach_store`/`persist`, expired floor retention, claim guard, `PublishedUnsynced` committed, rollback on pre-rename errors, shared node/client handle in CLI public P2P); enforces anti-rollback + revocation filtering, tries v2 then falls back to v1 on connect failure; legacy v1 handler still serves cached non-revoked manifests; straggler grace 1.5 s + 6 s directory timeout preserved | `tensornet-net::directory`, `tensornet-iroh::directory`, `tensornet-iroh::server`, `tensornet-iroh::client` |
 | Wire contract | **Real (M4-A/C)** — framed v2 (length + version + postcard body) for Request/Response/Error/StreamChunk (schema unchanged; chunks used on `tensornet.infer.stream.v1`, each chunk round-tripped by `LocalNetwork`); remote-error sanitization; async `read_frame`/`write_frame`; directory protocol v1 separate and v2 additive | `tensornet-net::wire`, `tensornet-iroh::directory` |
 | Receipt-chain verification | **Real** — signatures, request binding, chunk order, layer contiguity, digest chain, layer coverage; verified across endpoints over QUIC | `tensornet-trust`, tests in `tensornet-iroh` |
 | Audit lottery | **Real selection function (single + chain)**; demo seed is derived from the request id, production needs a public beacon revealed after commitment | `tensornet-trust` |
 | Audit seed + signed local beacon | **Real (M6-A)** — `AuditSeed`/`AuditSeedSource`, `DemoAuditSeedSource`, signed local demo `LocalBeacon` (`tensornet.beacon.v1`, monotonic round, OS seed, Ed25519, `InvalidBeacon`, seed/beacon binding), `AuditSelector::selects`; single-operator self-attested only, no public beacon/VRF/freshness/anchor | `tensornet-trust` |
-| Audit records + deterministic replay | **Real (M6-A)** — `tensornet-audit` bounded `AuditRecord` (schema 1, universal envelope validation, stage coverage/cost/seed checks, canonical `audit_id`), `RingTrace` forward/rollback ops, `DeterministicReplay` exact mock whole + reference whole/ring replay (speculation/rollback, transcript digests, single stage loop, replay bounds/sequence cap before engine work), canonical reserved-profile checks, error/culprit classification; no audit wire RPC/persistence | `tensornet-audit` |
-| Coordinator audit gate + canary | **Real (M6-A)** — `audit_completion` (non-forced bps 0 skip, seed validate → Trust, selection, record validate, replay; `Verified`/`Unavailable`/`NotSelected`), attributed `Mismatch` slash only (single ledger lock, min(stage cost, stake), no settlement), streaming disconnect guard raced/rechecked before settlement, reserved-id canonical profile filtering across `models()`/resolution/candidates, contextual output-size guard, effective context record, `canary_probe` forced replay; selected unsupported settles `Unavailable` | `tensornet-node` |
-| Credits + stake ledger | **Real arithmetic** — atomic single and batch work settlement, one-time starter grant, locked stake, slashing burns credits, append-only journal; **in-memory only** | `tensornet-ledger` |
+| Audit records + deterministic replay + evidence store | **Real (M6-A/B)** — `tensornet-audit` bounded `AuditRecord` (schema 1, universal envelope validation, stage coverage/cost/seed checks, canonical `audit_id`), `RingTrace` forward/rollback ops, `DeterministicReplay` exact mock whole + reference whole/ring replay (speculation/rollback, transcript digests, single stage loop, replay bounds/sequence cap before engine work), canonical reserved-profile checks, error/culprit classification; **`AuditStore`** bounded deduped snapshot+WAL evidence with FIFO cap, threshold compaction, claim guard, query/export and explicit replay verification; no audit wire RPC/auditor pool | `tensornet-audit` |
+| Coordinator audit gate + canary | **Real (M6-A/B)** — `audit_completion` (non-forced bps 0 skip, seed validate → Trust, selection, record validate, **optional durable audit store append before replay**, replay; `Verified`/`Unavailable`/`NotSelected`), attributed `Mismatch` slash only (single ledger lock, min(stage cost, stake), no settlement), store failure `NodeError::AuditStore` without replay/slash/settlement, streaming disconnect guard raced/rechecked before settlement, reserved-id canonical profile filtering across `models()`/resolution/candidates, contextual output-size guard, effective context record, `canary_probe` forced replay; selected unsupported settles `Unavailable` | `tensornet-node` |
+| Local crash-safe store + restart safety | **Real (M6-B)** — `tensornet-store` 0700 dir/lock/claim guard, checksummed WAL (84-byte header, torn tail vs fail-closed corruption, checked sequence/caps), atomic snapshot rename commit point with caller generation/last-seq envelope, private file/TOCTOU checks, sorted UTF-8 listing (no entry-count cap); local ledger and bounded audit evidence store with compaction/generation rotation, validated directory/mesh snapshot persistence (expired floors, remote caps, tombstones, invite rotation), iroh state constructors/shared cache handles/own-manifest refresh skip, CLI `--state-dir`; local single-writer only (no replication/rate persistence; residuals in threat model) | `tensornet-store`, `tensornet-ledger`, `tensornet-audit`, `tensornet-net`, `tensornet-node`, `tensornet-gateway`, `tensornet-iroh`, `tensornet-cli` |
+| Credits + stake ledger | **Real (M2/M6-B)** — atomic single and batch work settlement, one-time starter grant, locked stake, slashing burns credits, append-only journal; optional local `Ledger::open(Arc<Store>)` snapshot+WAL with pre-apply persistence, one-record batch atomicity, automatic compaction thresholds with generation rotation and claim guard; `Ledger::new()` remains in-memory | `tensornet-ledger` |
 | Activation + transcript | **Real (M5-A)** — private-field validated finite `ActivationTensor` (F32Le/F16Le safe-Rust RNE, NaN/Inf/F16 overflow rejected, 4096×4096/1,048,576 element caps, validating Deserialize), shared `ShardForwardInput`/`Output` validation, incremental `ShardTranscript` framing (raw domain, then `u64_be(len)`, then postcard tensor) | `tensornet-core::activation`, `shard`, `tensornet-crypto::transcript` |
 | Reference shard engine + draft oracle | **Real (M5-A, deterministic toy)** — `ShardEngine` (`open/forward/rollback/close`, per-session KV, caps 256 sessions/300 s engine TTL, cancel atomicity), `DraftProposer`, `ReferenceShardEngine` exact fixed-order f32 math (no FMA/transcendentals; weights/embeddings/positional/proj derived via BLAKE3 domains), tokenizer/detokenizer/argmax, whole-vs-all-splits bit-exact, KV rollback, whole `Engine` + per-token stream, `ReferenceDraftProposer` greedy oracle; golden digest/token outputs | `tensornet-engine::shard` |
 | Fit-first placement | **Real (M5-A)** — whole-model best-fit first (unchanged); when none fits, reference-compatible contiguous layer ring with checked MiB formula, largest-usable greedy cover, deterministic `(usable desc, NodeId asc)`, exclusions, dedup, `InsufficientShardedMemory` fields; non-reference no-whole-fit keeps existing `InsufficientMemory` | `tensornet-sched` |
@@ -402,13 +425,13 @@ cargo test -p tensornet-iroh --test real_llama -- --ignored --nocapture
 | Ring coordinator | **Real (M5-A, reference model only)** — fit-first `PreparedPlacement` (whole vs ring), preflight prompt/sequence/context clamp, Open/Prompt/Tokens/Finalize chains with producer-stage attribution, speculative K+1 (`with_speculation`, oracle/wrong/mixed/invalid draft handling, rollback K-j), token0-first streaming, cancellation race per RPC/draft, 150 s RPC/draft and 2 s cleanup timeouts, hot-spare replan excluding failed/close-failed nodes, partial-finalize close/reopen, strict chain/signer/range/model/engine/digest/token verification, per-stage batch settlement, chain audit, RAII drop Close cleanup | `tensornet-node::ring`, `lib` |
 | Ledger + audit chain | **Real (M5-A)** — `settle_work_batch` atomic multi-worker settlement (empty no-op, zero/self errors, first-seen duplicate aggregation, checked total/earned overflow, one Spend(total)+Earns journal); `AuditSelector::is_selected_chain` domain `tensornet.audit-chain.v1` with same threshold math; demo seed not a beacon | `tensornet-ledger`, `tensornet-trust` |
 | Public shard transport | **Real (M5-A)** — `ALPN_SHARD_MUX` public-only (4 public mux + 4 legacy = 8 public ALPNs; mesh 6 unchanged), pooled `IrohClient::shard` no legacy fallback, server shares inference admission/rate/abort-budget/request-timeout/RPC accounting/metrics, guarded replies, reader frame cap 5 MiB + churn/reset isolation, mesh unavailable/denied | `tensornet-net::shard`, `tensornet-iroh` |
-| Coordinator checks | **Real (M4-D-1/M6-A)** — consumes `Directory::directory_view`, verifies revocations and manifests at current time, excludes validly revoked nodes and non-canonical reserved-profile entries before unique-model/conflict/placement/preauthorization, validates all-model context hints, then verifies receipt signer/chain/digests/token counts; selected completions/canary run replay before settlement (attributed `Mismatch` slash/no settlement, `Unavailable` settles, non-Mismatch errors reject without slash), streaming disconnect guard is raced/rechecked through audit, output size bounded; works over loopback or QUIC. Streaming adds `prepare_chat` preflight (no worker RPC), zero-delta-only fallback, no cross-node mixing, verification/settlement only at completion, cancellation suppresses settlement | `tensornet-node` |
+| Coordinator checks | **Real (M4-D-1/M6-A/B)** — consumes `Directory::directory_view`, verifies revocations and manifests at current time, excludes validly revoked nodes and non-canonical reserved-profile entries before unique-model/conflict/placement/preauthorization, validates all-model context hints, then verifies receipt signer/chain/digests/token counts; selected completions/canary run replay before settlement (attributed `Mismatch` slash/no settlement, `Unavailable` settles, non-Mismatch errors reject without slash), streaming disconnect guard is raced/rechecked through audit, output size bounded; works over loopback or QUIC. Streaming adds `prepare_chat` preflight (no worker RPC), zero-delta-only fallback, no cross-node mixing, verification/settlement only at completion, cancellation suppresses settlement | `tensornet-node` |
 | Engine | **Real llama.cpp worker (M3) + streaming (M4-C)** + deterministic mock — process-isolated `llama-server`, GGUF manifest pinned to BLAKE3, greedy decoding, crash restart, watchdog; `generate_stream` bounded deltas, llama.cpp SSE with `include_usage`, incremental chunked HTTP reader, hostile-stream caps, retry-once only before first delta, cancellation drops the HTTP stream | `tensornet-llama`, `tensornet-engine` |
-| Gateway | **Real (M4-C/E-2/M5-A/M6-A)** — OpenAI-compatible JSON + incremental SSE; multi-stage outcomes add `x_tensornet.ring` (stage order, ranges, cost, signer, accepted tokens; omitted for single-node JSON); `x_tensornet.audit_replay` (`not_selected`/`verified`/`unavailable`) always alongside `audit_selected` in JSON and SSE finish (no audit record/id exposed); `verified: true` remains receipt binding only; `NodeError::Audit` → 502 `verification_failed`; content deltas as produced, final finish chunk with usage + verified metadata after verification/settlement, then `[DONE]`; mid-stream failure emits one error event with no finish/`[DONE]`; preflight HTTP errors preserved, OpenAI-shaped errors; accepts `stream_options.include_usage` true/false (usage always emitted) and `n` absent/1; `n != 1` rejected with HTTP 400 `invalid_request_error` exact message | `tensornet-gateway` |
-| CLI | **Real (M4-D-2/E-1/E-2/M6-A)** — `demo`, `serve`, `bench`, `bench-net`, `id`, `revoke`, `mesh init\|invite\|revoke`, `--model`, `--identity-key`, `--p2p`, `--p2p-offline`, `--p2p-bind`, `--peer`, `--revocation`, `--mesh-invite`, `--mesh-revocation`, `--json`, graceful Ctrl-C, miette errors; demo JSON adds `audit_replay` + `audit_id` (64-hex or null), receipt line uses audit status helper, `NodeError::Audit` help; mesh serve requires an existing identity key, validates tokens/own revocation before bind/engine, delegates an ephemeral client endpoint against the shared mesh cache; P2P/mesh `serve` enables M4-E-1/E-2 abuse-control/mux defaults with no new flags; `serve` gateway streams incrementally (local or P2P/mesh) | `tensornet-cli` |
+| Gateway | **Real (M4-C/E-2/M5-A/M6-A/M6-B)** — OpenAI-compatible JSON + incremental SSE; multi-stage outcomes add `x_tensornet.ring` (stage order, ranges, cost, signer, accepted tokens; omitted for single-node JSON); `x_tensornet.audit_replay` (`not_selected`/`verified`/`unavailable`) always alongside `audit_selected` in JSON and SSE finish (no audit record/id exposed); `verified: true` remains receipt binding only; `NodeError::Audit` → 502 `verification_failed`; content deltas as produced, final finish chunk with usage + verified metadata after verification/settlement, then `[DONE]`; mid-stream failure emits one error event with no finish/`[DONE]`; `NodeError::Ledger` persistence/corrupt sanitized to 500 `ledger_error`, `NodeError::AuditStore` to 500 `audit_store_error` (no local paths); preflight HTTP errors preserved, OpenAI-shaped errors; accepts `stream_options.include_usage` true/false (usage always emitted) and `n` absent/1; `n != 1` rejected with HTTP 400 `invalid_request_error` exact message | `tensornet-gateway` |
+| CLI | **Real (M4-D-2/E-1/E-2/M6-A/B)** — `demo`, `serve`, `bench`, `bench-net`, `id`, `revoke`, `mesh init\|invite\|revoke`, `--model`, `--identity-key`, `--state-dir`, `--p2p`, `--p2p-offline`, `--p2p-bind`, `--peer`, `--revocation`, `--mesh-invite`, `--mesh-revocation`, `--json`, graceful Ctrl-C, miette errors; `--state-dir` adds persistent worker/client keys, ledger, audit store and P2P directory/mesh caches (shared node cache handles, client NodeKey endpoint secret) with locked/insecure/corrupt/claimed-state help; demo JSON adds `audit_replay` + `audit_id` (64-hex or null), receipt line uses audit status helper, `NodeError::Audit`/`AuditStore`/`Ledger` help; mesh serve requires an existing identity key, validates tokens/own revocation before bind/engine, delegates a client endpoint against the shared mesh cache; P2P/mesh `serve` enables M4-E-1/E-2 abuse-control/mux defaults with no new flags; `serve` gateway streams incrementally (local or P2P/mesh) | `tensornet-cli` |
 | Transport | **Real iroh/QUIC (M4-B/C/D-1/D-2/E-1/E-2/M5-A) + mock loopback** — legacy non-streaming/stream/directory-v1/v2/mesh ALPNs plus seven multiplex ALPNs (public shard public-only); pooled multiplexed client with timeouts covering queueing/open/retry/exchange; Connect-only unpooled legacy fallback; abuse controls, metrics, stream-scoped cancellation/reset and prompt cancellation on all ALPNs; localhost QUIC tests with relays/DNS disabled; online mode uses n0 relays/Pkarr; `bench-net` local loopback evidence only (no WAN claim) | `tensornet-iroh`, `tensornet-net` |
 
-Not in M6-A / still deferred: WAN/scale benchmark claims (the tool supports WAN; only local
+Not in M6-B / still deferred: WAN/scale benchmark claims (the tool supports WAN; only local
 loopback numbers are claimed); `n>1` multi-choice streaming (rejected explicitly); a
 background client pool reaper (idle replacement is lazy on acquire plus server idle close 30 s
 and explicit `close_all`), pooling for legacy peers (unpooled fallback only), and capability
@@ -420,15 +443,28 @@ handshake floods rely on iroh/noq bounds); per-IP limits on relay-only connectio
 unobservable; per-key buckets still apply) and IPv6 `/64`/NAT-shared IP buckets; distributed
 Sybil sources can still fill bounded rate tables or spread load beyond per-IP/per-key caps
 (tables fail closed; M6 Sybil resistance); gateway HTTP rate limits; persisted
-directory/mesh/revocation/rate state and floors (M6); multi-mesh membership per process (one
-mesh per node/client; research note in `docs/roadmap.md`); standalone embedders binding
-separate node/client caches without `bind_mesh_with_cache`/`MeshCacheHandle` (each enforces
-only observations it has received); mesh inference admission does not check manifest expiry
-and an in-flight stream is not aborted mid-stream on expiry/revocation (next request fails
-closed); a compromised invitee key can still mint delegate endpoints (per-invitee
-rate/abort/concurrency plus per-IP/global caps bound it); public revocation authority/device-
-bound keystore for stolen public keys (M6); GGUF artifact download/provenance;
-native llama.cpp shard adapter, mesh-mode sharding, generic non-reference tokenizer contract, cross-token overlap, KV checkpoint migration (M5-B); llama.cpp/quantized replay tolerance, public randomness beacon/VRF, audit wire RPC/persistence, auditor pool/bonds/two-auditor rule and third-party slashing (M6); TEE/crypto privacy tiers, economics, global starter pool and OS syscall sandbox (M6); M5-A ring evidence/limitations and M6-A audit residuals (single-operator self-attested local beacon, coordinator-local trace/slashing, `Unavailable` settles without compute verification, untrusted record decoding needs caller size caps) are documented in `docs/roadmap.md` and `docs/threat-model.md`; custom relay deployment and multi-operator bootstrap governance. Mesh invites are identity-bound reusable capabilities,
+rate/abort/connection/metrics state (M6; directory/mesh/revocation/ledger/audit state is now
+persisted locally under `--state-dir`); replicated ledger/global economy and global starter
+pool; multi-mesh membership per process (one mesh per node/client; research note in
+`docs/roadmap.md`); standalone embedders binding separate node/client caches without
+`bind_mesh_with_cache`/shared `MeshCacheHandle`/`DirectoryCacheHandle` (each enforces only
+observations it has received; snapshot claims fail closed within one store); mesh inference
+admission does not check manifest expiry and an in-flight stream is not aborted mid-stream on
+expiry/revocation (next request fails closed); a compromised invitee key can still mint delegate
+endpoints (per-invitee rate/abort/concurrency plus per-IP/global caps bound it); public
+revocation authority/device-bound keystore for stolen public keys (M6); GGUF artifact
+download/provenance; native llama.cpp shard adapter, mesh-mode sharding, generic non-reference
+tokenizer contract, cross-token overlap, KV checkpoint migration (M5-B); llama.cpp/quantized
+replay tolerance, public randomness beacon/VRF, audit wire RPC, auditor pool/bonds/two-auditor
+rule and third-party slashing (M6); TEE/crypto privacy tiers, economics and OS syscall sandbox
+(M6); M5-A ring evidence/limitations and M6-A/M6-B audit/persistence residuals (single-operator
+self-attested local beacon, coordinator-local trace/slashing, `Unavailable` settles without
+compute verification, untrusted record decoding needs caller size caps, local single-writer
+non-replicated state, no disk-loss/whole-directory rollback/same-user protection, deleting
+`client.key`/state dir resets starter, audit load envelope/ID validation only, remote-offer
+snapshot write amplification, backward-clock fail-closed, invite-rotation cap failure) are
+documented in `docs/roadmap.md` and `docs/threat-model.md`; custom relay deployment and
+multi-operator bootstrap governance. Mesh invites are identity-bound reusable capabilities,
 not global one-time-use tokens; issuing a new invite does not cancel the old nonce until expiry
 or explicit revocation; the authority key is a single trust root (no rotation/threshold/
 transparency); valid authority revocations beyond the 64 stored + 64 tombstone remote subject
@@ -488,10 +524,10 @@ depends downward. `unsafe_code = "forbid"` is set workspace-wide for TensorNet c
 
 Detailed documents:
 
-- [docs/architecture.md](docs/architecture.md) — crate graph, M4-A..M4-E-2 foundations, M5-A ring, M6-A audit seed/beacon/records/replay/coordinator gate/canary/gateway status, request lifecycle, llama.cpp supervision, limits
-- [docs/protocol.md](docs/protocol.md) — wire v2 + directory v1/v2 + mesh frames, M5-A activation/transcript/shard wire/ring/receipts/batch settlement/chain audit/gateway ring metadata, M6-A audit records/seed/beacon/replay gate/canary/audit_replay metadata, legacy/mux ALPNs, pool/fallback/timeouts, peer/revocation/mesh tokens, manifests, revocations, invites, delegations, mesh cache, identity, receipt schema, HTTP/SSE
-- [docs/threat-model.md](docs/threat-model.md) — assets, M4-A..M6-A mitigations with regression tests, explicit M5-B/M6 gaps and milestones
-- [docs/roadmap.md](docs/roadmap.md) — M0–M5-A + M6-A delivered, M5-B/M6 plan and multi-mesh research note
+- [docs/architecture.md](docs/architecture.md) — crate graph, M4-A..M4-E-2 foundations, M5-A ring, M6-A audit seed/beacon/records/replay/coordinator gate/canary/gateway status, **M6-B `tensornet-store`/durable ledger/audit store/directory+mesh snapshot persistence/iroh handles/CLI state dir**, request lifecycle, llama.cpp supervision, limits
+- [docs/protocol.md](docs/protocol.md) — wire v2 + directory v1/v2 + mesh frames, M5-A activation/transcript/shard wire/ring/receipts/batch settlement/chain audit/gateway ring metadata, M6-A audit records/seed/beacon/replay gate/canary/audit_replay metadata, **M6-B local store/WAL/snapshot formats, ledger/audit/directory/mesh state files and claim generation rules (no wire change)**, legacy/mux ALPNs, pool/fallback/timeouts, peer/revocation/mesh tokens, manifests, revocations, invites, delegations, mesh cache, identity, receipt schema, HTTP/SSE
+- [docs/threat-model.md](docs/threat-model.md) — assets, M4-A..M6-B mitigations with regression tests, explicit M5-B/M6 gaps and milestones
+- [docs/roadmap.md](docs/roadmap.md) — M0–M5-A + M6-A/M6-B delivered, M5-B/M6 plan and multi-mesh research note
 
 ## Quality gates
 
