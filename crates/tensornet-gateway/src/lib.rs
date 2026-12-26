@@ -46,6 +46,15 @@ pub const GATEWAY_MAX_TOKENS: u32 = 256;
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 
 #[derive(Debug, Deserialize)]
+struct StreamOptions {
+    /// Accepted for OpenAI compatibility (validated as a boolean); the
+    /// verified finish chunk always emits usage regardless of this value.
+    #[allow(dead_code)]
+    #[serde(default)]
+    include_usage: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ChatCompletionRequest {
     model: String,
     messages: Vec<ChatMessage>,
@@ -53,6 +62,13 @@ struct ChatCompletionRequest {
     stream: bool,
     #[serde(default)]
     max_tokens: Option<u32>,
+    /// Accepted for OpenAI compatibility; the verified finish chunk always
+    /// includes `usage` and `x_tensornet` regardless of `include_usage`.
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+    /// Only `n = 1` (or absent) is supported; multi-choice `n > 1` is rejected.
+    #[serde(default)]
+    n: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -228,6 +244,17 @@ async fn chat_completions_inner(
     validate_messages(&request.messages)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     validate_model_id(&request.model).map_err(|error| ApiError::bad_request(error.to_string()))?;
+    if let Some(n) = request.n
+        && n != 1
+    {
+        return Err(ApiError::bad_request(format!(
+            "n must be 1 (multi-choice n>1 is not supported), got {n}"
+        )));
+    }
+    // Validate the optional stream_options object shape (include_usage boolean
+    // is accepted as either value or absent; usage is always emitted in the
+    // verified finish chunk).
+    let _ = &request.stream_options;
     let max_tokens = request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
     if max_tokens == 0 || max_tokens > GATEWAY_MAX_TOKENS {
         return Err(ApiError::bad_request(format!(
@@ -1258,5 +1285,128 @@ mod tests {
                 .earned,
             0
         );
+    }
+    #[tokio::test]
+    async fn streaming_stream_options_variants_keep_verified_usage_finish() {
+        let app = test_app(100_000, 0).await;
+        for options in [
+            json!({"include_usage": true}),
+            json!({"include_usage": false}),
+            json!({}),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(chat_request(json!({
+                    "model": "mock-tiny",
+                    "messages": [{"role": "user", "content": "hello tensornet"}],
+                    "max_tokens": 6,
+                    "stream": true,
+                    "stream_options": options,
+                    "n": 1
+                })))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let (events, raw, saw_done) = collect_sse(response).await;
+            assert!(saw_done);
+            assert_eq!(raw.last().map(String::as_str), Some("[DONE]"));
+            let finish_index = raw
+                .iter()
+                .position(|data| data.contains("\"finish_reason\":\"stop\""))
+                .expect("finish chunk");
+            assert_eq!(finish_index + 2, raw.len());
+            let finish = &events[finish_index];
+            assert_eq!(finish["usage"]["completion_tokens"], 6);
+            assert_eq!(finish["usage"]["prompt_tokens"], 2);
+            assert_eq!(finish["usage"]["total_tokens"], 8);
+            assert_eq!(finish["x_tensornet"]["verified"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn n_one_is_accepted_and_unsupported_n_is_rejected() {
+        let app = test_app(100_000, 0).await;
+        for stream in [false, true] {
+            let response = app
+                .clone()
+                .oneshot(chat_request(json!({
+                    "model": "mock-tiny",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 4,
+                    "stream": stream,
+                    "n": 1
+                })))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+            if stream {
+                let (events, raw, saw_done) = collect_sse(response).await;
+                assert!(saw_done);
+                assert!(!raw.is_empty());
+                assert_eq!(events[0]["object"], "chat.completion.chunk");
+            } else {
+                let value = collect_json(response).await;
+                assert_eq!(value["object"], "chat.completion");
+            }
+        }
+        for n in [0i64, 2, 5, 4_294_967_296] {
+            for stream in [false, true] {
+                let response = app
+                    .clone()
+                    .oneshot(chat_request(json!({
+                        "model": "mock-tiny",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 4,
+                        "stream": stream,
+                        "n": n
+                    })))
+                    .await
+                    .expect("response");
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let value = collect_json(response).await;
+                assert_eq!(value["error"]["type"], "invalid_request_error");
+                assert_eq!(
+                    value["error"]["message"],
+                    format!("n must be 1 (multi-choice n>1 is not supported), got {n}")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_stream_options_and_n_types_are_rejected() {
+        let app = test_app(100_000, 0).await;
+        let bodies = [
+            json!({
+                "model": "mock-tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream_options": 5
+            }),
+            json!({
+                "model": "mock-tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream_options": {"include_usage": "yes"}
+            }),
+            json!({
+                "model": "mock-tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": "1"
+            }),
+            json!({
+                "model": "mock-tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": -1
+            }),
+        ];
+        for body in bodies {
+            let response = app
+                .clone()
+                .oneshot(chat_request(body))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let value = collect_json(response).await;
+            assert_eq!(value["error"]["type"], "invalid_request_error");
+        }
     }
 }
