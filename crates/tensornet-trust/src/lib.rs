@@ -9,6 +9,13 @@
 use tensornet_core::{RECEIPT_SCHEMA_V1, RequestId, codec};
 use tensornet_crypto::{SignedReceipt, digest_domain, verify_receipt};
 
+mod beacon;
+
+pub use beacon::{
+    AuditSeed, AuditSeedSource, BEACON_DOMAIN, BEACON_SCHEMA_V1, BeaconEntry, DemoAuditSeedSource,
+    LocalBeacon, SignedBeaconEntry,
+};
+
 /// Domain separator for the audit lottery hash.
 pub const AUDIT_DOMAIN: &[u8] = b"tensornet.audit.v1";
 /// Domain separator for multi-receipt chain audit selection.
@@ -45,6 +52,8 @@ pub enum TrustError {
     InvalidAuditRate(u16),
     #[error("audit selector encoding failed: {0}")]
     Encode(String),
+    #[error("invalid beacon: {0}")]
+    InvalidBeacon(String),
 }
 
 /// Verifies a receipt chain for one request.
@@ -229,6 +238,21 @@ impl AuditSelector {
         let value = u64::from_be_bytes(first);
         let threshold = u128::from(self.rate_bps) * (1u128 << 64) / u128::from(MAX_AUDIT_RATE_BPS);
         Ok(u128::from(value) < threshold)
+    }
+
+    /// Selects a single receipt or a multi-receipt chain using the same domain
+    /// rules as [`Self::is_selected`] and [`Self::is_selected_chain`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrustError::EmptyChain`] for an empty slice before rate
+    /// shortcuts apply, or a selector encoding error.
+    pub fn selects(&self, seed: &[u8; 32], receipts: &[SignedReceipt]) -> Result<bool, TrustError> {
+        match receipts {
+            [] => Err(TrustError::EmptyChain),
+            [receipt] => self.is_selected(seed, receipt),
+            _ => self.is_selected_chain(seed, receipts),
+        }
     }
 }
 
@@ -581,5 +605,68 @@ mod tests {
         assert!(tamper_flip, "some rate must distinguish tampered chain");
         assert!(order_flip, "some rate must distinguish swapped chain order");
         assert!(domain_flip, "chain and single domains must separate");
+    }
+
+    #[test]
+    fn selects_matches_single_chain_and_rejects_empty() {
+        let identity_a = Identity::from_seed([21u8; 32]);
+        let identity_b = Identity::from_seed([22u8; 32]);
+        let seed = audit_seed_for(&request_id());
+        let single = vec![receipt(&identity_b, 0, 0, 12, [0u8; 32], [9u8; 32])];
+        let chain = vec![
+            receipt(&identity_a, 0, 0, 6, [0u8; 32], [7u8; 32]),
+            receipt(&identity_b, 1, 6, 12, [7u8; 32], [9u8; 32]),
+        ];
+        for rate in [0u16, 1_000, MAX_AUDIT_RATE_BPS] {
+            let selector = AuditSelector::new(rate).expect("selector");
+            assert_eq!(
+                selector.selects(&seed, &single).expect("single"),
+                selector.is_selected(&seed, &single[0]).expect("single")
+            );
+            assert_eq!(
+                selector.selects(&seed, &chain).expect("chain"),
+                selector.is_selected_chain(&seed, &chain).expect("chain")
+            );
+            assert!(matches!(
+                selector.selects(&seed, &[]),
+                Err(TrustError::EmptyChain)
+            ));
+        }
+
+        // Discriminating fixed seed: single-receipt selection selects the
+        // single fixture under the single domain but not the chain domain,
+        // while the two-receipt chain is selected under the chain domain only.
+        let domain_seed = [2u8; 32];
+        let selector = AuditSelector::new(1_000).expect("selector");
+        assert!(
+            selector
+                .is_selected(&domain_seed, &single[0])
+                .expect("single domain")
+        );
+        assert!(
+            !selector
+                .is_selected_chain(&domain_seed, &single)
+                .expect("wrong domain for single")
+        );
+        assert!(
+            selector
+                .is_selected_chain(&domain_seed, &chain)
+                .expect("chain domain")
+        );
+        assert!(
+            !selector
+                .is_selected(&domain_seed, &chain[0])
+                .expect("wrong domain for chain")
+        );
+        assert!(
+            selector
+                .selects(&domain_seed, &single)
+                .expect("selects single")
+        );
+        assert!(
+            selector
+                .selects(&domain_seed, &chain)
+                .expect("selects chain")
+        );
     }
 }
