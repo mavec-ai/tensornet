@@ -212,6 +212,80 @@ impl Ledger {
         Ok(())
     }
 
+    /// Atomically pays multiple workers for verified work from `payer`.
+    ///
+    /// Payments are validated in order (zero amount, self-settlement,
+    /// duplicate aggregation, total), duplicate workers are aggregated in
+    /// first-seen order, and the batch is applied only after all checks
+    /// succeed. An empty slice is a no-op. On success one `Spend` entry for
+    /// the total is journaled, followed by one `Earn` per unique worker in
+    /// first-seen order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerError::ZeroAmount`], [`LedgerError::SelfSettlement`],
+    /// [`LedgerError::Overflow`], or [`LedgerError::InsufficientCredits`]
+    /// without mutating accounts or the journal.
+    pub fn settle_work_batch(
+        &mut self,
+        payer: NodeId,
+        payments: &[(NodeId, u64)],
+    ) -> Result<(), LedgerError> {
+        if payments.is_empty() {
+            return Ok(());
+        }
+        let mut aggregated: Vec<(NodeId, u64)> = Vec::new();
+        let mut total = 0u64;
+        for &(worker, amount) in payments {
+            check_amount(amount)?;
+            if payer == worker {
+                return Err(LedgerError::SelfSettlement);
+            }
+            if let Some((_, sum)) = aggregated.iter_mut().find(|(node, _)| *node == worker) {
+                *sum = sum.checked_add(amount).ok_or(LedgerError::Overflow)?;
+            } else {
+                aggregated.push((worker, amount));
+            }
+            total = total.checked_add(amount).ok_or(LedgerError::Overflow)?;
+        }
+        let payer_account = self.account(payer);
+        let available = payer_account.available();
+        if available < total {
+            return Err(LedgerError::InsufficientCredits {
+                available,
+                needed: total,
+            });
+        }
+        let new_spent = payer_account
+            .spent
+            .checked_add(total)
+            .ok_or(LedgerError::Overflow)?;
+        let mut new_earned: Vec<(NodeId, u64)> = Vec::with_capacity(aggregated.len());
+        for &(worker, amount) in &aggregated {
+            let earned = self
+                .account(worker)
+                .earned
+                .checked_add(amount)
+                .ok_or(LedgerError::Overflow)?;
+            new_earned.push((worker, earned));
+        }
+        self.entry(payer).spent = new_spent;
+        for (worker, earned) in new_earned {
+            self.entry(worker).earned = earned;
+        }
+        self.journal.push(JournalEntry::Spend {
+            node: payer,
+            amount: total,
+        });
+        for (worker, amount) in aggregated {
+            self.journal.push(JournalEntry::Earn {
+                node: worker,
+                amount,
+            });
+        }
+        Ok(())
+    }
+
     /// Locks `amount` of `node`'s available credits as stake.
     ///
     /// # Errors
@@ -433,5 +507,159 @@ mod tests {
         assert_eq!(ledger.account(payer).spent, 0);
         assert_eq!(ledger.account(worker).earned, u64::MAX);
         assert_eq!(ledger.journal().len(), journal_len);
+    }
+
+    #[test]
+    fn settle_work_batch_aggregates_duplicates_and_journals_exact() {
+        let mut ledger = Ledger::new();
+        let payer = node(1);
+        let w1 = node(2);
+        let w2 = node(3);
+        ledger.grant_starter(payer, 1_000).expect("grant");
+        ledger
+            .settle_work_batch(payer, &[(w1, 100), (w2, 50), (w1, 25)])
+            .expect("batch");
+        assert_eq!(ledger.account(payer).spent, 175);
+        assert_eq!(ledger.account(payer).available(), 825);
+        assert_eq!(ledger.account(w1).earned, 125);
+        assert_eq!(ledger.account(w2).earned, 50);
+        assert_eq!(
+            ledger.journal(),
+            &[
+                JournalEntry::StarterGrant {
+                    node: payer,
+                    amount: 1_000
+                },
+                JournalEntry::Spend {
+                    node: payer,
+                    amount: 175
+                },
+                JournalEntry::Earn {
+                    node: w1,
+                    amount: 125
+                },
+                JournalEntry::Earn {
+                    node: w2,
+                    amount: 50
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn settle_work_batch_empty_is_noop() {
+        let mut ledger = Ledger::new();
+        let payer = node(1);
+        ledger.grant_starter(payer, 100).expect("grant");
+        let before = ledger.journal().to_vec();
+        let before_payer = ledger.account(payer);
+        ledger.settle_work_batch(payer, &[]).expect("empty");
+        assert_eq!(ledger.account(payer), before_payer);
+        assert_eq!(ledger.account(payer).spent, 0);
+        assert_eq!(ledger.journal(), before.as_slice());
+    }
+
+    #[test]
+    fn settle_work_batch_zero_and_self_rejected_atomically() {
+        let mut ledger = Ledger::new();
+        let payer = node(1);
+        let w1 = node(2);
+        let w2 = node(3);
+        ledger.grant_starter(payer, 100).expect("grant");
+        let before_journal = ledger.journal().to_vec();
+        let before_payer = ledger.account(payer);
+        assert_eq!(
+            ledger.settle_work_batch(payer, &[(w1, 10), (w2, 0)]),
+            Err(LedgerError::ZeroAmount)
+        );
+        assert_eq!(
+            ledger.settle_work_batch(payer, &[(w1, 10), (payer, 5)]),
+            Err(LedgerError::SelfSettlement)
+        );
+        assert_eq!(ledger.account(payer), before_payer);
+        assert_eq!(ledger.account(w1).earned, 0);
+        assert_eq!(ledger.account(w2).earned, 0);
+        assert_eq!(ledger.journal(), before_journal.as_slice());
+    }
+
+    #[test]
+    fn settle_work_batch_insufficient_atomic() {
+        let mut ledger = Ledger::new();
+        let payer = node(1);
+        let w1 = node(2);
+        let w2 = node(3);
+        ledger.grant_starter(payer, 100).expect("grant");
+        let before = ledger.journal().to_vec();
+        assert_eq!(
+            ledger.settle_work_batch(payer, &[(w1, 60), (w2, 50), (w1, 1)]),
+            Err(LedgerError::InsufficientCredits {
+                available: 100,
+                needed: 111
+            })
+        );
+        assert_eq!(ledger.account(payer).spent, 0);
+        assert_eq!(ledger.account(w1).earned, 0);
+        assert_eq!(ledger.account(w2).earned, 0);
+        assert_eq!(ledger.journal(), before.as_slice());
+    }
+
+    #[test]
+    fn settle_work_batch_overflow_aggregate_total_and_earn_atomic() {
+        let mut ledger = Ledger::new();
+        let payer = node(1);
+        let w1 = node(2);
+        let w2 = node(3);
+        ledger.grant_starter(payer, 1_000).expect("grant");
+        ledger.earn(w2, u64::MAX).expect("near max");
+        let before = ledger.journal().to_vec();
+        // Pre-existing earn overflow for w2 leaves w1 and payer untouched.
+        assert_eq!(
+            ledger.settle_work_batch(payer, &[(w1, 10), (w2, 5)]),
+            Err(LedgerError::Overflow)
+        );
+        assert_eq!(ledger.account(w1).earned, 0);
+        assert_eq!(ledger.account(w2).earned, u64::MAX);
+        assert_eq!(ledger.account(payer).spent, 0);
+        assert_eq!(ledger.journal(), before.as_slice());
+
+        // Duplicate-worker aggregate overflow on a fresh worker: the pair sum
+        // itself overflows u64 before any earned balance is considered.
+        let mut dup = Ledger::new();
+        let payer_d = node(10);
+        let worker_d = node(11);
+        dup.grant_starter(payer_d, 1_000).expect("grant");
+        let dup_before = dup.journal().to_vec();
+        assert_eq!(
+            dup.settle_work_batch(payer_d, &[(worker_d, u64::MAX), (worker_d, 1)]),
+            Err(LedgerError::Overflow)
+        );
+        assert_eq!(dup.account(worker_d).earned, 0);
+        assert_eq!(dup.account(payer_d).spent, 0);
+        assert_eq!(dup.journal(), dup_before.as_slice());
+
+        // Zero/self errors take precedence over later insufficient credits.
+        let mut precedence = Ledger::new();
+        let zero_self = node(99);
+        let zero_before_self = precedence.settle_work_batch(zero_self, &[(zero_self, 0)]);
+        assert_eq!(zero_before_self, Err(LedgerError::ZeroAmount));
+        let zero_before_insufficient =
+            precedence.settle_work_batch(node(1), &[(node(2), 1), (node(3), 0)]);
+        assert_eq!(zero_before_insufficient, Err(LedgerError::ZeroAmount));
+        let self_before_insufficient =
+            precedence.settle_work_batch(node(1), &[(node(2), 1), (node(1), 1)]);
+        assert_eq!(self_before_insufficient, Err(LedgerError::SelfSettlement));
+        assert!(precedence.journal().is_empty());
+
+        // Total overflow across distinct workers is checked before credits.
+        let mut total = Ledger::new();
+        let payer_t = node(20);
+        assert_eq!(
+            total.settle_work_batch(payer_t, &[(w1, u64::MAX), (w2, 1)]),
+            Err(LedgerError::Overflow)
+        );
+        assert_eq!(total.account(payer_t).spent, 0);
+        assert_eq!(total.account(w1).earned, 0);
+        assert_eq!(total.account(w2).earned, 0);
+        assert!(total.journal().is_empty());
     }
 }
