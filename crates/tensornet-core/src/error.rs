@@ -15,4 +15,6 @@ pub enum CoreError {
     InvalidMessages(String),
     #[error("invalid model id: {0}")]
     InvalidModelId(String),
+    #[error("invalid activation tensor: {0}")]
+    InvalidActivation(String),
 }

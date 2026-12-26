@@ -7,6 +7,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use tensornet_core::{ChatMessage, Digest, NodeId, ReceiptBody, codec};
 
+mod transcript;
+
+pub use transcript::ShardTranscript;
+
 /// Domain separator for receipt signatures.
 pub const RECEIPT_SIGNING_DOMAIN: &[u8] = b"tensornet.receipt.v1";
 /// Domain separator for every BLAKE3 digest we produce.

@@ -5,14 +5,21 @@
 //! Everything signed by the protocol is encoded with [`codec`] (postcard,
 //! schema-versioned) so signatures and digests are deterministic.
 
+pub mod activation;
 pub mod codec;
 pub mod error;
 pub mod ids;
 pub mod model;
 pub mod protocol;
 pub mod receipt;
+pub mod shard;
 pub mod tier;
 
+pub use activation::{
+    ActivationEncoding, ActivationTensor, F16_MAX_FINITE, MAX_ACTIVATION_BYTES,
+    MAX_ACTIVATION_COLS, MAX_ACTIVATION_ELEMENTS, MAX_ACTIVATION_ROWS, f16_bits_to_f32,
+    f32_to_f16_bits,
+};
 pub use error::CoreError;
 pub use ids::{Digest, NodeId, RequestId};
 pub use model::{DeviceKind, DeviceProfile, ModelProfile};
@@ -21,6 +28,9 @@ pub use protocol::{
     MAX_TOTAL_CONTENT_BYTES, validate_messages, validate_model_id,
 };
 pub use receipt::{RECEIPT_SCHEMA_V1, ReceiptBody};
+pub use shard::{
+    MAX_SHARD_FORWARD_TOKENS, MAX_SHARD_ROLLBACK_TOKENS, ShardForwardInput, ShardForwardOutput,
+};
 pub use tier::Tier;
 
 #[cfg(test)]
