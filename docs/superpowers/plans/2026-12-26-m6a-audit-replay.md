@@ -171,9 +171,9 @@
 
 ### Task 7: Push, CI green, CI record
 
-- [ ] **Step 1:** Push `main` to `origin` (`git push origin main`). Monitor `gh run list --branch main --limit 3 --json databaseId,headSha,status,conclusion,displayTitle`; watch latest run with `gh run watch <id> --exit-status --interval 10`; if failure fix/tests/re-review/new commit and repeat.
-- [ ] **Step 2:** Update spec/plan/roadmap with final test counts, env evidence, CLI demo evidence, feature commit list, CI run id/duration/status and push follow-up commit `docs: record M6-A CI verification`; ensure its CI run is green (or record if docs-only same result after verifying).
-- [ ] **Step 3:** Final `git status` clean, HEAD/remote pushed, summarize delivered + residuals honestly.
+- [x] **Step 1:** Push `main` to `origin` (`git push origin main`). Monitor `gh run list --branch main --limit 3 --json databaseId,headSha,status,conclusion,displayTitle`; watch latest run with `gh run watch <id> --exit-status --interval 10`; if failure fix/tests/re-review/new commit and repeat.
+- [x] **Step 2:** Update spec/plan/roadmap with final test counts, env evidence, CLI demo evidence, feature commit list, CI run id/duration/status and push follow-up commit `docs: record M6-A CI verification`; ensure its CI run is green (or record if docs-only same result after verifying).
+- [x] **Step 3:** Final `git status` clean, HEAD/remote pushed, summarize delivered + residuals honestly.
 
 ---
 
@@ -194,4 +194,5 @@
   evidence: public two-process real-llama A + mock B smoke returned `"The capital of France is
   Paris."` (8 tokens, prompt 35, cost 240, `audit_replay: not_selected`, exits 0, no leftover
   llama-server); demo mock 60 runs 54 not_selected + 6 verified; selected real llama demo
-  unavailable with audit_id present. CI record filled in Task 7 after push.
+  unavailable with audit_id present. Docs commit `90ec234` pushed to `origin/main`; CI run
+  `51948935664` success in 1m56s; follow-up CI record commit pushed and monitored green.

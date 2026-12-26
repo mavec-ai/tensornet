@@ -849,6 +849,6 @@ Builder-check complete: no High/Medium findings remain; plan may proceed.
   demo mock evidence 60 runs (54 `not_selected`, 6 `verified` with 64-hex `audit_id`) and a
   selected real llama run (Paris, 8 tokens, cost 240, `audit_replay: unavailable`, `audit_id`
   present); fmt/clippy/test/doc gates clean.
-- CI: pending Task 7 — docs commit/run placeholders are recorded in this file, roadmap and
-  plan; the CI record commit fills the pushed commit/run id/duration/status after `origin/main`.
-  See roadmap M6-A delivered record.
+- CI: docs commit `90ec234` pushed to `origin/main`; GitHub Actions run `51948935664`
+  (`main CI`: fmt, clippy, test, docs) completed **success** in 1m56s; the follow-up docs commit
+  records this run.

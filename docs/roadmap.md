@@ -730,4 +730,6 @@ across meshes; no partial multi-mesh support is implied by M4-E-2.
 - Gates: fmt, clippy `-D warnings`, workspace tests (**575 passed + 7 ignored**), rustdoc
   `-D warnings` clean; env real tests 5/5 llama + 2/2 iroh `real_llama`; public two-process P2P
   smoke + CLI demo evidence as above; no leftover llama-server.
-- CI: pending Task 7 (docs commit/run `<pending>`); after pushing `origin/main`, the CI record commit fills the run id/duration/status.
+- CI: docs commit `90ec234` (covering feature commits `c806a95`..`bd4a9e2`) pushed to
+  `origin/main`; GitHub Actions run `51948935664` (`main CI`: fmt, clippy, test, docs) completed
+  **success** in 1m56s; this follow-up CI record commit records the run.
