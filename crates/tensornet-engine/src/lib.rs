@@ -12,6 +12,8 @@ use tensornet_crypto::digest_domain;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+pub mod shard;
+
 /// Largest `max_tokens` the mock engine accepts.
 pub const MOCK_MAX_TOKENS: u32 = 256;
 /// Mock output never exceeds this many words, regardless of `max_tokens`.
@@ -34,6 +36,8 @@ pub enum EngineError {
     InvalidMaxTokens { max: u32, got: u32 },
     #[error("invalid messages: {0}")]
     InvalidMessages(String),
+    #[error("context length {got} exceeds maximum {max}")]
+    ContextTooLong { max: u32, got: u32 },
     #[error("generation failed: {0}")]
     GenerationFailed(String),
 }

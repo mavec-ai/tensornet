@@ -3111,6 +3111,7 @@ name = "tensornet-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "serde",
  "tensornet-core",
  "tensornet-crypto",
  "thiserror 2.0.24",

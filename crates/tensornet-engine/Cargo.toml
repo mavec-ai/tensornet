@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+serde.workspace = true
 tensornet-core = { path = "../tensornet-core" }
 tensornet-crypto = { path = "../tensornet-crypto" }
 thiserror.workspace = true
