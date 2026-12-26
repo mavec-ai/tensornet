@@ -10,7 +10,7 @@ use tensornet_ledger::Ledger;
 use tensornet_net::{DEFAULT_MANIFEST_TTL_MS, Directory, LocalNetwork, NodeTransport};
 use tensornet_trust::AuditSelector;
 
-use crate::{Coordinator, NodeError, Worker};
+use crate::{AuditStore, Coordinator, NodeError, Worker};
 
 /// A ready-to-use local swarm: one worker, one coordinator, shared in-memory
 /// ledger and loopback network. Demo/test only. Identities are generated fresh
@@ -22,6 +22,18 @@ pub struct LocalSwarm {
     pub worker_id: NodeId,
     pub client_id: NodeId,
     pub model: ModelProfile,
+}
+
+/// Inputs for [`build_swarm_with_config`].
+pub struct LocalSwarmConfig {
+    pub engine: Arc<dyn Engine>,
+    pub worker_identity: Arc<Identity>,
+    pub client_identity: Arc<Identity>,
+    pub device: DeviceProfile,
+    pub ledger: Ledger,
+    pub starter_credit: u64,
+    pub audit_bps: u16,
+    pub audit_store: Option<AuditStore>,
 }
 
 /// Fixed device profile used by the mock demo swarm.
@@ -196,11 +208,36 @@ pub fn build_coordinator(
     starter_credit: u64,
     audit_bps: u16,
 ) -> Result<Coordinator, NodeError> {
-    Coordinator::new(
+    build_coordinator_with_ledger(
         client_identity,
         directory,
         transport,
         Ledger::new(),
+        starter_credit,
+        audit_bps,
+    )
+}
+
+/// Builds a coordinator over an arbitrary [`Directory`] and [`NodeTransport`]
+/// with a caller-supplied ledger (for example a durable [`Ledger::open`]).
+///
+/// # Errors
+///
+/// Returns an error if the audit selector configuration is invalid or
+/// coordinator setup fails.
+pub fn build_coordinator_with_ledger(
+    client_identity: Arc<Identity>,
+    directory: Arc<dyn Directory>,
+    transport: Arc<dyn NodeTransport>,
+    ledger: Ledger,
+    starter_credit: u64,
+    audit_bps: u16,
+) -> Result<Coordinator, NodeError> {
+    Coordinator::new(
+        client_identity,
+        directory,
+        transport,
+        ledger,
         AuditSelector::new(audit_bps)?,
         starter_credit,
     )
@@ -221,12 +258,38 @@ pub fn build_coordinator_from<T>(
 where
     T: Directory + NodeTransport + 'static,
 {
+    build_coordinator_from_with_ledger(
+        client,
+        client_identity,
+        Ledger::new(),
+        starter_credit,
+        audit_bps,
+    )
+}
+
+/// Builds a coordinator from one type implementing both [`Directory`] and
+/// [`NodeTransport`] with a caller-supplied ledger.
+///
+/// # Errors
+///
+/// Returns the same errors as [`build_coordinator_with_ledger`].
+pub fn build_coordinator_from_with_ledger<T>(
+    client: Arc<T>,
+    client_identity: Arc<Identity>,
+    ledger: Ledger,
+    starter_credit: u64,
+    audit_bps: u16,
+) -> Result<Coordinator, NodeError>
+where
+    T: Directory + NodeTransport + 'static,
+{
     let directory: Arc<dyn Directory> = client.clone();
     let transport: Arc<dyn NodeTransport> = client;
-    build_coordinator(
+    build_coordinator_with_ledger(
         client_identity,
         directory,
         transport,
+        ledger,
         starter_credit,
         audit_bps,
     )
@@ -251,9 +314,43 @@ pub async fn build_swarm_with_identities(
     starter_credit: u64,
     audit_bps: u16,
 ) -> Result<LocalSwarm, NodeError> {
+    build_swarm_with_config(LocalSwarmConfig {
+        engine,
+        worker_identity,
+        client_identity,
+        device,
+        ledger: Ledger::new(),
+        starter_credit,
+        audit_bps,
+        audit_store: None,
+    })
+    .await
+}
+
+/// Builds a local swarm from explicit identities, ledger, and optional audit
+/// store. Used by the CLI `--state-dir` path and embedders that need durable
+/// local state.
+///
+/// # Errors
+///
+/// Returns an error if the engine offers no models, signing/registration
+/// fails, or audit selection/coordinator setup fails.
+pub async fn build_swarm_with_config(config: LocalSwarmConfig) -> Result<LocalSwarm, NodeError> {
+    let LocalSwarmConfig {
+        engine,
+        worker_identity,
+        client_identity,
+        device,
+        ledger,
+        starter_credit,
+        audit_bps,
+        audit_store,
+    } = config;
     if engine.models().is_empty() {
         return Err(NodeError::NoModelsOffered);
     }
+    let worker_id = worker_identity.node_id();
+    let client_id = client_identity.node_id();
     let worker = Arc::new(Worker::new(Arc::clone(&worker_identity), engine, device));
     let manifest = worker.signed_manifest().map_err(NodeError::Transport)?;
     let model = manifest
@@ -276,9 +373,8 @@ pub async fn build_swarm_with_identities(
         worker_weak,
         MANIFEST_REFRESH_INTERVAL,
     );
-    let ledger = Ledger::new();
     let audit = AuditSelector::new(audit_bps)?;
-    let coordinator = Coordinator::new(
+    let mut coordinator = Coordinator::new(
         Arc::clone(&client_identity),
         network.clone(),
         network,
@@ -286,11 +382,14 @@ pub async fn build_swarm_with_identities(
         audit,
         starter_credit,
     )?;
+    if let Some(store) = audit_store {
+        coordinator = coordinator.with_audit_store(store);
+    }
     Ok(LocalSwarm {
         coordinator: Arc::new(coordinator),
         worker,
-        worker_id: worker_identity.node_id(),
-        client_id: client_identity.node_id(),
+        worker_id,
+        client_id,
         model,
     })
 }

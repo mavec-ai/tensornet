@@ -41,11 +41,13 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 pub use tensornet_audit::{
-    AUDIT_RECORD_DOMAIN, AUDIT_RECORD_SCHEMA_V1, AuditError, AuditRecord, AuditReplayStatus,
-    AuditStage, AuditTrace, DeterministicReplay, MAX_AUDIT_OUTPUT_BYTES,
-    MAX_AUDIT_RING_BATCH_TOKENS, MAX_AUDIT_ROLLBACK_TOKENS, MAX_AUDIT_STAGES,
-    MAX_AUDIT_TRACE_FORWARD_ROWS, MAX_AUDIT_TRACE_OPS, ReplayKind, ReplayReport, ReplayVerifier,
-    RingTrace, RingTraceOp,
+    AUDIT_RECORD_DOMAIN, AUDIT_RECORD_SCHEMA_V1, AUDIT_STORE_SCHEMA_V1, AuditError, AuditRecord,
+    AuditReplayStatus, AuditStage, AuditStore, AuditStoreConfig, AuditStoreError, AuditTrace,
+    DeterministicReplay, MAX_AUDIT_OUTPUT_BYTES, MAX_AUDIT_RING_BATCH_TOKENS,
+    MAX_AUDIT_ROLLBACK_TOKENS, MAX_AUDIT_STAGES, MAX_AUDIT_STORE_BYTES,
+    MAX_AUDIT_STORE_RECORD_BYTES, MAX_AUDIT_STORE_RECORDS, MAX_AUDIT_TRACE_FORWARD_ROWS,
+    MAX_AUDIT_TRACE_OPS, MAX_AUDIT_WAL_BYTES, MAX_AUDIT_WAL_RECORD_BYTES, ReplayKind, ReplayReport,
+    ReplayVerifier, RingTrace, RingTraceOp,
 };
 pub use tensornet_trust::{
     AuditSeed, AuditSeedSource, BEACON_DOMAIN, BEACON_SCHEMA_V1, BeaconEntry, DemoAuditSeedSource,
@@ -61,6 +63,9 @@ pub mod shard;
 
 #[cfg(test)]
 mod audit_tests;
+
+#[cfg(test)]
+mod persistence_tests;
 
 /// Maximum speculative draft tokens per ring round.
 pub const MAX_SPECULATION_TOKENS: u32 = 16;
@@ -90,6 +95,8 @@ pub enum NodeError {
     Trust(#[from] TrustError),
     #[error("audit failed: {0}")]
     Audit(#[from] AuditError),
+    #[error("audit store failed: {0}")]
+    AuditStore(String),
     #[error("receipt does not match response: {0}")]
     ReceiptMismatch(&'static str),
     #[error("ledger lock poisoned")]
@@ -419,6 +426,7 @@ pub struct Coordinator {
     audit: AuditSelector,
     audit_seed: Arc<dyn AuditSeedSource>,
     replay: Arc<dyn ReplayVerifier>,
+    audit_store: Option<Mutex<AuditStore>>,
     max_attempts: usize,
     speculation_k: u32,
     draft: Option<Arc<dyn DraftProposer>>,
@@ -453,6 +461,7 @@ impl Coordinator {
             audit,
             audit_seed: Arc::new(DemoAuditSeedSource),
             replay: Arc::new(DeterministicReplay),
+            audit_store: None,
             max_attempts: 3,
             speculation_k: 0,
             draft: None,
@@ -470,6 +479,18 @@ impl Coordinator {
     #[must_use]
     pub fn with_replay_verifier(mut self, verifier: Arc<dyn ReplayVerifier>) -> Self {
         self.replay = verifier;
+        self
+    }
+
+    /// Configures the durable audit record store.
+    ///
+    /// When configured, every validated audit record (verified, unavailable,
+    /// or mismatch evidence, including forced canary probes) is appended before
+    /// replay verification. A store failure rejects the completion without
+    /// replay, slashing, or settlement.
+    #[must_use]
+    pub fn with_audit_store(mut self, store: AuditStore) -> Self {
+        self.audit_store = Some(Mutex::new(store));
         self
     }
 
@@ -741,6 +762,14 @@ impl Coordinator {
         }
         let record = build_record(seed);
         record.validate().map_err(NodeError::Audit)?;
+        if let Some(store) = &self.audit_store {
+            let mut guard = store
+                .lock()
+                .map_err(|_| NodeError::AuditStore("audit store lock poisoned".to_owned()))?;
+            guard
+                .append(&record)
+                .map_err(|err| NodeError::AuditStore(err.to_string()))?;
+        }
         match self.replay.verify(&record).await {
             Ok(_) => Ok((selected, AuditReplayStatus::Verified, Some(record))),
             Err(err) if !force && err.is_unsupported() => {

@@ -34,6 +34,7 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tensornet_core::{ChatMessage, validate_messages, validate_model_id};
+use tensornet_ledger::LedgerError;
 use tensornet_node::{ChatOutcome, ChatRequest, Coordinator, NodeError, PreparedChat};
 use tokio::sync::mpsc;
 
@@ -148,6 +149,16 @@ impl From<NodeError> for ApiError {
                 "transport_error",
                 error.to_string(),
             ),
+            NodeError::Ledger(LedgerError::Persistence(_)) => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ledger_error",
+                "ledger persistence error",
+            ),
+            NodeError::Ledger(LedgerError::Corrupt(_)) => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ledger_error",
+                "ledger state is corrupt",
+            ),
             NodeError::Ledger(error) => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "ledger_error",
@@ -162,6 +173,11 @@ impl From<NodeError> for ApiError {
                 StatusCode::BAD_GATEWAY,
                 "verification_failed",
                 error.to_string(),
+            ),
+            NodeError::AuditStore(_) => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "audit_store_error",
+                "audit record store unavailable",
             ),
             NodeError::ReceiptMismatch(reason) => Self::new(
                 StatusCode::BAD_GATEWAY,
@@ -1070,6 +1086,44 @@ mod tests {
             assert_eq!(api.kind, "internal_error");
             assert_eq!(api.message, expected);
         }
+    }
+
+    #[test]
+    fn audit_store_and_ledger_persistence_errors_are_sanitized() {
+        let audit = ApiError::from(NodeError::AuditStore(
+            "/secret/state/audit.wal: disk full".to_owned(),
+        ));
+        assert_eq!(audit.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(audit.kind, "audit_store_error");
+        assert_eq!(audit.message, "audit record store unavailable");
+        assert!(!audit.message.contains("/secret"));
+
+        let ledger_persistence = ApiError::from(NodeError::Ledger(LedgerError::Persistence(
+            "/secret/state/ledger.wal: permission denied".to_owned(),
+        )));
+        assert_eq!(ledger_persistence.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(ledger_persistence.kind, "ledger_error");
+        assert_eq!(ledger_persistence.message, "ledger persistence error");
+        assert!(!ledger_persistence.message.contains("/secret"));
+
+        let ledger_corrupt = ApiError::from(NodeError::Ledger(LedgerError::Corrupt(
+            "/secret/state/ledger.snapshot: checksum".to_owned(),
+        )));
+        assert_eq!(ledger_corrupt.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(ledger_corrupt.kind, "ledger_error");
+        assert_eq!(ledger_corrupt.message, "ledger state is corrupt");
+        assert!(!ledger_corrupt.message.contains("/secret"));
+
+        let ledger_other = ApiError::from(NodeError::Ledger(LedgerError::InsufficientCredits {
+            available: 1,
+            needed: 2,
+        }));
+        assert_eq!(ledger_other.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(ledger_other.kind, "ledger_error");
+        assert_eq!(
+            ledger_other.message,
+            "insufficient credits: need 2, available 1"
+        );
     }
 
     #[test]

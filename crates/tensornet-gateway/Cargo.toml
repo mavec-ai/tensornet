@@ -17,6 +17,7 @@ hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensornet-core = { path = "../tensornet-core" }
+tensornet-ledger = { path = "../tensornet-ledger" }
 tensornet-node = { path = "../tensornet-node" }
 tokio.workspace = true
 

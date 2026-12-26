@@ -3245,6 +3245,7 @@ dependencies = [
  "tensornet-ledger",
  "tensornet-net",
  "tensornet-sched",
+ "tensornet-store",
  "tensornet-trust",
  "thiserror 2.0.24",
  "tokio",

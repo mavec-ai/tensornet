@@ -33,14 +33,18 @@ impl Coordinator {
     /// regardless of the configured audit rate.
     ///
     /// On success the completion is verified, settled normally, and returned
-    /// with `audit_replay = Verified` and an audit record. Unsupported replay
-    /// profiles return [`NodeError::Audit`] (`Unsupported`); attributable
+    /// with `audit_replay = Verified` and an audit record. When the coordinator
+    /// has a durable audit store configured, the forced audit record is
+    /// appended before replay verification like any other audit. Unsupported
+    /// replay profiles return [`NodeError::Audit`] (`Unsupported`); attributable
     /// mismatches return [`NodeError::Audit`] (`Mismatch`) after scoped
-    /// slashing; neither settles.
+    /// slashing; neither settles. An audit store failure returns
+    /// [`NodeError::AuditStore`] without replay, slashing, or settlement.
     ///
     /// # Errors
     ///
-    /// Returns coordinator preflight/transport/ledger errors or
+    /// Returns coordinator preflight/transport/ledger errors,
+    /// [`NodeError::AuditStore`] on audit store lock/append failure, or
     /// [`NodeError::Audit`] when forced replay is unsupported or fails.
     pub async fn canary_probe(&self, model: &str) -> Result<CanaryReport, NodeError> {
         let request = ChatRequest {
