@@ -52,6 +52,9 @@ pub use tensornet_trust::{
     LocalBeacon, SignedBeaconEntry,
 };
 
+pub use canary::{CANARY_CONTEXT_TOKENS, CANARY_MAX_TOKENS, CANARY_PROMPT, CanaryReport};
+
+pub mod canary;
 pub mod local;
 pub mod ring;
 pub mod shard;

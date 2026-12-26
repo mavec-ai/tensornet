@@ -2325,6 +2325,209 @@ async fn audit_record_stores_effective_clamped_context() {
     }
 }
 
+#[tokio::test]
+async fn canary_probe_forces_verified_replay_and_rejects_tampered_engine() {
+    let swarm = build_local_swarm(100_000, 0).await.expect("local swarm");
+    let report = swarm
+        .coordinator
+        .canary_probe("mock-tiny")
+        .await
+        .expect("mock canary");
+    assert_eq!(report.model, "mock-tiny");
+    assert!(!report.outcome.audit_selected);
+    assert_eq!(report.outcome.audit_replay, AuditReplayStatus::Verified);
+    let record = report.outcome.audit_record.as_ref().expect("record");
+    assert_eq!(
+        report.audit_id,
+        record.audit_id().expect("audit id matches record")
+    );
+    record.validate().expect("canary record validates");
+    DeterministicReplay
+        .verify(record)
+        .await
+        .expect("canary record replays");
+    assert_eq!(report.outcome.completion_tokens, CANARY_MAX_TOKENS);
+    assert_eq!(
+        report.outcome.output.split_whitespace().count(),
+        CANARY_MAX_TOKENS as usize
+    );
+    assert_eq!(report.outcome.prompt_tokens, 11);
+    assert_eq!(report.outcome.cost, u64::from(CANARY_MAX_TOKENS) * 12);
+    assert_eq!(
+        swarm
+            .coordinator
+            .balance(swarm.client_id)
+            .expect("client")
+            .spent,
+        96
+    );
+    assert_eq!(
+        swarm
+            .coordinator
+            .balance(swarm.worker_id)
+            .expect("worker")
+            .earned,
+        96
+    );
+
+    // The same audit-disabled coordinator does not replay normal requests.
+    let normal = swarm
+        .coordinator
+        .chat(mock_request(4))
+        .await
+        .expect("normal chat");
+    assert!(!normal.audit_selected);
+    assert_eq!(normal.audit_replay, AuditReplayStatus::NotSelected);
+    assert!(normal.audit_record.is_none());
+
+    // Tampered engine: forced canary replay rejects and slashes the stage.
+    let network = Arc::new(LocalNetwork::new());
+    let tampered_engine: Arc<dyn Engine> = Arc::new(TamperedMockEngine {
+        inner: MockEngine::new(),
+    });
+    let (_worker, tampered_node) =
+        register_engine_worker(&network, 1, tampered_engine, device(6_144)).await;
+    let coordinator = coordinator_on(
+        &network,
+        90,
+        stake_ledger(tampered_node, 1_000, 200),
+        0,
+        100_000,
+    );
+    let error = coordinator
+        .canary_probe("mock-tiny")
+        .await
+        .expect_err("tampered canary must fail");
+    match &error {
+        NodeError::Audit(AuditError::Mismatch {
+            stage,
+            node,
+            reason,
+        }) => {
+            assert_eq!(*stage, 0);
+            assert_eq!(*node, tampered_node);
+            assert_eq!(*reason, "output does not match replay");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(
+        coordinator
+            .balance(coordinator.node_id())
+            .expect("client")
+            .spent,
+        0
+    );
+    let tampered = coordinator.balance(tampered_node).expect("tampered");
+    assert_eq!(tampered.earned, 0);
+    assert_eq!(tampered.stake_locked, 104);
+    assert_eq!(tampered.slashed, 96);
+    let (journal, slashed_total) = ledger_snapshot(&coordinator);
+    assert_eq!(slashed_total, 96);
+    assert_no_request_settlement(&journal);
+
+    // Unsupported engine: forced canary returns Audit(Unsupported), no slash or settlement.
+    let network = Arc::new(LocalNetwork::new());
+    let model = ModelProfile {
+        id: "custom-canary".to_owned(),
+        digest: [5u8; 32],
+        layers: 2,
+        weights_mb: 1,
+        kv_kb_per_token: 1,
+    };
+    let engine: Arc<dyn Engine> = Arc::new(StaticEngine {
+        model: model.clone(),
+        engine_digest: [4u8; 32],
+        generation: Generation {
+            text: "x".to_owned(),
+            prompt_tokens: 1,
+            completion_tokens: 1,
+        },
+    });
+    let (_worker, unsupported_node) =
+        register_engine_worker(&network, 2, engine, device(6_144)).await;
+    let coordinator = coordinator_on(
+        &network,
+        91,
+        stake_ledger(unsupported_node, 1_000, 50),
+        0,
+        100_000,
+    );
+    let error = coordinator
+        .canary_probe("custom-canary")
+        .await
+        .expect_err("unsupported canary must fail");
+    assert!(
+        matches!(error, NodeError::Audit(AuditError::Unsupported { ref model }) if model == "custom-canary"),
+        "got {error:?}"
+    );
+    assert_eq!(
+        coordinator
+            .balance(coordinator.node_id())
+            .expect("client")
+            .spent,
+        0
+    );
+    let unsupported = coordinator.balance(unsupported_node).expect("worker");
+    assert_eq!(unsupported.earned, 0);
+    assert_eq!(unsupported.stake_locked, 50);
+    assert_eq!(unsupported.slashed, 0);
+    let (journal, slashed_total) = ledger_snapshot(&coordinator);
+    assert_eq!(slashed_total, 0);
+    assert_no_slash(&journal);
+    assert_no_request_settlement(&journal);
+}
+
+#[tokio::test]
+async fn canary_on_reference_ring_with_speculation_verifies() {
+    let network = Arc::new(LocalNetwork::new());
+    let (_, node_a, _) = register_reference_worker(&network, 1, 64).await;
+    let (_, node_b, _) = register_reference_worker(&network, 2, 64).await;
+    let coordinator = coordinator_on(&network, 90, Ledger::new(), 0, 100_000)
+        .with_speculation(2, Arc::new(FlippedDraft))
+        .expect("speculation");
+    let report = coordinator
+        .canary_probe(REFERENCE_MODEL_ID)
+        .await
+        .expect("ring canary");
+    assert_eq!(report.model, REFERENCE_MODEL_ID);
+    assert!(!report.outcome.audit_selected);
+    assert_eq!(report.outcome.audit_replay, AuditReplayStatus::Verified);
+    let record = report.outcome.audit_record.as_ref().expect("record");
+    assert_eq!(
+        report.audit_id,
+        record.audit_id().expect("audit id matches record")
+    );
+    let AuditTrace::Ring(trace) = &record.trace else {
+        panic!("expected ring trace");
+    };
+    assert!(
+        trace
+            .ops
+            .iter()
+            .any(|op| matches!(op, RingTraceOp::Rollback { .. })),
+        "ring canary must capture speculation rollback: {:?}",
+        trace.ops
+    );
+    let replay = DeterministicReplay
+        .verify(record)
+        .await
+        .expect("ring canary replays");
+    assert_eq!(replay.kind, ReplayKind::RingReference);
+    assert_eq!(replay.stages, 2);
+    assert_eq!(report.outcome.completion_tokens, CANARY_MAX_TOKENS);
+    assert_eq!(report.outcome.prompt_tokens, 11);
+    assert_eq!(report.outcome.cost, 64);
+    assert_eq!(
+        coordinator
+            .balance(coordinator.node_id())
+            .expect("client")
+            .spent,
+        64
+    );
+    assert_eq!(coordinator.balance(node_a).expect("a").earned, 32);
+    assert_eq!(coordinator.balance(node_b).expect("b").earned, 32);
+}
+
 #[test]
 fn replay_constants_match_speculation_limits() {
     assert_eq!(
