@@ -21,8 +21,10 @@ use tensornet_core::{
     ReceiptBody, RequestId, validate_messages, validate_model_id,
 };
 use tensornet_crypto::{Identity, SignedReceipt, digest, messages_digest, sign_receipt};
+use tensornet_engine::shard::ShardEngine;
 use tensornet_engine::{Engine, Generation};
 use tensornet_ledger::{Account, Ledger, LedgerError};
+use tensornet_net::shard::{ShardRequest, ShardResponse};
 use tensornet_net::{
     DEFAULT_MANIFEST_TTL_MS, DeltaSender, Directory, InferRequest, InferResponse,
     MANIFEST_SCHEMA_V1, MAX_OUTPUT_BYTES, ManifestError, ManifestSource, NetError, NodeManifest,
@@ -34,6 +36,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 pub mod local;
+pub mod shard;
 
 /// Errors from coordinator / worker orchestration.
 #[derive(Debug, Error)]
@@ -66,6 +69,10 @@ pub enum NodeError {
     Crypto(String),
     #[error("cost calculation overflow")]
     CostOverflow,
+    #[error("invalid shard configuration: {0}")]
+    ShardConfig(String),
+    #[error("draft proposer failed: {0}")]
+    Draft(String),
 }
 
 /// A node that answers inference requests with a signed receipt.
@@ -73,6 +80,8 @@ pub struct Worker {
     identity: Arc<Identity>,
     engine: Arc<dyn Engine>,
     device: DeviceProfile,
+    shard_engine: Option<Arc<dyn ShardEngine>>,
+    shard_sessions: Mutex<BTreeMap<shard::ShardSessionKey, Arc<shard::ShardWorkerSession>>>,
 }
 
 impl Worker {
@@ -82,6 +91,8 @@ impl Worker {
             identity,
             engine,
             device,
+            shard_engine: None,
+            shard_sessions: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -244,6 +255,18 @@ impl NodeService for Worker {
         deltas: DeltaSender,
     ) -> Result<InferResponse, NetError> {
         self.handle_infer_stream(request, deltas).await
+    }
+
+    async fn shard(&self, request: ShardRequest) -> Result<ShardResponse, NetError> {
+        self.handle_shard(None, request).await
+    }
+
+    async fn shard_from(
+        &self,
+        caller: NodeId,
+        request: ShardRequest,
+    ) -> Result<ShardResponse, NetError> {
+        self.handle_shard(Some(caller), request).await
     }
 }
 

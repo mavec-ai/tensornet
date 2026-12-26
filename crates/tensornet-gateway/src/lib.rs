@@ -176,6 +176,12 @@ impl From<NodeError> for ApiError {
                 "internal_error",
                 "cost calculation overflow",
             ),
+            NodeError::ShardConfig(message) => {
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
+            }
+            NodeError::Draft(message) => {
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
+            }
         }
     }
 }
