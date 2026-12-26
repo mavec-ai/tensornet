@@ -304,14 +304,36 @@ async fn chat_completions_inner(
             "completion_tokens": completion_tokens,
             "total_tokens": outcome.prompt_tokens.saturating_add(completion_tokens),
         },
-        "x_tensornet": {
-            "node": outcome.node.to_string(),
-            "cost": outcome.cost,
-            "verified": true,
-            "audit_selected": outcome.audit_selected,
-        }
+        "x_tensornet": x_tensornet_metadata(&outcome),
     });
     Ok(Json(body).into_response())
+}
+
+fn x_tensornet_metadata(outcome: &ChatOutcome) -> Value {
+    let mut metadata = json!({
+        "node": outcome.node.to_string(),
+        "cost": outcome.cost,
+        "verified": true,
+        "audit_selected": outcome.audit_selected,
+    });
+    if outcome.stages.len() > 1 {
+        let ring: Vec<Value> = outcome
+            .stages
+            .iter()
+            .map(|stage| {
+                json!({
+                    "node": stage.node.to_string(),
+                    "layer_lo": stage.layer_lo,
+                    "layer_hi": stage.layer_hi,
+                    "cost": stage.cost,
+                    "receipt_signer": stage.receipt.signer.to_string(),
+                    "accepted_tokens": stage.receipt.body.accepted_tokens,
+                })
+            })
+            .collect();
+        metadata["ring"] = Value::Array(ring);
+    }
+    metadata
 }
 
 fn estimate_context_tokens(messages: &[ChatMessage]) -> u32 {
@@ -371,12 +393,7 @@ fn finish_chunk_json(
             "completion_tokens": outcome.completion_tokens,
             "total_tokens": outcome.prompt_tokens.saturating_add(outcome.completion_tokens),
         },
-        "x_tensornet": {
-            "node": outcome.node.to_string(),
-            "cost": outcome.cost,
-            "verified": true,
-            "audit_selected": outcome.audit_selected,
-        }
+        "x_tensornet": x_tensornet_metadata(outcome),
     })
     .to_string()
 }
@@ -517,11 +534,14 @@ mod tests {
 
     use tensornet_core::{DeviceKind, DeviceProfile, GenerateRequest, ModelProfile};
     use tensornet_crypto::Identity;
+    use tensornet_engine::shard::{REFERENCE_MODEL_ID, ReferenceShardEngine, ShardEngine};
     use tensornet_engine::{
         DeltaSender as EngineDeltaSender, Engine, EngineError, Generation, MockEngine, mock_model,
     };
     use tensornet_ledger::Ledger;
-    use tensornet_net::{InferRequest, InferResponse, LocalNetwork, NetError, NodeService};
+    use tensornet_net::{
+        Directory, InferRequest, InferResponse, LocalNetwork, NetError, NodeService, NodeTransport,
+    };
     use tensornet_node::Worker;
     use tensornet_node::local::{
         build_local_swarm, build_swarm_with_engine, default_device_profile,
@@ -534,6 +554,45 @@ mod tests {
             .await
             .expect("local swarm");
         router(swarm.coordinator)
+    }
+
+    async fn reference_ring_app() -> (Router, Arc<Coordinator>) {
+        let network = Arc::new(LocalNetwork::new());
+        for seed in [1u8, 2] {
+            let identity = Arc::new(Identity::from_seed([seed; 32]));
+            let engine = ReferenceShardEngine::new();
+            let whole: Arc<dyn Engine> = Arc::new(engine.clone());
+            let shard: Arc<dyn ShardEngine> = Arc::new(engine);
+            let worker = Arc::new(
+                Worker::with_shard_engine(
+                    identity,
+                    whole,
+                    shard,
+                    DeviceProfile {
+                        kind: DeviceKind::Cpu,
+                        memory_mb: 1_064,
+                        reserve_mb: 1_000,
+                    },
+                )
+                .expect("worker"),
+            );
+            let manifest = worker.signed_manifest().expect("manifest");
+            let service: Arc<dyn NodeService> = worker;
+            network.register(manifest, service).await.expect("register");
+        }
+        let directory: Arc<dyn Directory> = network.clone();
+        let transport: Arc<dyn NodeTransport> = network.clone();
+        let coordinator = Coordinator::new(
+            Arc::new(Identity::from_seed([90u8; 32])),
+            directory,
+            transport,
+            Ledger::new(),
+            AuditSelector::new(0).expect("audit"),
+            100_000,
+        )
+        .expect("coordinator");
+        let coordinator = Arc::new(coordinator);
+        (router(Arc::clone(&coordinator)), coordinator)
     }
 
     fn chat_request(body: Value) -> Request<Body> {
@@ -819,6 +878,126 @@ mod tests {
             estimate_context_tokens(&[ChatMessage::new("user", "hello tensornet")]),
             4
         );
+    }
+
+    #[tokio::test]
+    async fn ring_non_stream_metadata_lists_stages_and_total_cost() {
+        let (app, coordinator) = reference_ring_app().await;
+        let response = app
+            .oneshot(chat_request(json!({
+                "model": REFERENCE_MODEL_ID,
+                "messages": [{"role": "user", "content": "hello tensornet"}],
+                "max_tokens": 4
+            })))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = collect_json(response).await;
+        assert_eq!(
+            value["choices"][0]["message"]["content"],
+            "honest peer honest woven"
+        );
+        assert_eq!(value["usage"]["prompt_tokens"], 2);
+        assert_eq!(value["usage"]["completion_tokens"], 4);
+        assert_eq!(value["usage"]["total_tokens"], 6);
+        let metadata = &value["x_tensornet"];
+        assert_eq!(metadata["verified"], true);
+        assert_eq!(metadata["cost"], 32);
+        assert_eq!(metadata["audit_selected"], false);
+        let client = Identity::from_seed([90u8; 32]).node_id();
+        let worker_a = Identity::from_seed([1u8; 32]).node_id();
+        let worker_b = Identity::from_seed([2u8; 32]).node_id();
+        assert_eq!(coordinator.balance(client).expect("client").spent, 32);
+        assert_eq!(coordinator.balance(worker_a).expect("worker a").earned, 16);
+        assert_eq!(coordinator.balance(worker_b).expect("worker b").earned, 16);
+        let ring = metadata["ring"].as_array().expect("ring metadata");
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring[0]["layer_lo"], 0);
+        assert_eq!(ring[0]["layer_hi"], 4);
+        assert_eq!(ring[1]["layer_lo"], 4);
+        assert_eq!(ring[1]["layer_hi"], 8);
+        assert_eq!(ring[0]["cost"], 16);
+        assert_eq!(ring[1]["cost"], 16);
+        assert_eq!(ring[0]["accepted_tokens"], 4);
+        assert_eq!(ring[1]["accepted_tokens"], 4);
+        assert_eq!(ring[0]["node"], ring[0]["receipt_signer"]);
+        assert_eq!(ring[1]["node"], ring[1]["receipt_signer"]);
+        assert_ne!(ring[0]["node"], ring[1]["node"]);
+        assert_eq!(metadata["node"], ring[1]["node"]);
+        for entry in ring {
+            assert_eq!(entry["node"].as_str().expect("node").len(), 64);
+        }
+    }
+
+    #[tokio::test]
+    async fn ring_stream_finish_chunk_includes_ring_metadata_and_deltas() {
+        let (app, _coordinator) = reference_ring_app().await;
+        let response = app
+            .oneshot(chat_request(json!({
+                "model": REFERENCE_MODEL_ID,
+                "messages": [{"role": "user", "content": "hello tensornet"}],
+                "max_tokens": 4,
+                "stream": true
+            })))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let (events, raw, saw_done) = collect_sse(response).await;
+        assert!(saw_done);
+        let finish_index = raw
+            .iter()
+            .position(|data| data.contains("\"finish_reason\":\"stop\""))
+            .expect("finish chunk");
+        let finish = &events[finish_index];
+        assert_eq!(finish["usage"]["completion_tokens"], 4);
+        let metadata = &finish["x_tensornet"];
+        assert_eq!(metadata["verified"], true);
+        assert_eq!(metadata["cost"], 32);
+        let ring = metadata["ring"].as_array().expect("ring metadata");
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring[0]["layer_lo"], 0);
+        assert_eq!(ring[1]["layer_hi"], 8);
+        assert_eq!(metadata["node"], ring[1]["node"]);
+        let mut content = String::new();
+        for event in &events[..finish_index] {
+            if let Some(piece) = event["choices"][0]["delta"]["content"].as_str() {
+                content.push_str(piece);
+            }
+        }
+        assert_eq!(content, "honest peer honest woven");
+    }
+
+    #[test]
+    fn new_node_errors_map_internal_error() {
+        for (error, expected) in [
+            (
+                NodeError::ShardConfig("bad shard config".to_owned()),
+                "bad shard config",
+            ),
+            (NodeError::Draft("draft failed".to_owned()), "draft failed"),
+        ] {
+            let api = ApiError::from(error);
+            assert_eq!(api.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(api.kind, "internal_error");
+            assert_eq!(api.message, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn single_node_metadata_has_no_ring_key() {
+        let app = test_app(100_000, 0).await;
+        let response = app
+            .oneshot(chat_request(json!({
+                "model": "mock-tiny",
+                "messages": [{"role": "user", "content": "hello tensornet"}],
+                "max_tokens": 4
+            })))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = collect_json(response).await;
+        assert!(value["x_tensornet"].get("ring").is_none());
+        assert_eq!(value["x_tensornet"]["verified"], true);
     }
 
     #[tokio::test]
