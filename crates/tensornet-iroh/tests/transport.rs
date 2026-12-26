@@ -52,6 +52,7 @@ fn offline_client_config() -> IrohClientConfig {
         infer_timeout: Duration::from_secs(5),
         straggler_grace: Duration::from_millis(1_500),
         directory_timeout: Duration::from_secs(6),
+        pool: Default::default(),
     }
 }
 

@@ -99,6 +99,7 @@ async fn real_llama_inference_over_iroh_quic() {
         infer_timeout: Duration::from_secs(120),
         straggler_grace: Duration::from_millis(1_500),
         directory_timeout: Duration::from_secs(6),
+        pool: Default::default(),
     };
     let client = Arc::new(
         IrohClient::bind(
@@ -260,6 +261,7 @@ async fn real_llama_inference_over_mesh_quic() {
         infer_timeout: Duration::from_secs(120),
         straggler_grace: Duration::from_millis(1_500),
         directory_timeout: Duration::from_secs(6),
+        pool: Default::default(),
     };
     let delegate_seed = [82u8; 32];
     let delegation = MeshDelegation::sign(

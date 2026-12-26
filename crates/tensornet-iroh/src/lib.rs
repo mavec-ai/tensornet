@@ -3,23 +3,30 @@
 //!
 //! TensorNet's Ed25519 node identity is also the iroh endpoint identity
 //! (`EndpointId` bytes == `NodeId` bytes), so QUIC/TLS authenticates the exact
-//! key that signs node manifests and inference receipts. Public nodes use four
-//! ALPNs:
+//! key that signs node manifests and inference receipts.
 //!
-//! - [`ALPN_INFERENCE`] carries `tensornet-net::wire` v2 frames (request,
-//!   response, remote error) for one non-streaming inference RPC per
-//!   connection;
-//! - [`ALPN_INFERENCE_STREAM`] carries streaming inference wire v2 frames
-//!   (request, `StreamChunk`s, terminal response/error) for one streaming RPC
-//!   per connection;
-//! - [`ALPN_DIRECTORY`] carries legacy [`directory::DirectoryMessage`] frames
-//!   (own-manifest request/response) for compatibility with M4-B/M4-C peers;
-//! - [`ALPN_DIRECTORY_V2`] carries [`directory::DirectoryMessageV2`] frames
-//!   exchanging bounded manifest + revocation snapshots (M4-D-1).
+//! Public nodes advertise legacy single-RPC-per-connection ALPNs plus
+//! multiplexed ALPNs carrying the same wire frames on many bidirectional
+//! streams per connection:
 //!
-//! Private-mesh nodes advertise only the three mesh ALPNs [`ALPN_DIRECTORY_MESH`],
+//! - legacy compatibility ALPNs [`ALPN_INFERENCE`], [`ALPN_INFERENCE_STREAM`],
+//!   [`ALPN_DIRECTORY`], and [`ALPN_DIRECTORY_V2`] keep the M4-B..M4-E-1
+//!   single-stream handlers (one RPC, then close after `close_grace`);
+//! - multiplex ALPNs [`ALPN_INFERENCE_MUX`], [`ALPN_INFERENCE_STREAM_MUX`],
+//!   and [`ALPN_DIRECTORY_MUX`] accept concurrent streams capped by
+//!   [`IrohServerConfig::max_concurrent_streams`] with an idle close timer and
+//!   stream-scoped cancellation/error handling.
+//!
+//! Private-mesh nodes advertise only mesh ALPNs: multiplex
+//! [`ALPN_DIRECTORY_MESH_MUX`], [`ALPN_INFERENCE_MESH_MUX`],
+//! [`ALPN_INFERENCE_STREAM_MESH_MUX`] plus legacy [`ALPN_DIRECTORY_MESH`],
 //! [`ALPN_INFERENCE_MESH`], and [`ALPN_INFERENCE_STREAM_MESH`], with auth
 //! delegation and mesh record messages in [`mesh`].
+//!
+//! [`IrohClient`] pools multiplexed connections per `(node, mux ALPN)` with
+//! bounded capacity and idle replacement, multiplexes concurrent RPCs over
+//! them, and falls back unpooled to legacy ALPNs only when the initial
+//! multiplex ALPN connect is rejected.
 //!
 //! Clients are responsible for a fresh endpoint key where they are not acting
 //! as a TensorNet node; servers must use the same secret seed as the identity
@@ -33,6 +40,7 @@ mod error;
 mod limiter;
 pub mod mesh;
 mod metrics;
+mod pool;
 mod server;
 mod ticket;
 
@@ -57,6 +65,10 @@ pub use error::IrohError;
 pub use iroh::{EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey};
 pub use mesh::MeshCacheHandle;
 pub use metrics::ServerMetricsSnapshot;
+pub use pool::{
+    ConnectionPoolConfig, ConnectionPoolStats, DEFAULT_POOL_IDLE_TIMEOUT,
+    DEFAULT_POOL_MAX_CONNECTIONS,
+};
 pub use server::{IrohNode, MeshServerConfig};
 pub use ticket::{
     MAX_MESH_INVITE_TOKEN_BYTES, MAX_MESH_REVOKE_TOKEN_BYTES, MAX_PEER_TICKET_BYTES,

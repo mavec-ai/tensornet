@@ -59,6 +59,7 @@ fn client_config_on(bind: SocketAddr) -> IrohClientConfig {
         infer_timeout: Duration::from_secs(15),
         straggler_grace: Duration::from_millis(1_500),
         directory_timeout: Duration::from_secs(15),
+        pool: Default::default(),
     }
 }
 
@@ -1410,8 +1411,11 @@ async fn load_style_caps_and_metrics_accounting() {
     }
     assert_eq!(successes, 2);
     assert_eq!(overloaded, 10);
+    // The pooled client keeps one multiplexed connection open across all 12
+    // requests; quiescence is defined by inference/stream activity, not by
+    // connection closure.
     let snapshot = wait_metrics(&node, "quiescent metrics", |m| {
-        m.inference_active == 0 && m.connections_active == 0
+        m.inference_active == 0 && m.streams_active == 0 && m.connections_active == 1
     })
     .await;
     assert_eq!(snapshot.inference_started_total, 2);
@@ -1437,5 +1441,9 @@ async fn load_style_caps_and_metrics_accounting() {
     .await;
     assert_eq!(snapshot.inference_started_total, 3);
     client.close().await;
+    wait_metrics(&node, "connection released after client close", |m| {
+        m.connections_active == 0
+    })
+    .await;
     node.shutdown().await.expect("shutdown");
 }

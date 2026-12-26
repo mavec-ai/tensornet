@@ -7,6 +7,7 @@ use iroh::endpoint::{QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
 
 use crate::abuse::AbuseConfig;
+use crate::pool::ConnectionPoolConfig;
 use crate::{
     ALPN_DIRECTORY, ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_MESH_MUX, ALPN_DIRECTORY_MUX,
     ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH, ALPN_INFERENCE_MESH_MUX,
@@ -196,6 +197,8 @@ pub struct IrohClientConfig {
     pub straggler_grace: Duration,
     /// Overall upper bound for one directory query across all peers.
     pub directory_timeout: Duration,
+    /// Bounded multiplexed connection pool configuration.
+    pub pool: ConnectionPoolConfig,
 }
 
 impl Default for IrohClientConfig {
@@ -207,6 +210,7 @@ impl Default for IrohClientConfig {
             infer_timeout: DEFAULT_INFER_TIMEOUT,
             straggler_grace: DEFAULT_STRAGGLER_GRACE,
             directory_timeout: DEFAULT_DIRECTORY_TIMEOUT,
+            pool: ConnectionPoolConfig::default(),
         }
     }
 }
@@ -225,6 +229,7 @@ impl IrohClientConfig {
                     .to_owned(),
             ));
         }
+        self.pool.validate()?;
         Ok(())
     }
 }
@@ -345,6 +350,26 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(bad_client.validate(), Err(IrohError::Config(_))));
+        let mut bad_pool_idle = IrohClientConfig::default();
+        bad_pool_idle.pool.idle_timeout = Duration::ZERO;
+        match bad_pool_idle.validate() {
+            Err(IrohError::Config(message)) => {
+                assert_eq!(message, "pool.idle_timeout must be positive");
+            }
+            other => panic!("expected pool idle config error, got {other:?}"),
+        }
+        let mut bad_pool_max = IrohClientConfig::default();
+        bad_pool_max.pool.max_connections = 0;
+        match bad_pool_max.validate() {
+            Err(IrohError::Config(message)) => {
+                assert_eq!(message, "pool.max_connections must be at least 1");
+            }
+            other => panic!("expected pool max config error, got {other:?}"),
+        }
+        assert_eq!(
+            IrohClientConfig::default().pool,
+            ConnectionPoolConfig::default()
+        );
         let bad_online = EndpointOptions {
             online_timeout: Duration::ZERO,
             ..Default::default()

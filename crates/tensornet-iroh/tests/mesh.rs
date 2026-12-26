@@ -2,7 +2,7 @@
 //! revocation floors and public/mesh isolation over localhost QUIC.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,7 +14,8 @@ use tensornet_crypto::Identity;
 use tensornet_engine::{Engine, MockEngine, mock_model};
 use tensornet_iroh::mesh::{
     MeshAuth, MeshDirectoryMessage, MeshSyncRequest, encode_mesh_directory_frame,
-    read_mesh_directory_frame, write_mesh_auth_frame, write_mesh_directory_frame,
+    read_mesh_auth_frame, read_mesh_directory_frame, write_mesh_auth_frame,
+    write_mesh_directory_frame,
 };
 use tensornet_iroh::{
     ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_MESH_MUX, ALPN_DIRECTORY_MUX, ALPN_DIRECTORY_V2,
@@ -27,16 +28,16 @@ use tensornet_iroh::{
 use tensornet_ledger::Ledger;
 use tensornet_net::{
     DEFAULT_MANIFEST_TTL_MS, DeltaSender, Directory, InferRequest, InferResponse,
-    MANIFEST_SCHEMA_V1, MAX_MESH_MEMBERS, MAX_MESH_REVOCATION_TOMBSTONES, MAX_MESH_REVOCATIONS,
-    MESH_SCHEMA_V1, ManifestSource, MeshDelegation, MeshDirectoryView, MeshId, MeshInvite,
-    MeshMember, MeshRevocation, MeshRevocationSubject, NetError, NodeManifest, NodeService,
-    NodeTransport, RemoteError, RemoteErrorCode, RevocationReason, STREAM_CHANNEL_CAPACITY,
-    SignedMeshInvite, SignedMeshRevocation, SignedNodeManifest, WireBody, WireFrame, read_frame,
-    unix_ms_now, write_frame,
+    MANIFEST_SCHEMA_V1, MAX_CHUNK_BYTES, MAX_MESH_MEMBERS, MAX_MESH_REVOCATION_TOMBSTONES,
+    MAX_MESH_REVOCATIONS, MESH_SCHEMA_V1, ManifestSource, MeshDelegation, MeshDirectoryView,
+    MeshId, MeshInvite, MeshMember, MeshRevocation, MeshRevocationSubject, NetError, NodeManifest,
+    NodeService, NodeTransport, RemoteError, RemoteErrorCode, RevocationReason,
+    STREAM_CHANNEL_CAPACITY, SignedMeshInvite, SignedMeshRevocation, SignedNodeManifest,
+    StreamChunk, WireBody, WireFrame, read_frame, split_text_chunks, unix_ms_now, write_frame,
 };
 use tensornet_node::{ChatRequest, Coordinator, Worker};
 use tensornet_trust::AuditSelector;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
 fn offline_endpoint_options() -> EndpointOptions {
     EndpointOptions {
@@ -55,6 +56,7 @@ fn offline_client_config() -> IrohClientConfig {
         infer_timeout: Duration::from_secs(15),
         straggler_grace: Duration::from_millis(1_500),
         directory_timeout: Duration::from_secs(15),
+        pool: Default::default(),
     }
 }
 
@@ -2332,11 +2334,16 @@ async fn mesh_auth_rate_limit_rejects_before_auth_and_recovers() {
     let error = client
         .directory_view()
         .await
-        .expect_err("second mesh auth connection must be rate limited");
-    assert!(
-        matches!(error, NetError::Transport(_)),
-        "pre-auth close surfaces as transport error, got {error:?}"
-    );
+        .expect_err("second mesh auth stream must be rate limited");
+    match error {
+        NetError::Transport(message) => {
+            assert!(
+                message.contains("mesh auth rate limit exceeded"),
+                "structured pre-auth denial must surface in the directory error: {message}"
+            );
+        }
+        other => panic!("expected directory transport error, got {other:?}"),
+    }
     let snapshot = node.metrics();
     assert_eq!(snapshot.mesh_auth_attempts_total, 2);
     assert_eq!(snapshot.mesh_auth_rate_limited_total, 1);
@@ -3279,5 +3286,300 @@ async fn mesh_mux_directory_pre_auth_overload_is_stream_scoped() {
     assert_eq!(snapshot.mesh_auth_denied_total, 0);
     connection.close(0u32.into(), b"done");
     raw.close().await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn mesh_client_mux_pre_auth_rate_denial_is_structured_remote_error() {
+    let now = unix_ms_now().expect("clock");
+    let authority = authority_seed(233);
+    let seed = 156u8;
+    let mut config = offline_server_config();
+    config.abuse.mesh_auth_rate = rate_limit(bucket(64, 60_000), bucket(1, 2_000));
+    let (node, _worker, invite) = start_mesh_node_with_config(seed, &authority, now, config).await;
+    let node_id = node.node_id();
+    let client = delegated_client(157, seed, invite, vec![node.addr()], Vec::new()).await;
+    client
+        .directory_view()
+        .await
+        .expect("mesh directory sync consumes the single auth token");
+
+    // Inference uses a second pooled mux connection; its per-stream pre-auth
+    // gate hits the exhausted key bucket and returns a structured Overloaded
+    // error with no request id instead of closing the connection.
+    let error = client
+        .infer(node_id, infer_request("rate-limited", 4))
+        .await
+        .expect_err("mesh auth rate limit must reject the inference stream");
+    match error {
+        NetError::Remote(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::Overloaded);
+            assert_eq!(remote.message, "mesh auth rate limit exceeded");
+            assert_eq!(remote.request_id, None);
+        }
+        other => panic!("expected structured remote overload error, got {other:?}"),
+    }
+    let snapshot = wait_mesh_metrics(&node, "structured pre-auth denial", |m| {
+        m.mesh_auth_attempts_total == 2 && m.mesh_auth_rate_limited_total == 1
+    })
+    .await;
+    assert_eq!(snapshot.inference_started_total, 0);
+    assert_eq!(snapshot.inference_abort_budget_rejected_total, 0);
+    assert_eq!(snapshot.connections_accepted_total, 2);
+    assert_eq!(snapshot.connections_active, 2);
+
+    // A second inference attempt reuses the same pooled connection (no new
+    // connection, no close) and is again denied per stream.
+    let second_error = client
+        .infer(node_id, infer_request("rate-limited-again", 4))
+        .await
+        .expect_err("mesh auth rate limit still exhausted");
+    match second_error {
+        NetError::Remote(remote) => {
+            assert_eq!(remote.code, RemoteErrorCode::Overloaded);
+            assert_eq!(remote.message, "mesh auth rate limit exceeded");
+            assert_eq!(remote.request_id, None);
+        }
+        other => panic!("expected structured remote overload error, got {other:?}"),
+    }
+    let snapshot = wait_mesh_metrics(&node, "second structured denial", |m| {
+        m.mesh_auth_attempts_total == 3 && m.mesh_auth_rate_limited_total == 2
+    })
+    .await;
+    assert_eq!(snapshot.connections_accepted_total, 2);
+    assert_eq!(snapshot.connections_active, 2);
+    let stats = client.pool_stats();
+    assert_eq!(stats.connections_opened_total, 2);
+    assert_eq!(stats.connections_reused_total, 1);
+    assert_eq!(stats.connections_open, 2);
+    client.close().await;
+    wait_mesh_metrics(&node, "mesh client connections closed", |m| {
+        m.connections_active == 0
+    })
+    .await;
+    node.shutdown().await.expect("shutdown node");
+}
+
+struct RawLegacyMeshInferHandler {
+    worker: Arc<Worker>,
+    connections: Arc<AtomicUsize>,
+    streaming: bool,
+}
+
+impl std::fmt::Debug for RawLegacyMeshInferHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RawLegacyMeshInferHandler")
+    }
+}
+
+impl ProtocolHandler for RawLegacyMeshInferHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+            return Ok(());
+        };
+        let Ok(Some(_auth)) = read_mesh_auth_frame(&mut recv).await else {
+            return Ok(());
+        };
+        let Ok(Some(frame)) = read_frame(&mut recv).await else {
+            return Ok(());
+        };
+        let WireBody::Request(request) = frame.body else {
+            return Ok(());
+        };
+        let request_id = request.request_id.clone();
+        if self.streaming {
+            let (delta_tx, mut delta_rx) = mpsc::channel::<String>(64);
+            let worker = Arc::clone(&self.worker);
+            let service =
+                tokio::spawn(async move { worker.handle_infer_stream(request, delta_tx).await });
+            while let Some(delta) = delta_rx.recv().await {
+                if delta.is_empty() {
+                    continue;
+                }
+                for piece in split_text_chunks(&delta, MAX_CHUNK_BYTES) {
+                    let chunk = WireFrame::new(WireBody::StreamChunk(StreamChunk {
+                        request_id: request_id.clone(),
+                        delta: piece.to_owned(),
+                    }));
+                    if write_frame(&mut send, &chunk).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            let result = service.await.expect("raw legacy mesh streaming task");
+            let terminal = match result {
+                Ok(response) => WireFrame::new(WireBody::Response(Box::new(response))),
+                Err(error) => {
+                    let (code, message) = match error {
+                        NetError::Handler(message) => (RemoteErrorCode::HandlerFailed, message),
+                        other => (RemoteErrorCode::Internal, other.to_string()),
+                    };
+                    WireFrame::new(WireBody::Error(RemoteError::new(
+                        Some(request_id),
+                        code,
+                        message,
+                    )))
+                }
+            };
+            let _ = write_frame(&mut send, &terminal).await;
+        } else {
+            let terminal = match self.worker.handle_infer(request).await {
+                Ok(response) => WireFrame::new(WireBody::Response(Box::new(response))),
+                Err(error) => {
+                    let (code, message) = match error {
+                        NetError::Handler(message) => (RemoteErrorCode::HandlerFailed, message),
+                        other => (RemoteErrorCode::Internal, other.to_string()),
+                    };
+                    WireFrame::new(WireBody::Error(RemoteError::new(
+                        Some(request_id),
+                        code,
+                        message,
+                    )))
+                }
+            };
+            let _ = write_frame(&mut send, &terminal).await;
+        }
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(150), connection.closed()).await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn mesh_client_falls_back_to_legacy_mesh_inference_alpns() {
+    let now = unix_ms_now().expect("clock");
+    let authority = authority_seed(246);
+
+    // Non-streaming legacy mesh ALPN fallback (mux ALPN rejected at handshake).
+    let (node, worker, invite) = start_mesh_node(
+        158,
+        &authority,
+        now,
+        DEFAULT_MANIFEST_TTL_MS,
+        158,
+        Vec::new(),
+    )
+    .await;
+    let cache = node.mesh_cache_handle().expect("mesh cache handle");
+    node.shutdown().await.expect("shutdown mesh node");
+    let endpoint = raw_endpoint(158, vec![ALPN_INFERENCE_MESH.to_vec()]).await;
+    let addr = endpoint.addr();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let router = Router::builder(endpoint)
+        .accept(
+            ALPN_INFERENCE_MESH,
+            RawLegacyMeshInferHandler {
+                worker: Arc::clone(&worker),
+                connections: Arc::clone(&connections),
+                streaming: false,
+            },
+        )
+        .spawn();
+    let client = delegated_client_with_cache(225, 158, invite, vec![addr], Vec::new(), cache).await;
+    let node_id = node_id_of(158);
+    for prompt in ["mesh-legacy-one", "mesh-legacy-two"] {
+        let response = client
+            .infer(node_id, infer_request(prompt, 4))
+            .await
+            .expect("legacy mesh inference fallback");
+        assert!(!response.output.is_empty());
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    let stats = client.pool_stats();
+    assert_eq!(stats.connections_opened_total, 0);
+    assert_eq!(stats.connections_open, 0);
+    client.close().await;
+    router
+        .shutdown()
+        .await
+        .expect("shutdown legacy mesh router");
+
+    // Streaming legacy mesh ALPN fallback.
+    let (node, worker, invite) = start_mesh_node(
+        159,
+        &authority,
+        now,
+        DEFAULT_MANIFEST_TTL_MS,
+        159,
+        Vec::new(),
+    )
+    .await;
+    let cache = node.mesh_cache_handle().expect("mesh cache handle");
+    node.shutdown().await.expect("shutdown mesh node");
+    let endpoint = raw_endpoint(159, vec![ALPN_INFERENCE_STREAM_MESH.to_vec()]).await;
+    let addr = endpoint.addr();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let router = Router::builder(endpoint)
+        .accept(
+            ALPN_INFERENCE_STREAM_MESH,
+            RawLegacyMeshInferHandler {
+                worker: Arc::clone(&worker),
+                connections: Arc::clone(&connections),
+                streaming: true,
+            },
+        )
+        .spawn();
+    let client = delegated_client_with_cache(226, 159, invite, vec![addr], Vec::new(), cache).await;
+    let node_id = node_id_of(159);
+    for prompt in ["mesh-legacy-stream-one", "mesh-legacy-stream-two"] {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let drain = tokio::spawn(async move {
+            let mut output = String::new();
+            while let Some(piece) = rx.recv().await {
+                output.push_str(&piece);
+            }
+            output
+        });
+        let response = client
+            .infer_stream(node_id, infer_request(prompt, 4), tx)
+            .await
+            .expect("legacy mesh streaming fallback");
+        let output = drain.await.expect("drain join");
+        assert_eq!(response.output, output);
+        assert!(!output.is_empty());
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    let stats = client.pool_stats();
+    assert_eq!(stats.connections_opened_total, 0);
+    assert_eq!(stats.connections_open, 0);
+    client.close().await;
+    router
+        .shutdown()
+        .await
+        .expect("shutdown legacy mesh streaming router");
+}
+
+#[tokio::test]
+async fn mesh_closed_pool_directory_does_not_probe_legacy() {
+    let now = unix_ms_now().expect("clock");
+    let authority = authority_seed(247);
+    let seed = 160u8;
+    let (node, _worker, invite) = start_mesh_node(
+        seed,
+        &authority,
+        now,
+        DEFAULT_MANIFEST_TTL_MS,
+        seed,
+        Vec::new(),
+    )
+    .await;
+    let client = delegated_client(227, seed, invite, vec![node.addr()], Vec::new()).await;
+    client.close().await;
+    let error = client
+        .directory_view()
+        .await
+        .expect_err("closed pool must fail mesh directory acquire");
+    match error {
+        NetError::Transport(message) => {
+            assert!(message.contains("connection pool is closed"), "{message}");
+        }
+        other => panic!("expected closed pool transport error, got {other:?}"),
+    }
+    let snapshot = node.metrics();
+    assert_eq!(
+        snapshot.connections_accepted_total, 0,
+        "closed pool must not probe legacy mesh directory ALPN"
+    );
     node.shutdown().await.expect("shutdown node");
 }

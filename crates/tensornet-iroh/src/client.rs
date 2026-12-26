@@ -1,13 +1,13 @@
 //! iroh client implementing `Directory` and `NodeTransport`.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use tensornet_core::NodeId;
+use tensornet_core::{NodeId, RequestId};
 use tensornet_net::{
     DeltaSender, Directory, DirectoryCache, DirectoryView, InferRequest, InferResponse,
     MAX_OUTPUT_BYTES, MeshDelegation, MeshDirectoryCache, NetError, NodeTransport, ObserveOutcome,
@@ -25,9 +25,12 @@ use crate::mesh::{
     MeshAuth, MeshCacheHandle, MeshDirectoryMessage, MeshSyncRequest, encode_mesh_directory_frame,
     pack_mesh_view, read_mesh_directory_frame, write_mesh_auth_frame, write_mesh_directory_frame,
 };
+use crate::pool::{ConnectionPool, ConnectionPoolStats, PoolLease};
 use crate::{
-    ALPN_DIRECTORY, ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH,
-    ALPN_INFERENCE_STREAM, ALPN_INFERENCE_STREAM_MESH, IrohError,
+    ALPN_DIRECTORY, ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_MESH_MUX, ALPN_DIRECTORY_MUX,
+    ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH, ALPN_INFERENCE_MESH_MUX,
+    ALPN_INFERENCE_MUX, ALPN_INFERENCE_STREAM, ALPN_INFERENCE_STREAM_MESH,
+    ALPN_INFERENCE_STREAM_MESH_MUX, ALPN_INFERENCE_STREAM_MUX, IrohError,
 };
 
 /// Configuration for a private-mesh client.
@@ -64,12 +67,62 @@ fn mesh_own_membership_valid(mesh: &MeshClientState, now: u64) -> bool {
 /// address book (used by [`NodeTransport::infer`]); [`Self::add_peer`] updates
 /// both. A bounded [`DirectoryCache`] persists freshness and revocation state
 /// across directory queries.
+///
+/// Public and mesh RPCs prefer multiplexed connections from a bounded
+/// [`crate::ConnectionPoolConfig`] pool and fall back unpooled to legacy ALPNs
+/// only when the initial multiplex ALPN connect is rejected.
 pub struct IrohClient {
     endpoint: Endpoint,
     config: IrohClientConfig,
+    pool: Arc<ConnectionPool>,
     peers: RwLock<BTreeMap<NodeId, EndpointAddr>>,
     directory: Mutex<DirectoryCache>,
     mesh: Option<MeshClientState>,
+}
+
+/// Resets the request send half and stops recv if an exchange ends early
+/// (timeout, cancellation, protocol error) before a terminal frame. Keeping
+/// the pooled connection open is only safe when an abandoned stream does not
+/// retain QUIC stream credit or truncated request state.
+struct ClientStreamGuard {
+    send: Option<SendStream>,
+    recv: Option<RecvStream>,
+    completed: bool,
+}
+
+impl ClientStreamGuard {
+    fn new(send: SendStream, recv: RecvStream) -> Self {
+        Self {
+            send: Some(send),
+            recv: Some(recv),
+            completed: false,
+        }
+    }
+
+    fn send_mut(&mut self) -> &mut SendStream {
+        self.send.as_mut().expect("send stream present")
+    }
+
+    fn recv_mut(&mut self) -> &mut RecvStream {
+        self.recv.as_mut().expect("recv stream present")
+    }
+
+    fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for ClientStreamGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Some(send) = self.send.as_mut() {
+                let _ = send.reset(0u32.into());
+            }
+            if let Some(recv) = self.recv.as_mut() {
+                let _ = recv.stop(0u32.into());
+            }
+        }
+    }
 }
 
 fn endpoint_id_of(node: NodeId) -> Result<EndpointId, NetError> {
@@ -128,6 +181,11 @@ impl IrohClient {
     ) -> Result<Self, IrohError> {
         config.validate()?;
         let endpoint = bind_endpoint(secret_key, &config.endpoint).await?;
+        let pool = Arc::new(ConnectionPool::new(
+            endpoint.clone(),
+            config.connect_timeout,
+            config.pool.clone(),
+        ));
         let mut peers = BTreeMap::new();
         for addr in bootstraps {
             peers.insert(NodeId::new(*addr.id.as_bytes()), addr);
@@ -135,6 +193,7 @@ impl IrohClient {
         Ok(Self {
             endpoint,
             config,
+            pool,
             peers: RwLock::new(peers),
             directory: Mutex::new(DirectoryCache::new()),
             mesh: None,
@@ -238,6 +297,11 @@ impl IrohClient {
             }
         }
         let endpoint = bind_endpoint_with_alpns(secret_key, &config.endpoint, MESH_ALPNS).await?;
+        let pool = Arc::new(ConnectionPool::new(
+            endpoint.clone(),
+            config.connect_timeout,
+            config.pool.clone(),
+        ));
         let mut peers = BTreeMap::new();
         for addr in bootstraps {
             peers.insert(NodeId::new(*addr.id.as_bytes()), addr);
@@ -245,6 +309,7 @@ impl IrohClient {
         Ok(Self {
             endpoint,
             config,
+            pool,
             peers: RwLock::new(peers),
             directory: Mutex::new(DirectoryCache::new()),
             mesh: Some(MeshClientState {
@@ -265,6 +330,12 @@ impl IrohClient {
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
+    }
+
+    /// Snapshot of client connection-pool statistics.
+    #[must_use]
+    pub fn pool_stats(&self) -> ConnectionPoolStats {
+        self.pool.stats()
     }
 
     /// Registers or replaces a peer as both a directory bootstrap and a dial
@@ -324,91 +395,148 @@ impl IrohClient {
         }
     }
 
-    /// Closes the client endpoint (idempotent; safe even while other clones
-    /// of an enclosing `Arc<IrohClient>` still exist).
+    /// Closes all pooled connections and the client endpoint (idempotent; safe
+    /// even while other clones of an enclosing `Arc<IrohClient>` still exist).
     pub async fn close(&self) {
+        self.pool.close_all();
         self.endpoint.close().await;
     }
 
-    async fn connect_peer(
+    /// Opens one mux stream on `lease`, retrying exactly once on a fresh
+    /// connection if `lease` was reused and `open_bi` failed (for example the
+    /// server idle-closed the pooled connection). A fresh lease failure never
+    /// reconnects. All errors are mapped to `IrohError::Io` so callers cannot
+    /// mistake a post-connect failure for initial ALPN connect rejection.
+    async fn open_mux_stream(
         &self,
+        lease: PoolLease,
+        node: NodeId,
         addr: &EndpointAddr,
-        alpn: &[u8],
-    ) -> Result<Connection, IrohError> {
-        match tokio::time::timeout(
-            self.config.connect_timeout,
-            self.endpoint.connect(addr.clone(), alpn),
-        )
-        .await
-        {
-            Ok(Ok(connection)) => Ok(connection),
-            Ok(Err(err)) => Err(IrohError::Connect(err.to_string())),
+        alpn: &'static [u8],
+        context: &str,
+    ) -> Result<(PoolLease, SendStream, RecvStream), IrohError> {
+        match lease.connection().open_bi().await {
+            Ok((send, recv)) => Ok((lease, send, recv)),
+            Err(first_error) => {
+                let reused = lease.reused();
+                self.pool.invalidate(&lease);
+                drop(lease);
+                if !reused {
+                    return Err(IrohError::Io(format!("{context}: {first_error}")));
+                }
+                let lease =
+                    self.pool.acquire(node, addr, alpn).await.map_err(|err| {
+                        IrohError::Io(format!("{context}: reacquire failed: {err}"))
+                    })?;
+                match lease.connection().open_bi().await {
+                    Ok((send, recv)) => Ok((lease, send, recv)),
+                    Err(second_error) => {
+                        self.pool.invalidate(&lease);
+                        drop(lease);
+                        Err(IrohError::Io(format!("{context}: {second_error}")))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn directory_v2_mux(
+        &self,
+        bootstrap: &EndpointAddr,
+        bootstrap_node: NodeId,
+        lease: PoolLease,
+    ) -> Result<(), IrohError> {
+        let work = async {
+            let (_lease, send, recv) = self
+                .open_mux_stream(
+                    lease,
+                    bootstrap_node,
+                    bootstrap,
+                    ALPN_DIRECTORY_MUX,
+                    "open directory stream failed",
+                )
+                .await?;
+            let mut guard = ClientStreamGuard::new(send, recv);
+            self.sync_v2_exchange(&mut guard, bootstrap_node).await
+        };
+        match tokio::time::timeout(self.config.manifest_timeout, work).await {
+            Ok(result) => result,
             Err(_) => Err(IrohError::Timeout(format!(
-                "connect timed out after {:?}",
-                self.config.connect_timeout
+                "directory sync timed out after {:?}",
+                self.config.manifest_timeout
             ))),
         }
     }
 
-    async fn sync_v2_on_connection(
+    async fn sync_v2_exchange(
+        &self,
+        guard: &mut ClientStreamGuard,
+        bootstrap_node: NodeId,
+    ) -> Result<(), IrohError> {
+        let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
+        let offers = {
+            let cache = lock_directory(&self.directory);
+            cache.directory_view_at(now)
+        };
+        let offers = pack_directory_view(offers, None, |candidate| {
+            encode_directory_v2_frame(&DirectoryMessageV2::SyncRequest(candidate.clone()))
+                .map(|_| ())
+        })
+        .map_err(|err| {
+            IrohError::Protocol(format!("could not pack directory sync request: {err}"))
+        })?;
+        write_directory_v2_frame(guard.send_mut(), &DirectoryMessageV2::SyncRequest(offers))
+            .await
+            .map_err(map_directory_wire)?;
+        guard
+            .send_mut()
+            .finish()
+            .map_err(|err| IrohError::Io(format!("finish directory stream failed: {err}")))?;
+        let message = read_directory_v2_frame(guard.recv_mut())
+            .await
+            .map_err(map_directory_wire)?;
+        guard.complete();
+        match message {
+            Some(DirectoryMessageV2::SyncResponse(view)) => {
+                let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
+                let own_manifest = view.manifests.iter().any(|manifest| {
+                    manifest.manifest.node_id == bootstrap_node && manifest.verify_at(now).is_ok()
+                });
+                let own_revocation = view.revocations.iter().any(|revocation| {
+                    revocation.revocation.node_id == bootstrap_node
+                        && revocation.verify_at(now).is_ok()
+                });
+                if !own_manifest && !own_revocation {
+                    return Err(IrohError::Protocol(
+                        "bootstrap response did not include its own valid signed manifest or revocation"
+                            .to_owned(),
+                    ));
+                }
+                lock_directory(&self.directory).merge_records(view, now);
+                Ok(())
+            }
+            Some(DirectoryMessageV2::Error(remote)) => Err(IrohError::Remote(remote)),
+            Some(DirectoryMessageV2::SyncRequest(_)) => Err(IrohError::Protocol(
+                "peer answered a directory sync request with a directory sync request".to_owned(),
+            )),
+            None => Err(IrohError::Protocol(
+                "connection closed before directory sync response".to_owned(),
+            )),
+        }
+    }
+
+    async fn directory_v2_legacy(
         &self,
         connection: Connection,
         bootstrap_node: NodeId,
     ) -> Result<(), IrohError> {
         let work = async {
-            let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
-            let offers = {
-                let cache = lock_directory(&self.directory);
-                cache.directory_view_at(now)
-            };
-            let offers = pack_directory_view(offers, None, |candidate| {
-                encode_directory_v2_frame(&DirectoryMessageV2::SyncRequest(candidate.clone()))
-                    .map(|_| ())
-            })
-            .map_err(|err| {
-                IrohError::Protocol(format!("could not pack directory sync request: {err}"))
-            })?;
-            let (mut send, mut recv) = connection
+            let (send, recv) = connection
                 .open_bi()
                 .await
                 .map_err(|err| IrohError::Io(format!("open directory stream failed: {err}")))?;
-            write_directory_v2_frame(&mut send, &DirectoryMessageV2::SyncRequest(offers))
-                .await
-                .map_err(map_directory_wire)?;
-            send.finish()
-                .map_err(|err| IrohError::Io(format!("finish directory stream failed: {err}")))?;
-            let message = read_directory_v2_frame(&mut recv)
-                .await
-                .map_err(map_directory_wire)?;
-            match message {
-                Some(DirectoryMessageV2::SyncResponse(view)) => {
-                    let now = unix_ms_now().map_err(|err| IrohError::Manifest(err.to_string()))?;
-                    let own_manifest = view.manifests.iter().any(|manifest| {
-                        manifest.manifest.node_id == bootstrap_node
-                            && manifest.verify_at(now).is_ok()
-                    });
-                    let own_revocation = view.revocations.iter().any(|revocation| {
-                        revocation.revocation.node_id == bootstrap_node
-                            && revocation.verify_at(now).is_ok()
-                    });
-                    if !own_manifest && !own_revocation {
-                        return Err(IrohError::Protocol(
-                            "bootstrap response did not include its own valid signed manifest or revocation"
-                                .to_owned(),
-                        ));
-                    }
-                    lock_directory(&self.directory).merge_records(view, now);
-                    Ok(())
-                }
-                Some(DirectoryMessageV2::Error(remote)) => Err(IrohError::Remote(remote)),
-                Some(DirectoryMessageV2::SyncRequest(_)) => Err(IrohError::Protocol(
-                    "peer answered a directory sync request with a directory sync request"
-                        .to_owned(),
-                )),
-                None => Err(IrohError::Protocol(
-                    "connection closed before directory sync response".to_owned(),
-                )),
-            }
+            let mut guard = ClientStreamGuard::new(send, recv);
+            self.sync_v2_exchange(&mut guard, bootstrap_node).await
         };
         let outcome = tokio::time::timeout(self.config.manifest_timeout, work).await;
         connection.close(0u32.into(), b"done");
@@ -422,20 +550,27 @@ impl IrohClient {
     }
 
     async fn sync_v1_from(&self, bootstrap: &EndpointAddr) -> Result<(), IrohError> {
-        let connection = self.connect_peer(bootstrap, ALPN_DIRECTORY).await?;
+        let connection = self
+            .pool
+            .connect_unpooled(bootstrap, ALPN_DIRECTORY)
+            .await?;
         let work = async {
-            let (mut send, mut recv) = connection
+            let (send, recv) = connection
                 .open_bi()
                 .await
                 .map_err(|err| IrohError::Io(format!("open directory stream failed: {err}")))?;
-            write_directory_frame(&mut send, &DirectoryMessage::ManifestRequest)
+            let mut guard = ClientStreamGuard::new(send, recv);
+            write_directory_frame(guard.send_mut(), &DirectoryMessage::ManifestRequest)
                 .await
                 .map_err(map_directory_wire)?;
-            send.finish()
+            guard
+                .send_mut()
+                .finish()
                 .map_err(|err| IrohError::Io(format!("finish directory stream failed: {err}")))?;
-            let message = read_directory_frame(&mut recv)
+            let message = read_directory_frame(guard.recv_mut())
                 .await
                 .map_err(map_directory_wire)?;
+            guard.complete();
             let manifests = match message {
                 Some(DirectoryMessage::ManifestResponse(manifests)) => manifests,
                 Some(DirectoryMessage::Error(remote)) => return Err(IrohError::Remote(remote)),
@@ -490,84 +625,82 @@ impl IrohClient {
 
     async fn fetch_directory_from(&self, bootstrap: &EndpointAddr) -> Result<(), IrohError> {
         let bootstrap_node = NodeId::new(*bootstrap.id.as_bytes());
-        match self.connect_peer(bootstrap, ALPN_DIRECTORY_V2).await {
-            Ok(connection) => self.sync_v2_on_connection(connection, bootstrap_node).await,
-            Err(v2_error) => match self.sync_v1_from(bootstrap).await {
-                Ok(()) => Ok(()),
-                Err(v1_error) => Err(IrohError::Connect(format!(
-                    "v2 directory: {v2_error}; v1 fallback: {v1_error}"
-                ))),
-            },
+        match self
+            .pool
+            .acquire(bootstrap_node, bootstrap, ALPN_DIRECTORY_MUX)
+            .await
+        {
+            Ok(lease) => {
+                self.directory_v2_mux(bootstrap, bootstrap_node, lease)
+                    .await
+            }
+            Err(IrohError::Connect(mux_error)) => {
+                match self
+                    .pool
+                    .connect_unpooled(bootstrap, ALPN_DIRECTORY_V2)
+                    .await
+                {
+                    Ok(connection) => self.directory_v2_legacy(connection, bootstrap_node).await,
+                    Err(IrohError::Connect(v2_error)) => match self.sync_v1_from(bootstrap).await {
+                        Ok(()) => Ok(()),
+                        Err(v1_error) => Err(IrohError::Connect(format!(
+                            "v2 directory: {mux_error}; legacy v2: {v2_error}; v1 fallback: {v1_error}"
+                        ))),
+                    },
+                    Err(other) => Err(other),
+                }
+            }
+            Err(other) => Err(other),
         }
     }
 
-    async fn fetch_mesh_directory_from(
+    async fn mesh_directory_mux(
         &self,
         mesh: &MeshClientState,
         bootstrap: &EndpointAddr,
+        bootstrap_node: NodeId,
+        lease: PoolLease,
     ) -> Result<(), IrohError> {
-        let bootstrap_node = NodeId::new(*bootstrap.id.as_bytes());
-        let connection = self.connect_peer(bootstrap, ALPN_DIRECTORY_MESH).await?;
         let work = async {
-            let now = unix_ms_now().map_err(|err| IrohError::Mesh(err.to_string()))?;
-            let offers = mesh.cache.lock().directory_view_at(now);
-            let packed_offers = pack_mesh_view(offers, None, |candidate| {
-                encode_mesh_directory_frame(&MeshDirectoryMessage::SyncRequest(MeshSyncRequest {
-                    delegation: mesh.delegation.clone(),
-                    offers: candidate.clone(),
-                }))
-                .map(|_| ())
-            })
-            .map_err(|err| {
-                IrohError::Protocol(format!("could not pack mesh directory sync request: {err}"))
-            })?;
-            let request = MeshDirectoryMessage::SyncRequest(MeshSyncRequest {
-                delegation: mesh.delegation.clone(),
-                offers: packed_offers,
-            });
-            let (mut send, mut recv) = connection.open_bi().await.map_err(|err| {
+            let (_lease, send, recv) = self
+                .open_mux_stream(
+                    lease,
+                    bootstrap_node,
+                    bootstrap,
+                    ALPN_DIRECTORY_MESH_MUX,
+                    "open mesh directory stream failed",
+                )
+                .await?;
+            let mut guard = ClientStreamGuard::new(send, recv);
+            self.mesh_directory_exchange(mesh, bootstrap_node, &mut guard)
+                .await
+        };
+        match tokio::time::timeout(self.config.manifest_timeout, work).await {
+            Ok(result) => result,
+            Err(_) => Err(IrohError::Timeout(format!(
+                "mesh directory sync timed out after {:?}",
+                self.config.manifest_timeout
+            ))),
+        }
+    }
+
+    async fn mesh_directory_legacy(
+        &self,
+        mesh: &MeshClientState,
+        bootstrap: &EndpointAddr,
+        bootstrap_node: NodeId,
+    ) -> Result<(), IrohError> {
+        let connection = self
+            .pool
+            .connect_unpooled(bootstrap, ALPN_DIRECTORY_MESH)
+            .await?;
+        let work = async {
+            let (send, recv) = connection.open_bi().await.map_err(|err| {
                 IrohError::Io(format!("open mesh directory stream failed: {err}"))
             })?;
-            write_mesh_directory_frame(&mut send, &request)
+            let mut guard = ClientStreamGuard::new(send, recv);
+            self.mesh_directory_exchange(mesh, bootstrap_node, &mut guard)
                 .await
-                .map_err(map_directory_wire)?;
-            send.finish().map_err(|err| {
-                IrohError::Io(format!("finish mesh directory stream failed: {err}"))
-            })?;
-            let message = read_mesh_directory_frame(&mut recv)
-                .await
-                .map_err(map_directory_wire)?;
-            match message {
-                Some(MeshDirectoryMessage::SyncResponse(view)) => {
-                    if view.mesh_id != mesh.invite.mesh_id() {
-                        return Err(IrohError::Protocol(
-                            "mesh directory response mesh id mismatch".to_owned(),
-                        ));
-                    }
-                    let now = unix_ms_now().map_err(|err| IrohError::Mesh(err.to_string()))?;
-                    let own_member = view
-                        .verified_members_at(now)
-                        .iter()
-                        .any(|member| member.node_id() == bootstrap_node);
-                    if !own_member {
-                        return Err(IrohError::Protocol(
-                            "mesh directory response did not include the bootstrap's own valid membership"
-                                .to_owned(),
-                        ));
-                    }
-                    mesh.cache.lock().merge_view(view, now).map_err(|err| {
-                        IrohError::Protocol(format!("mesh directory merge failed: {err}"))
-                    })?;
-                    Ok(())
-                }
-                Some(MeshDirectoryMessage::Error(remote)) => Err(IrohError::Remote(remote)),
-                Some(MeshDirectoryMessage::SyncRequest(_)) => Err(IrohError::Protocol(
-                    "peer answered a mesh directory sync request with a sync request".to_owned(),
-                )),
-                None => Err(IrohError::Protocol(
-                    "connection closed before mesh directory response".to_owned(),
-                )),
-            }
         };
         let outcome = tokio::time::timeout(self.config.manifest_timeout, work).await;
         connection.close(0u32.into(), b"done");
@@ -577,6 +710,103 @@ impl IrohClient {
                 "mesh directory sync timed out after {:?}",
                 self.config.manifest_timeout
             ))),
+        }
+    }
+
+    async fn mesh_directory_exchange(
+        &self,
+        mesh: &MeshClientState,
+        bootstrap_node: NodeId,
+        guard: &mut ClientStreamGuard,
+    ) -> Result<(), IrohError> {
+        let now = unix_ms_now().map_err(|err| IrohError::Mesh(err.to_string()))?;
+        let offers = mesh.cache.lock().directory_view_at(now);
+        let packed_offers = pack_mesh_view(offers, None, |candidate| {
+            encode_mesh_directory_frame(&MeshDirectoryMessage::SyncRequest(MeshSyncRequest {
+                delegation: mesh.delegation.clone(),
+                offers: candidate.clone(),
+            }))
+            .map(|_| ())
+        })
+        .map_err(|err| {
+            IrohError::Protocol(format!("could not pack mesh directory sync request: {err}"))
+        })?;
+        let request = MeshDirectoryMessage::SyncRequest(MeshSyncRequest {
+            delegation: mesh.delegation.clone(),
+            offers: packed_offers,
+        });
+        write_mesh_directory_frame(guard.send_mut(), &request)
+            .await
+            .map_err(map_directory_wire)?;
+        guard
+            .send_mut()
+            .finish()
+            .map_err(|err| IrohError::Io(format!("finish mesh directory stream failed: {err}")))?;
+        let message = read_mesh_directory_frame(guard.recv_mut())
+            .await
+            .map_err(map_directory_wire)?;
+        guard.complete();
+        match message {
+            Some(MeshDirectoryMessage::SyncResponse(view)) => {
+                if view.mesh_id != mesh.invite.mesh_id() {
+                    return Err(IrohError::Protocol(
+                        "mesh directory response mesh id mismatch".to_owned(),
+                    ));
+                }
+                let now = unix_ms_now().map_err(|err| IrohError::Mesh(err.to_string()))?;
+                let own_member = view
+                    .verified_members_at(now)
+                    .iter()
+                    .any(|member| member.node_id() == bootstrap_node);
+                if !own_member {
+                    return Err(IrohError::Protocol(
+                        "mesh directory response did not include the bootstrap's own valid membership"
+                            .to_owned(),
+                    ));
+                }
+                mesh.cache.lock().merge_view(view, now).map_err(|err| {
+                    IrohError::Protocol(format!("mesh directory merge failed: {err}"))
+                })?;
+                Ok(())
+            }
+            Some(MeshDirectoryMessage::Error(remote)) => Err(IrohError::Remote(remote)),
+            Some(MeshDirectoryMessage::SyncRequest(_)) => Err(IrohError::Protocol(
+                "peer answered a mesh directory sync request with a sync request".to_owned(),
+            )),
+            None => Err(IrohError::Protocol(
+                "connection closed before mesh directory response".to_owned(),
+            )),
+        }
+    }
+
+    async fn fetch_mesh_directory_from(
+        &self,
+        mesh: &MeshClientState,
+        bootstrap: &EndpointAddr,
+    ) -> Result<(), IrohError> {
+        let bootstrap_node = NodeId::new(*bootstrap.id.as_bytes());
+        match self
+            .pool
+            .acquire(bootstrap_node, bootstrap, ALPN_DIRECTORY_MESH_MUX)
+            .await
+        {
+            Ok(lease) => {
+                self.mesh_directory_mux(mesh, bootstrap, bootstrap_node, lease)
+                    .await
+            }
+            Err(IrohError::Connect(mux_error)) => {
+                match self
+                    .mesh_directory_legacy(mesh, bootstrap, bootstrap_node)
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(IrohError::Connect(legacy_error)) => Err(IrohError::Connect(format!(
+                        "mesh directory mux: {mux_error}; legacy: {legacy_error}"
+                    ))),
+                    Err(other) => Err(other),
+                }
+            }
+            Err(other) => Err(other),
         }
     }
 
@@ -654,6 +884,267 @@ impl IrohClient {
                 .collect(),
             revocations: Vec::new(),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn infer_mux_rpc(
+        &self,
+        node: NodeId,
+        addr: &EndpointAddr,
+        lease: PoolLease,
+        mesh_auth: Option<&MeshAuth>,
+        frame: &WireFrame,
+        request_id: &RequestId,
+        mux_alpn: &'static [u8],
+    ) -> Result<InferResponse, NetError> {
+        let work = async {
+            let (_lease, send, recv) = self
+                .open_mux_stream(lease, node, addr, mux_alpn, "open inference stream failed")
+                .await
+                .map_err(map_iroh_to_net)?;
+            let mut guard = ClientStreamGuard::new(send, recv);
+            self.infer_exchange(&mut guard, mesh_auth, frame, request_id)
+                .await
+        };
+        match tokio::time::timeout(self.config.infer_timeout, work).await {
+            Ok(result) => result,
+            Err(_) => Err(NetError::Transport(format!(
+                "inference request timed out after {:?}",
+                self.config.infer_timeout
+            ))),
+        }
+    }
+
+    async fn infer_exchange(
+        &self,
+        guard: &mut ClientStreamGuard,
+        mesh_auth: Option<&MeshAuth>,
+        frame: &WireFrame,
+        request_id: &RequestId,
+    ) -> Result<InferResponse, NetError> {
+        if let Some(auth) = mesh_auth {
+            write_mesh_auth_frame(guard.send_mut(), auth)
+                .await
+                .map_err(map_wire_io_to_net)?;
+        }
+        write_frame(guard.send_mut(), frame)
+            .await
+            .map_err(map_wire_io_to_net)?;
+        guard
+            .send_mut()
+            .finish()
+            .map_err(|err| NetError::Transport(format!("finish inference stream failed: {err}")))?;
+        let response_frame = match read_frame(guard.recv_mut())
+            .await
+            .map_err(map_wire_io_to_net)?
+        {
+            Some(frame) => {
+                guard.complete();
+                frame
+            }
+            None => {
+                return Err(NetError::Transport(
+                    "connection closed before inference response".to_owned(),
+                ));
+            }
+        };
+        match response_frame.body {
+            WireBody::Response(response) => {
+                if response.request_id != *request_id {
+                    return Err(NetError::Transport(
+                        "inference response request id mismatch".to_owned(),
+                    ));
+                }
+                Ok(*response)
+            }
+            WireBody::Error(remote) => Err(NetError::Remote(remote)),
+            WireBody::StreamChunk(_) => Err(NetError::Transport(
+                "unexpected stream chunk for non-streaming request".to_owned(),
+            )),
+            WireBody::Request(_) => Err(NetError::Transport(
+                "unexpected frame in inference response".to_owned(),
+            )),
+        }
+    }
+
+    async fn infer_legacy_connection(
+        &self,
+        connection: Connection,
+        mesh_auth: Option<&MeshAuth>,
+        frame: &WireFrame,
+        request_id: &RequestId,
+    ) -> Result<InferResponse, NetError> {
+        let work = async {
+            let (send, recv) = connection.open_bi().await.map_err(|err| {
+                NetError::Transport(format!("open inference stream failed: {err}"))
+            })?;
+            let mut guard = ClientStreamGuard::new(send, recv);
+            self.infer_exchange(&mut guard, mesh_auth, frame, request_id)
+                .await
+        };
+        let outcome = tokio::time::timeout(self.config.infer_timeout, work).await;
+        connection.close(0u32.into(), b"done");
+        match outcome {
+            Ok(result) => result,
+            Err(_) => Err(NetError::Transport(format!(
+                "inference request timed out after {:?}",
+                self.config.infer_timeout
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn infer_stream_mux_rpc(
+        &self,
+        node: NodeId,
+        addr: &EndpointAddr,
+        lease: PoolLease,
+        mesh_auth: Option<&MeshAuth>,
+        frame: &WireFrame,
+        request_id: &RequestId,
+        mux_alpn: &'static [u8],
+        deltas: DeltaSender,
+    ) -> Result<InferResponse, NetError> {
+        let work = async {
+            let (_lease, send, recv) = self
+                .open_mux_stream(
+                    lease,
+                    node,
+                    addr,
+                    mux_alpn,
+                    "open streaming inference stream failed",
+                )
+                .await
+                .map_err(map_iroh_to_net)?;
+            let mut guard = ClientStreamGuard::new(send, recv);
+            self.infer_stream_exchange(&mut guard, mesh_auth, frame, request_id, deltas)
+                .await
+        };
+        match tokio::time::timeout(self.config.infer_timeout, work).await {
+            Ok(result) => result,
+            Err(_) => Err(NetError::Transport(format!(
+                "inference request timed out after {:?}",
+                self.config.infer_timeout
+            ))),
+        }
+    }
+
+    async fn infer_stream_exchange(
+        &self,
+        guard: &mut ClientStreamGuard,
+        mesh_auth: Option<&MeshAuth>,
+        frame: &WireFrame,
+        request_id: &RequestId,
+        deltas: DeltaSender,
+    ) -> Result<InferResponse, NetError> {
+        if let Some(auth) = mesh_auth {
+            write_mesh_auth_frame(guard.send_mut(), auth)
+                .await
+                .map_err(map_wire_io_to_net)?;
+        }
+        write_frame(guard.send_mut(), frame)
+            .await
+            .map_err(map_wire_io_to_net)?;
+        guard.send_mut().finish().map_err(|err| {
+            NetError::Transport(format!("finish streaming inference stream failed: {err}"))
+        })?;
+        let mut assembled = String::new();
+        loop {
+            let next_frame = tokio::select! {
+                biased;
+                () = deltas.closed() => {
+                    return Err(NetError::Transport(
+                        "stream consumer disconnected".to_owned(),
+                    ));
+                }
+                frame = read_frame(guard.recv_mut()) => frame.map_err(map_wire_io_to_net)?,
+            };
+            let Some(next_frame) = next_frame else {
+                return Err(NetError::Transport(
+                    "connection closed before streamed inference completed".to_owned(),
+                ));
+            };
+            match next_frame.body {
+                WireBody::StreamChunk(chunk) => {
+                    if chunk.request_id != *request_id {
+                        return Err(NetError::Transport(
+                            "stream chunk request id mismatch".to_owned(),
+                        ));
+                    }
+                    if chunk.delta.is_empty() {
+                        return Err(NetError::Transport("empty stream chunk delta".to_owned()));
+                    }
+                    let total =
+                        assembled
+                            .len()
+                            .checked_add(chunk.delta.len())
+                            .ok_or_else(|| {
+                                NetError::Transport("streamed output size overflow".to_owned())
+                            })?;
+                    if total > MAX_OUTPUT_BYTES {
+                        return Err(NetError::Transport(format!(
+                            "streamed output exceeds {MAX_OUTPUT_BYTES} bytes"
+                        )));
+                    }
+                    assembled.push_str(&chunk.delta);
+                    if deltas.send(chunk.delta).await.is_err() {
+                        return Err(NetError::Transport(
+                            "stream consumer disconnected".to_owned(),
+                        ));
+                    }
+                }
+                WireBody::Response(response) => {
+                    guard.complete();
+                    if response.request_id != *request_id {
+                        return Err(NetError::Transport(
+                            "inference response request id mismatch".to_owned(),
+                        ));
+                    }
+                    if assembled != response.output {
+                        return Err(NetError::Transport(
+                            "streamed chunks do not match final output".to_owned(),
+                        ));
+                    }
+                    return Ok(*response);
+                }
+                WireBody::Error(remote) => {
+                    guard.complete();
+                    return Err(NetError::Remote(remote));
+                }
+                WireBody::Request(_) => {
+                    return Err(NetError::Transport(
+                        "unexpected frame in streaming inference response".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn infer_stream_legacy_connection(
+        &self,
+        connection: Connection,
+        mesh_auth: Option<&MeshAuth>,
+        frame: &WireFrame,
+        request_id: &RequestId,
+        deltas: DeltaSender,
+    ) -> Result<InferResponse, NetError> {
+        let work = async {
+            let (send, recv) = connection.open_bi().await.map_err(|err| {
+                NetError::Transport(format!("open streaming inference stream failed: {err}"))
+            })?;
+            let mut guard = ClientStreamGuard::new(send, recv);
+            self.infer_stream_exchange(&mut guard, mesh_auth, frame, request_id, deltas)
+                .await
+        };
+        let outcome = tokio::time::timeout(self.config.infer_timeout, work).await;
+        connection.close(0u32.into(), b"done");
+        match outcome {
+            Ok(result) => result,
+            Err(_) => Err(NetError::Transport(format!(
+                "inference request timed out after {:?}",
+                self.config.infer_timeout
+            ))),
+        }
     }
 }
 
@@ -748,10 +1239,10 @@ impl NodeTransport for IrohClient {
             }
             None
         };
-        let alpn = if mesh_auth.is_some() {
-            ALPN_INFERENCE_MESH
+        let (mux_alpn, legacy_alpn): (&'static [u8], &'static [u8]) = if mesh_auth.is_some() {
+            (ALPN_INFERENCE_MESH_MUX, ALPN_INFERENCE_MESH)
         } else {
-            ALPN_INFERENCE
+            (ALPN_INFERENCE_MUX, ALPN_INFERENCE)
         };
         let endpoint_id = endpoint_id_of(node)?;
         let addr = lock_peers(&self.peers)
@@ -762,59 +1253,33 @@ impl NodeTransport for IrohClient {
         let frame = WireFrame::new(WireBody::Request(request));
         frame.validate().map_err(NetError::Wire)?;
 
-        let connection = self
-            .connect_peer(&addr, alpn)
-            .await
-            .map_err(map_iroh_to_net)?;
-        let work = async {
-            let (mut send, mut recv) = connection.open_bi().await.map_err(|err| {
-                NetError::Transport(format!("open inference stream failed: {err}"))
-            })?;
-            if let Some(auth) = mesh_auth.as_ref() {
-                write_mesh_auth_frame(&mut send, auth)
-                    .await
-                    .map_err(map_wire_io_to_net)?;
-            }
-            write_frame(&mut send, &frame)
+        match self.pool.acquire(node, &addr, mux_alpn).await {
+            Ok(lease) => {
+                self.infer_mux_rpc(
+                    node,
+                    &addr,
+                    lease,
+                    mesh_auth.as_ref(),
+                    &frame,
+                    &request_id,
+                    mux_alpn,
+                )
                 .await
-                .map_err(map_wire_io_to_net)?;
-            send.finish().map_err(|err| {
-                NetError::Transport(format!("finish inference stream failed: {err}"))
-            })?;
-            let response_frame = match read_frame(&mut recv).await.map_err(map_wire_io_to_net)? {
-                Some(frame) => frame,
-                None => {
-                    return Err(NetError::Transport(
-                        "connection closed before inference response".to_owned(),
-                    ));
-                }
-            };
-            match response_frame.body {
-                WireBody::Response(response) => {
-                    if response.request_id != request_id {
-                        return Err(NetError::Transport(
-                            "inference response request id mismatch".to_owned(),
-                        ));
-                    }
-                    Ok(*response)
-                }
-                WireBody::Error(remote) => Err(NetError::Remote(remote)),
-                WireBody::StreamChunk(_) => Err(NetError::Transport(
-                    "unexpected stream chunk for non-streaming request".to_owned(),
-                )),
-                WireBody::Request(_) => Err(NetError::Transport(
-                    "unexpected frame in inference response".to_owned(),
-                )),
             }
-        };
-        let outcome = tokio::time::timeout(self.config.infer_timeout, work).await;
-        connection.close(0u32.into(), b"done");
-        match outcome {
-            Ok(result) => result,
-            Err(_) => Err(NetError::Transport(format!(
-                "inference request timed out after {:?}",
-                self.config.infer_timeout
-            ))),
+            Err(IrohError::Connect(mux_error)) => {
+                let connection = match self.pool.connect_unpooled(&addr, legacy_alpn).await {
+                    Ok(connection) => connection,
+                    Err(IrohError::Connect(legacy_error)) => {
+                        return Err(map_iroh_to_net(IrohError::Connect(format!(
+                            "mux: {mux_error}; legacy: {legacy_error}"
+                        ))));
+                    }
+                    Err(other) => return Err(map_iroh_to_net(other)),
+                };
+                self.infer_legacy_connection(connection, mesh_auth.as_ref(), &frame, &request_id)
+                    .await
+            }
+            Err(other) => Err(map_iroh_to_net(other)),
         }
     }
 
@@ -846,10 +1311,10 @@ impl NodeTransport for IrohClient {
             }
             None
         };
-        let alpn = if mesh_auth.is_some() {
-            ALPN_INFERENCE_STREAM_MESH
+        let (mux_alpn, legacy_alpn): (&'static [u8], &'static [u8]) = if mesh_auth.is_some() {
+            (ALPN_INFERENCE_STREAM_MESH_MUX, ALPN_INFERENCE_STREAM_MESH)
         } else {
-            ALPN_INFERENCE_STREAM
+            (ALPN_INFERENCE_STREAM_MUX, ALPN_INFERENCE_STREAM)
         };
         let endpoint_id = endpoint_id_of(node)?;
         let addr = lock_peers(&self.peers)
@@ -860,99 +1325,40 @@ impl NodeTransport for IrohClient {
         let frame = WireFrame::new(WireBody::Request(request));
         frame.validate().map_err(NetError::Wire)?;
 
-        let connection = self
-            .connect_peer(&addr, alpn)
-            .await
-            .map_err(map_iroh_to_net)?;
-        let work =
-            async {
-                let (mut send, mut recv) = connection.open_bi().await.map_err(|err| {
-                    NetError::Transport(format!("open streaming inference stream failed: {err}"))
-                })?;
-                if let Some(auth) = mesh_auth.as_ref() {
-                    write_mesh_auth_frame(&mut send, auth)
-                        .await
-                        .map_err(map_wire_io_to_net)?;
-                }
-                write_frame(&mut send, &frame)
-                    .await
-                    .map_err(map_wire_io_to_net)?;
-                send.finish().map_err(|err| {
-                    NetError::Transport(format!("finish streaming inference stream failed: {err}"))
-                })?;
-                let mut assembled = String::new();
-                loop {
-                    let next_frame = tokio::select! {
-                        biased;
-                        () = deltas.closed() => {
-                            return Err(NetError::Transport(
-                                "stream consumer disconnected".to_owned(),
-                            ));
-                        }
-                        frame = read_frame(&mut recv) => frame.map_err(map_wire_io_to_net)?,
-                    };
-                    let Some(next_frame) = next_frame else {
-                        return Err(NetError::Transport(
-                            "connection closed before streamed inference completed".to_owned(),
-                        ));
-                    };
-                    match next_frame.body {
-                        WireBody::StreamChunk(chunk) => {
-                            if chunk.request_id != request_id {
-                                return Err(NetError::Transport(
-                                    "stream chunk request id mismatch".to_owned(),
-                                ));
-                            }
-                            if chunk.delta.is_empty() {
-                                return Err(NetError::Transport(
-                                    "empty stream chunk delta".to_owned(),
-                                ));
-                            }
-                            let total = assembled.len().checked_add(chunk.delta.len()).ok_or_else(
-                                || NetError::Transport("streamed output size overflow".to_owned()),
-                            )?;
-                            if total > MAX_OUTPUT_BYTES {
-                                return Err(NetError::Transport(format!(
-                                    "streamed output exceeds {MAX_OUTPUT_BYTES} bytes"
-                                )));
-                            }
-                            assembled.push_str(&chunk.delta);
-                            if deltas.send(chunk.delta).await.is_err() {
-                                return Err(NetError::Transport(
-                                    "stream consumer disconnected".to_owned(),
-                                ));
-                            }
-                        }
-                        WireBody::Response(response) => {
-                            if response.request_id != request_id {
-                                return Err(NetError::Transport(
-                                    "inference response request id mismatch".to_owned(),
-                                ));
-                            }
-                            if assembled != response.output {
-                                return Err(NetError::Transport(
-                                    "streamed chunks do not match final output".to_owned(),
-                                ));
-                            }
-                            return Ok(*response);
-                        }
-                        WireBody::Error(remote) => return Err(NetError::Remote(remote)),
-                        WireBody::Request(_) => {
-                            return Err(NetError::Transport(
-                                "unexpected frame in streaming inference response".to_owned(),
-                            ));
-                        }
+        match self.pool.acquire(node, &addr, mux_alpn).await {
+            Ok(lease) => {
+                self.infer_stream_mux_rpc(
+                    node,
+                    &addr,
+                    lease,
+                    mesh_auth.as_ref(),
+                    &frame,
+                    &request_id,
+                    mux_alpn,
+                    deltas,
+                )
+                .await
+            }
+            Err(IrohError::Connect(mux_error)) => {
+                let connection = match self.pool.connect_unpooled(&addr, legacy_alpn).await {
+                    Ok(connection) => connection,
+                    Err(IrohError::Connect(legacy_error)) => {
+                        return Err(map_iroh_to_net(IrohError::Connect(format!(
+                            "mux: {mux_error}; legacy: {legacy_error}"
+                        ))));
                     }
-                }
-            };
-        let outcome = tokio::time::timeout(self.config.infer_timeout, work).await;
-        connection.close(0u32.into(), b"done");
-        match outcome {
-            Ok(result) => result,
-            Err(_) => Err(NetError::Transport(format!(
-                "inference request timed out after {:?}",
-                self.config.infer_timeout
-            ))),
+                    Err(other) => return Err(map_iroh_to_net(other)),
+                };
+                self.infer_stream_legacy_connection(
+                    connection,
+                    mesh_auth.as_ref(),
+                    &frame,
+                    &request_id,
+                    deltas,
+                )
+                .await
+            }
+            Err(other) => Err(map_iroh_to_net(other)),
         }
     }
 }
@@ -960,7 +1366,94 @@ impl NodeTransport for IrohClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EndpointOptions;
+    use std::time::{Duration, Instant};
+
+    use crate::{
+        AbuseConfig, ConnectionPoolConfig, EndpointOptions, IrohNode, IrohServerConfig, RelayMode,
+    };
+    use tensornet_core::{ChatMessage, DeviceKind, DeviceProfile, RequestId};
+    use tensornet_engine::{Engine, MockEngine};
+    use tensornet_net::{
+        InferRequest, InferResponse, NetError, NodeService, WireBody, WireFrame, write_frame,
+    };
+    use tensornet_node::Worker;
+    use tokio::sync::Semaphore;
+
+    struct GateService {
+        inner: Arc<Worker>,
+        release: Arc<Semaphore>,
+    }
+
+    #[async_trait]
+    impl NodeService for GateService {
+        async fn infer(&self, request: InferRequest) -> Result<InferResponse, NetError> {
+            let permit = self.release.acquire().await.expect("release gate open");
+            permit.forget();
+            self.inner.handle_infer(request).await
+        }
+
+        async fn infer_stream(
+            &self,
+            request: InferRequest,
+            deltas: DeltaSender,
+        ) -> Result<InferResponse, NetError> {
+            let permit = self.release.acquire().await.expect("release gate open");
+            permit.forget();
+            self.inner.handle_infer_stream(request, deltas).await
+        }
+    }
+
+    fn worker(seed: u8) -> Arc<Worker> {
+        let identity = Arc::new(tensornet_crypto::Identity::from_seed([seed; 32]));
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        Arc::new(Worker::new(
+            identity,
+            engine,
+            DeviceProfile {
+                kind: DeviceKind::Cpu,
+                memory_mb: 4_096,
+                reserve_mb: 1_024,
+            },
+        ))
+    }
+
+    fn offline_endpoints() -> EndpointOptions {
+        EndpointOptions {
+            relay_mode: RelayMode::Disabled,
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback bind addr")),
+            use_n0_discovery: false,
+            online_timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn infer_request(prompt: &str, max_tokens: u32) -> InferRequest {
+        InferRequest {
+            request_id: RequestId::new_random(),
+            model: "mock-tiny".to_owned(),
+            messages: vec![ChatMessage::new("user", prompt)],
+            max_tokens,
+            context_tokens: 32,
+        }
+    }
+
+    async fn wait_server_metrics(
+        node: &IrohNode,
+        label: &str,
+        predicate: impl Fn(&crate::ServerMetricsSnapshot) -> bool,
+    ) -> crate::ServerMetricsSnapshot {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let snapshot = node.metrics();
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for server metrics ({label}): {snapshot:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 
     #[test]
     fn wire_io_errors_map_to_transport_and_decode_errors_to_wire() {
@@ -982,6 +1475,7 @@ mod tests {
                 bind_addr: Some("127.0.0.1:0".parse().expect("loopback bind addr")),
                 ..EndpointOptions::offline_direct()
             },
+            pool: ConnectionPoolConfig::default(),
             ..Default::default()
         };
         let secret = SecretKey::from_bytes(&[31u8; 32]);
@@ -993,5 +1487,267 @@ mod tests {
             Err(NetError::Transport(message)) if message.contains("no bootstrap peers")
         ));
         client.close().await;
+    }
+
+    #[tokio::test]
+    async fn queued_open_bi_timeout_is_bounded_and_connection_reusable() {
+        let manifests = worker(114);
+        let release = Arc::new(Semaphore::new(0));
+        let server_config = IrohServerConfig {
+            endpoint: offline_endpoints(),
+            io_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(20),
+            close_grace: Duration::from_millis(200),
+            max_concurrent_streams: 1,
+            abuse: AbuseConfig::default(),
+            ..Default::default()
+        };
+        let node = IrohNode::start(
+            SecretKey::from_bytes(&[114; 32]),
+            server_config,
+            Arc::new(GateService {
+                inner: worker(114),
+                release: Arc::clone(&release),
+            }),
+            manifests,
+        )
+        .await
+        .expect("start node");
+        let node_id = node.node_id();
+        let addr = node.addr();
+        let client_config = IrohClientConfig {
+            endpoint: offline_endpoints(),
+            connect_timeout: Duration::from_secs(5),
+            manifest_timeout: Duration::from_secs(5),
+            infer_timeout: Duration::from_millis(300),
+            straggler_grace: Duration::from_millis(200),
+            directory_timeout: Duration::from_secs(10),
+            pool: ConnectionPoolConfig::default(),
+        };
+        let client = IrohClient::bind(
+            SecretKey::from_bytes(&[115; 32]),
+            client_config,
+            vec![addr.clone()],
+        )
+        .await
+        .expect("bind client");
+
+        // Hold the single server stream slot on the client's pooled connection.
+        let lease = client
+            .pool
+            .acquire(node_id, &addr, ALPN_INFERENCE_MUX)
+            .await
+            .expect("acquire pooled lease");
+        let (mut held_send, mut held_recv) = lease
+            .connection()
+            .open_bi()
+            .await
+            .expect("open held stream");
+        let held_request = infer_request("occupy-stream", 4);
+        write_frame(
+            &mut held_send,
+            &WireFrame::new(WireBody::Request(held_request)),
+        )
+        .await
+        .expect("write held request");
+        held_send.finish().expect("finish held request");
+        wait_server_metrics(&node, "held stream active", |m| {
+            m.inference_active == 1 && m.streams_active == 1 && m.connections_accepted_total == 1
+        })
+        .await;
+
+        // The queued open_bi blocks at the server stream cap and must be bounded
+        // by infer_timeout (not connect_timeout or unconditionally blocked).
+        let started = Instant::now();
+        let error = client
+            .infer(node_id, infer_request("queued", 4))
+            .await
+            .expect_err("queued open_bi must time out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        match error {
+            NetError::Transport(message) => assert!(message.contains("timed out"), "{message}"),
+            other => panic!("expected timeout transport error, got {other:?}"),
+        }
+        let snapshot = node.metrics();
+        assert_eq!(snapshot.inference_started_total, 1);
+        assert_eq!(snapshot.inference_overloaded_total, 0);
+        assert_eq!(snapshot.connections_accepted_total, 1);
+        assert_eq!(snapshot.connections_active, 1);
+        assert_eq!(snapshot.streams_active, 1);
+        let stats = client.pool_stats();
+        assert_eq!(stats.connections_opened_total, 1);
+        assert_eq!(stats.connections_reused_total, 1);
+        assert_eq!(stats.connections_open, 1);
+
+        // The held stream still completes on the same connection after release.
+        release.add_permits(1);
+        let terminal = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut held_recv))
+            .await
+            .expect("held reply timeout")
+            .expect("read held reply")
+            .expect("held reply frame");
+        match terminal.body {
+            WireBody::Response(response) => assert!(!response.output.is_empty()),
+            other => panic!("expected held response, got {other:?}"),
+        }
+        wait_server_metrics(&node, "held stream completed", |m| {
+            m.inference_responses_total == 1 && m.inference_active == 0 && m.streams_active == 0
+        })
+        .await;
+        drop(lease);
+
+        // The freed stream slot accepts a normal pooled request on the same
+        // connection (no reconnect, no close/reset of the pooled connection).
+        release.add_permits(1);
+        let after = client
+            .infer(node_id, infer_request("after-release", 4))
+            .await
+            .expect("stream slot freed");
+        assert!(!after.output.is_empty());
+        let snapshot = wait_server_metrics(&node, "after release", |m| {
+            m.inference_responses_total == 2 && m.inference_active == 0 && m.streams_active == 0
+        })
+        .await;
+        assert_eq!(snapshot.connections_accepted_total, 1);
+        assert_eq!(snapshot.inference_started_total, 2);
+        let stats = client.pool_stats();
+        assert_eq!(stats.connections_opened_total, 1);
+        assert_eq!(stats.connections_reused_total, 2);
+        assert_eq!(stats.connections_open, 1);
+
+        client.close().await;
+        wait_server_metrics(&node, "closed", |m| m.connections_active == 0).await;
+        node.shutdown().await.expect("shutdown node");
+    }
+
+    #[tokio::test]
+    async fn open_mux_stream_retries_only_reused_leases_and_maps_errors_to_io() {
+        let manifests = worker(116);
+        let server_config = IrohServerConfig {
+            endpoint: offline_endpoints(),
+            io_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(10),
+            close_grace: Duration::from_millis(200),
+            abuse: AbuseConfig::default(),
+            ..Default::default()
+        };
+        let node = IrohNode::start(
+            SecretKey::from_bytes(&[116; 32]),
+            server_config,
+            worker(116),
+            manifests,
+        )
+        .await
+        .expect("start node");
+        let node_id = node.node_id();
+        let addr = node.addr();
+        let client_config = IrohClientConfig {
+            endpoint: offline_endpoints(),
+            connect_timeout: Duration::from_secs(5),
+            manifest_timeout: Duration::from_secs(5),
+            infer_timeout: Duration::from_secs(5),
+            straggler_grace: Duration::from_millis(200),
+            directory_timeout: Duration::from_secs(10),
+            pool: ConnectionPoolConfig::default(),
+        };
+        let client = IrohClient::bind(
+            SecretKey::from_bytes(&[117; 32]),
+            client_config,
+            vec![addr.clone()],
+        )
+        .await
+        .expect("bind client");
+
+        // Fresh lease whose connection is already dead: no reconnect attempt,
+        // one opened connection total, error mapped to Io (never Connect).
+        let fresh = client
+            .pool
+            .acquire(node_id, &addr, ALPN_INFERENCE_MUX)
+            .await
+            .expect("fresh lease");
+        assert!(!fresh.reused());
+        fresh.connection().close(0u32.into(), b"test-close");
+        let error = client
+            .open_mux_stream(
+                fresh,
+                node_id,
+                &addr,
+                ALPN_INFERENCE_MUX,
+                "fresh open failed",
+            )
+            .await
+            .err()
+            .expect("fresh open on closed connection must fail");
+        match error {
+            IrohError::Io(message) => {
+                assert!(message.starts_with("fresh open failed: "), "{message}")
+            }
+            other => panic!("expected Io error, got {other:?}"),
+        }
+        let stats = client.pool_stats();
+        assert_eq!(stats.connections_opened_total, 1);
+        assert_eq!(stats.connections_reused_total, 0);
+        assert_eq!(stats.connections_open, 0);
+
+        // Reused lease whose connection dies before open_bi: invalidate + drop +
+        // re-acquire + open once succeeds on a new connection.
+        let active = client
+            .pool
+            .acquire(node_id, &addr, ALPN_INFERENCE_MUX)
+            .await
+            .expect("reconnect after fresh failure");
+        assert!(!active.reused());
+        let reused = client
+            .pool
+            .acquire(node_id, &addr, ALPN_INFERENCE_MUX)
+            .await
+            .expect("reused lease");
+        assert!(reused.reused());
+        let old_id = reused.connection().stable_id();
+        reused.connection().close(0u32.into(), b"test-stale");
+        let (new_lease, _send, _recv) = client
+            .open_mux_stream(reused, node_id, &addr, ALPN_INFERENCE_MUX, "reused open")
+            .await
+            .expect("reused lease retry opens on replacement connection");
+        assert!(!new_lease.reused());
+        assert_ne!(new_lease.connection().stable_id(), old_id);
+        let stats = client.pool_stats();
+        assert_eq!(stats.connections_opened_total, 3);
+        assert_eq!(stats.connections_reused_total, 1);
+        assert_eq!(stats.connections_replaced_total, 0);
+        assert_eq!(stats.connections_open, 1);
+
+        // Reused lease retry where re-acquire fails (closed pool): error is Io
+        // with context, never a raw Connect that could trigger legacy fallback.
+        let _third = client
+            .pool
+            .acquire(node_id, &addr, ALPN_INFERENCE_MUX)
+            .await
+            .expect("third lease");
+        let reused = client
+            .pool
+            .acquire(node_id, &addr, ALPN_INFERENCE_MUX)
+            .await
+            .expect("reused third lease");
+        assert!(reused.reused());
+        reused.connection().close(0u32.into(), b"test-stale-2");
+        client.pool.close_all();
+        let error = client
+            .open_mux_stream(reused, node_id, &addr, ALPN_INFERENCE_MUX, "closed retry")
+            .await
+            .err()
+            .expect("reacquire on closed pool must fail");
+        match error {
+            IrohError::Io(message) => {
+                assert!(
+                    message.starts_with("closed retry: reacquire failed: "),
+                    "{message}"
+                );
+                assert!(message.contains("connection pool is closed"), "{message}");
+            }
+            other => panic!("expected Io error, got {other:?}"),
+        }
+        client.close().await;
+        node.shutdown().await.expect("shutdown node");
     }
 }
