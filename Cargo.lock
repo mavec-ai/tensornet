@@ -3194,7 +3194,9 @@ dependencies = [
 name = "tensornet-ledger"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tensornet-core",
+ "tensornet-store",
  "thiserror 2.0.24",
 ]
 

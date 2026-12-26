@@ -11,5 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
+serde.workspace = true
 tensornet-core = { path = "../tensornet-core" }
+tensornet-store = { path = "../tensornet-store" }
 thiserror.workspace = true
