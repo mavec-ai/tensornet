@@ -3078,6 +3078,7 @@ dependencies = [
  "tensornet-llama",
  "tensornet-net",
  "tensornet-node",
+ "tensornet-trust",
  "thiserror 2.0.24",
  "tokio",
 ]

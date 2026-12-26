@@ -9,26 +9,28 @@ use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use miette::Diagnostic;
-use tensornet_core::{ChatMessage, GenerateRequest, NodeId, RequestId};
-use tensornet_crypto::Identity;
+use tensornet_core::{ChatMessage, GenerateRequest, ModelProfile, NodeId, RequestId};
+use tensornet_crypto::{Identity, digest as crypto_digest, messages_digest};
 use tensornet_engine::{Engine, EngineError, MockEngine};
 use tensornet_identity::IdentityStoreError;
 use tensornet_iroh::{
-    EndpointOptions, IrohClient, IrohClientConfig, IrohError, IrohNode, IrohServerConfig,
-    MeshClientConfig, MeshServerConfig, RelayMode, SecretKey, decode_mesh_invite_token,
-    decode_mesh_revocation_token, decode_peer_ticket, decode_revocation_token,
-    encode_mesh_invite_token, encode_mesh_revocation_token, encode_peer_ticket,
-    encode_revocation_token,
+    ConnectionPoolStats, DEFAULT_INFER_TIMEOUT, EndpointAddr, EndpointOptions, IrohClient,
+    IrohClientConfig, IrohError, IrohNode, IrohServerConfig, MeshClientConfig, MeshServerConfig,
+    RelayMode, SecretKey, decode_mesh_invite_token, decode_mesh_revocation_token,
+    decode_peer_ticket, decode_revocation_token, encode_mesh_invite_token,
+    encode_mesh_revocation_token, encode_peer_ticket, encode_revocation_token,
 };
 use tensornet_llama::{LlamaConfig, LlamaError, LlamaServerEngine};
 use tensornet_net::{
-    MAX_MESH_INVITE_TTL_MS, MAX_MESH_REVOCATIONS, MESH_SCHEMA_V1, MeshDelegation, MeshId,
-    MeshInvite, MeshRevocation, MeshRevocationSubject, REVOCATION_SCHEMA_V1, Revocation,
-    RevocationReason, SignedMeshInvite, SignedMeshRevocation, SignedRevocation, unix_ms_now,
+    Directory, InferRequest, InferResponse, MAX_MESH_INVITE_TTL_MS, MAX_MESH_REVOCATIONS,
+    MESH_SCHEMA_V1, MeshDelegation, MeshId, MeshInvite, MeshRevocation, MeshRevocationSubject,
+    NetError, NodeTransport, REVOCATION_SCHEMA_V1, RemoteErrorCode, Revocation, RevocationReason,
+    SignedMeshInvite, SignedMeshRevocation, SignedNodeManifest, SignedRevocation, unix_ms_now,
 };
 use tensornet_node::local::{
     LocalSwarm, build_coordinator_from, build_local_swarm, build_swarm_with_engine,
@@ -36,6 +38,7 @@ use tensornet_node::local::{
 };
 use tensornet_node::{ChatOutcome, ChatRequest, NodeError, Worker};
 use thiserror::Error;
+use tokio::task::JoinSet;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -133,6 +136,8 @@ enum Command {
         #[arg(long, value_enum, default_value_t = RevokeReasonArg::Retired)]
         reason: RevokeReasonArg,
     },
+    /// Benchmark peer network inference latency, throughput and signed receipts
+    BenchNet(BenchNetArgs),
     /// Benchmark greedy generation speed with a real GGUF model
     Bench {
         /// GGUF model served by llama.cpp
@@ -157,6 +162,43 @@ enum Command {
         #[arg(long)]
         threads: Option<u32>,
     },
+}
+
+#[derive(Debug, Clone, clap::Args)]
+struct BenchNetArgs {
+    /// Peer ticket of the node to benchmark (tensornet-peer-v1:...)
+    #[arg(long)]
+    peer: String,
+    /// Prompt sent for every request
+    #[arg(long, default_value = "Name the capital of France in one word.")]
+    prompt: String,
+    /// Model id (default: first model in the peer's verified manifest)
+    #[arg(long)]
+    model: Option<String>,
+    /// Maximum output tokens per request (1..=256)
+    #[arg(long, default_value_t = 8)]
+    max_tokens: u32,
+    /// Number of measured requests (1..=10000)
+    #[arg(long, default_value_t = 20)]
+    requests: u32,
+    /// Concurrent in-flight requests (1..=256, <= requests)
+    #[arg(long, default_value_t = 1)]
+    concurrency: u32,
+    /// Warmup requests before measuring (0..=100)
+    #[arg(long, default_value_t = 1)]
+    warmup: u32,
+    /// Use streaming inference instead of one-shot inference
+    #[arg(long)]
+    stream: bool,
+    /// Direct-only offline mode (no relays/DNS; peer ticket must carry direct addresses)
+    #[arg(long)]
+    offline: bool,
+    /// Optional UDP client bind address (e.g. 127.0.0.1:0)
+    #[arg(long)]
+    bind: Option<SocketAddr>,
+    /// Print the result as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -465,6 +507,7 @@ async fn main() -> miette::Result<()> {
             identity_key,
             reason,
         } => run_revoke(&identity_key, reason),
+        Command::BenchNet(args) => run_bench_net(args).await,
         Command::Bench {
             model,
             prompt,
@@ -574,6 +617,772 @@ fn median(values: &mut [f64]) -> f64 {
 
 fn round_tenths(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
+}
+
+fn round_three(value: f64) -> f64 {
+    (value * 1_000.0).round() / 1_000.0
+}
+
+fn percentile_nearest_rank(sorted: &[f64], percentile: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((percentile / 100.0) * sorted.len() as f64).ceil();
+    let index = (rank.max(1.0) as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[index]
+}
+
+struct BenchNetParams {
+    peer_addr: EndpointAddr,
+    peer_node: NodeId,
+    prompt: String,
+    model: Option<String>,
+    max_tokens: u32,
+    requests: u32,
+    concurrency: u32,
+    warmup: u32,
+    stream: bool,
+    offline: bool,
+    bind: Option<SocketAddr>,
+    json: bool,
+}
+
+fn validate_bench_net_args(args: BenchNetArgs) -> Result<BenchNetParams, CliError> {
+    let BenchNetArgs {
+        peer,
+        prompt,
+        model,
+        max_tokens,
+        requests,
+        concurrency,
+        warmup,
+        stream,
+        offline,
+        bind,
+        json,
+    } = args;
+    let peer_addr = decode_peer_ticket(&peer).map_err(CliError::from_iroh)?;
+    let peer_node = NodeId::new(*peer_addr.id.as_bytes());
+    if prompt.trim().is_empty() {
+        return Err(CliError::io(
+            "--prompt must not be empty".to_owned(),
+            "Pass a non-empty prompt for each benchmark request.",
+        ));
+    }
+    let max_allowed = tensornet_gateway::GATEWAY_MAX_TOKENS;
+    if !(1..=max_allowed).contains(&max_tokens) {
+        return Err(CliError::io(
+            format!("--max-tokens must be 1..={max_allowed}, got {max_tokens}"),
+            "Pass --max-tokens between 1 and 256.",
+        ));
+    }
+    if !(1..=10_000).contains(&requests) {
+        return Err(CliError::io(
+            format!("--requests must be 1..=10000, got {requests}"),
+            "Pass --requests between 1 and 10000.",
+        ));
+    }
+    if !(1..=256).contains(&concurrency) {
+        return Err(CliError::io(
+            format!("--concurrency must be 1..=256, got {concurrency}"),
+            "Pass --concurrency between 1 and 256.",
+        ));
+    }
+    if concurrency > requests {
+        return Err(CliError::io(
+            format!("--concurrency must be <= --requests ({requests}), got {concurrency}"),
+            "Lower --concurrency or raise --requests.",
+        ));
+    }
+    if warmup > 100 {
+        return Err(CliError::io(
+            format!("--warmup must be 0..=100, got {warmup}"),
+            "Pass --warmup between 0 and 100.",
+        ));
+    }
+    let total = requests.saturating_add(warmup);
+    if total > 10_100 {
+        return Err(CliError::io(
+            format!("--requests + --warmup must be <= 10100, got {total}"),
+            "Lower --requests or --warmup.",
+        ));
+    }
+    let model = match model {
+        Some(model) => {
+            if model.trim().is_empty() {
+                return Err(CliError::io(
+                    "--model must not be blank".to_owned(),
+                    "Omit --model to use the peer's first model or pass a valid model id.",
+                ));
+            }
+            if model.trim() != model {
+                return Err(CliError::io(
+                    "--model must not have leading or trailing whitespace".to_owned(),
+                    "Pass the exact model id advertised by the peer.",
+                ));
+            }
+            tensornet_core::validate_model_id(&model).map_err(|err| {
+                CliError::io(
+                    format!("--model is not a valid model id: {err}"),
+                    "Pass a valid model id or omit --model.",
+                )
+            })?;
+            Some(model)
+        }
+        None => None,
+    };
+    Ok(BenchNetParams {
+        peer_addr,
+        peer_node,
+        prompt,
+        model,
+        max_tokens,
+        requests,
+        concurrency,
+        warmup,
+        stream,
+        offline,
+        bind,
+        json,
+    })
+}
+
+#[derive(Debug)]
+struct BenchSample {
+    latency_ms: f64,
+    deltas: u64,
+    accepted_tokens: u32,
+}
+
+enum BenchAttemptError {
+    Net(NetError),
+    Verify(String),
+}
+
+#[derive(Default)]
+struct BenchRetryCounters {
+    overload_rejections_total: AtomicU64,
+    retries_total: AtomicU64,
+}
+
+struct BenchNetReport {
+    peer: NodeId,
+    model: String,
+    mode: &'static str,
+    prompt: String,
+    max_tokens: u32,
+    requests: u32,
+    warmup: u32,
+    concurrency: u32,
+    wall_ms: f64,
+    throughput_rps: f64,
+    latency_min_ms: f64,
+    latency_p50_ms: f64,
+    latency_p95_ms: f64,
+    latency_p99_ms: f64,
+    latency_max_ms: f64,
+    retries_total: u64,
+    overload_rejections_total: u64,
+    completion_tokens_total: u64,
+    output_tokens_per_second: f64,
+    stream_deltas_total: u64,
+    directory_ms: f64,
+    pool: ConnectionPoolStats,
+}
+
+impl BenchNetReport {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "peer": self.peer.to_string(),
+            "model": self.model,
+            "mode": self.mode,
+            "prompt": self.prompt,
+            "max_tokens": self.max_tokens,
+            "requests": self.requests,
+            "warmup": self.warmup,
+            "concurrency": self.concurrency,
+            "wall_ms": self.wall_ms,
+            "throughput_rps": self.throughput_rps,
+            "latency_ms": {
+                "min": self.latency_min_ms,
+                "p50": self.latency_p50_ms,
+                "p95": self.latency_p95_ms,
+                "p99": self.latency_p99_ms,
+                "max": self.latency_max_ms,
+            },
+            "retries_total": self.retries_total,
+            "overload_rejections_total": self.overload_rejections_total,
+            "completion_tokens_total": self.completion_tokens_total,
+            "output_tokens_per_second": self.output_tokens_per_second,
+            "stream_deltas_total": self.stream_deltas_total,
+            "directory_ms": self.directory_ms,
+            "pool": self.pool,
+        })
+    }
+}
+
+fn bench_net_request(prompt: &str, model_id: &str, max_tokens: u32) -> InferRequest {
+    InferRequest {
+        request_id: RequestId::new_random(),
+        model: model_id.to_owned(),
+        messages: vec![ChatMessage::new("user", prompt)],
+        max_tokens,
+        context_tokens: estimate_context_tokens(prompt),
+    }
+}
+
+fn verify_bench_response(
+    request: &InferRequest,
+    response: &InferResponse,
+    manifest: &SignedNodeManifest,
+    peer: NodeId,
+    model: &ModelProfile,
+    max_tokens: u32,
+) -> Result<u32, String> {
+    if response.request_id != request.request_id {
+        return Err(format!(
+            "response request id {} does not match request {}",
+            response.request_id, request.request_id
+        ));
+    }
+    let receipt = &response.receipt;
+    tensornet_trust::verify_chain(
+        &request.request_id,
+        std::slice::from_ref(receipt),
+        Some(model.layers),
+    )
+    .map_err(|err| format!("receipt chain failed: {err}"))?;
+    if receipt.signer != peer {
+        return Err(format!(
+            "receipt signer {} does not match peer {peer}",
+            receipt.signer
+        ));
+    }
+    let now = unix_ms_now().map_err(|err| format!("clock error: {err}"))?;
+    manifest
+        .verify_at(now)
+        .map_err(|err| format!("peer manifest invalid at verification time: {err}"))?;
+    if receipt.body.model_digest != model.digest {
+        return Err("receipt model digest does not match the manifest model".to_owned());
+    }
+    if receipt.body.engine_digest != manifest.manifest.engine_digest {
+        return Err("receipt engine digest does not match the manifest".to_owned());
+    }
+    let input_digest =
+        messages_digest(&request.messages).map_err(|err| format!("input digest failed: {err}"))?;
+    if receipt.body.input_digest != input_digest {
+        return Err("receipt input digest mismatch".to_owned());
+    }
+    let output_digest = crypto_digest(response.output.as_bytes());
+    if receipt.body.output_digest != output_digest {
+        return Err("receipt output digest mismatch".to_owned());
+    }
+    if response.completion_tokens != receipt.body.accepted_tokens {
+        return Err(format!(
+            "response completion_tokens {} does not match signed accepted_tokens {}",
+            response.completion_tokens, receipt.body.accepted_tokens
+        ));
+    }
+    if receipt.body.accepted_tokens > max_tokens {
+        return Err(format!(
+            "signed accepted_tokens {} exceeds max_tokens {max_tokens}",
+            receipt.body.accepted_tokens
+        ));
+    }
+    Ok(receipt.body.accepted_tokens)
+}
+
+fn is_retryable_overload(error: &NetError) -> bool {
+    matches!(
+        error,
+        NetError::Remote(remote)
+            if remote.code == RemoteErrorCode::Overloaded
+                && (remote.message == "inference rate limit exceeded"
+                    || remote.message == "too many in-flight requests")
+    )
+}
+
+fn bench_net_failure(context: &str, error: NetError) -> CliError {
+    let help = match &error {
+        NetError::Remote(remote) if remote.code == RemoteErrorCode::Overloaded => {
+            "The peer applied backpressure or abuse limits; lower --concurrency/--requests or tune the server AbuseConfig."
+        }
+        _ => {
+            "Check the peer ticket, network reachability (or use --offline with direct addresses), and peer logs."
+        }
+    };
+    CliError::io(format!("{context}: {error}"), help)
+}
+
+async fn bench_attempt(
+    client: &IrohClient,
+    peer: NodeId,
+    manifest: &SignedNodeManifest,
+    model: &ModelProfile,
+    request: InferRequest,
+    stream: bool,
+) -> Result<BenchSample, BenchAttemptError> {
+    let started = Instant::now();
+    let (response, deltas) = if stream {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let drain = tokio::spawn(async move {
+            let mut count = 0u64;
+            while rx.recv().await.is_some() {
+                count += 1;
+            }
+            count
+        });
+        let result = client.infer_stream(peer, request.clone(), tx).await;
+        let deltas = drain.await.unwrap_or(0);
+        match result {
+            Ok(response) => (response, deltas),
+            Err(error) => return Err(BenchAttemptError::Net(error)),
+        }
+    } else {
+        match client.infer(peer, request.clone()).await {
+            Ok(response) => (response, 0),
+            Err(error) => return Err(BenchAttemptError::Net(error)),
+        }
+    };
+    let latency_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let accepted_tokens = verify_bench_response(
+        &request,
+        &response,
+        manifest,
+        peer,
+        model,
+        request.max_tokens,
+    )
+    .map_err(BenchAttemptError::Verify)?;
+    Ok(BenchSample {
+        latency_ms,
+        deltas,
+        accepted_tokens,
+    })
+}
+
+fn bench_retry_deadline_error() -> CliError {
+    CliError::io(
+        format!(
+            "benchmark request exceeded the {DEFAULT_INFER_TIMEOUT:?} retry deadline under backpressure"
+        ),
+        "Lower --concurrency/--requests or tune the server abuse limits.",
+    )
+}
+
+async fn bench_with_retry(
+    client: &IrohClient,
+    params: &BenchNetParams,
+    manifest: &SignedNodeManifest,
+    model: &ModelProfile,
+    counters: &BenchRetryCounters,
+) -> Result<BenchSample, CliError> {
+    let deadline = tokio::time::Instant::now() + DEFAULT_INFER_TIMEOUT;
+    let mut backoff = Duration::from_millis(50);
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(bench_retry_deadline_error());
+        }
+        let request = bench_net_request(&params.prompt, &model.id, params.max_tokens);
+        let attempt = tokio::time::timeout(
+            remaining,
+            bench_attempt(
+                client,
+                params.peer_node,
+                manifest,
+                model,
+                request,
+                params.stream,
+            ),
+        )
+        .await;
+        let result = match attempt {
+            Ok(result) => result,
+            Err(_) => return Err(bench_retry_deadline_error()),
+        };
+        match result {
+            Ok(sample) => {
+                if attempts > 1 {
+                    counters.retries_total.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(sample);
+            }
+            Err(BenchAttemptError::Net(error)) if is_retryable_overload(&error) => {
+                counters
+                    .overload_rejections_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(bench_retry_deadline_error());
+                }
+                tokio::time::sleep(backoff.min(remaining)).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(bench_retry_deadline_error());
+                }
+                backoff = backoff.saturating_mul(2).min(Duration::from_millis(500));
+            }
+            Err(BenchAttemptError::Net(error)) => {
+                return Err(bench_net_failure("inference request failed", error));
+            }
+            Err(BenchAttemptError::Verify(message)) => {
+                return Err(CliError::io(
+                    format!("response verification failed: {message}"),
+                    "The peer returned an unverifiable receipt; do not trust or settle this response.",
+                ));
+            }
+        }
+    }
+}
+
+async fn run_bench_net_measured(
+    client: Arc<IrohClient>,
+    params: Arc<BenchNetParams>,
+) -> Result<BenchNetReport, CliError> {
+    let directory_started = Instant::now();
+    let view = client
+        .directory_view()
+        .await
+        .map_err(|error| bench_net_failure("directory query failed", error))?;
+    let directory_ms = round_three(directory_started.elapsed().as_secs_f64() * 1_000.0);
+    let now = unix_ms_now().map_err(|err| {
+        CliError::io(
+            format!("system clock error: {err}"),
+            "Check the system clock.",
+        )
+    })?;
+    let manifest = view
+        .manifests
+        .into_iter()
+        .find(|manifest| manifest.manifest.node_id == params.peer_node)
+        .ok_or_else(|| {
+            CliError::io(
+                format!(
+                    "peer {} manifest not found in the verified directory view",
+                    params.peer_node
+                ),
+                "Confirm --peer is the ticket printed by the target node and its manifest is valid.",
+            )
+        })?;
+    manifest.verify_at(now).map_err(|err| {
+        CliError::io(
+            format!("peer manifest failed verification: {err}"),
+            "Check the peer clock/manifest and retry.",
+        )
+    })?;
+    let model = match params.model.as_ref() {
+        Some(model_id) => manifest
+            .manifest
+            .models
+            .iter()
+            .find(|model| &model.id == model_id)
+            .cloned()
+            .ok_or_else(|| {
+                let offered: Vec<&str> = manifest
+                    .manifest
+                    .models
+                    .iter()
+                    .map(|model| model.id.as_str())
+                    .collect();
+                CliError::io(
+                    format!(
+                        "model {model_id} is not offered by peer {} (available: {})",
+                        params.peer_node,
+                        offered.join(", ")
+                    ),
+                    "Pass --model with one of the peer's offered model ids.",
+                )
+            })?,
+        None => manifest.manifest.models.first().cloned().ok_or_else(|| {
+            CliError::io(
+                format!("peer {} manifest offers no models", params.peer_node),
+                "The peer must advertise at least one model.",
+            )
+        })?,
+    };
+    let manifest = Arc::new(manifest);
+    let model = Arc::new(model);
+
+    // Warmup uses its own retry counters; reported retry/overload totals cover
+    // only the measured phase whose wall clock starts before workers spawn.
+    let warmup_counters = BenchRetryCounters::default();
+    for _ in 0..params.warmup {
+        let _ = bench_with_retry(
+            client.as_ref(),
+            params.as_ref(),
+            manifest.as_ref(),
+            model.as_ref(),
+            &warmup_counters,
+        )
+        .await?;
+    }
+
+    let counters = Arc::new(BenchRetryCounters::default());
+    let wall_started = Instant::now();
+    let next_index = Arc::new(AtomicU32::new(0));
+    let failed = Arc::new(AtomicBool::new(false));
+    let mut workers = JoinSet::new();
+    for _ in 0..params.concurrency {
+        let client = Arc::clone(&client);
+        let params = Arc::clone(&params);
+        let manifest = Arc::clone(&manifest);
+        let model = Arc::clone(&model);
+        let counters = Arc::clone(&counters);
+        let next_index = Arc::clone(&next_index);
+        let failed = Arc::clone(&failed);
+        workers.spawn(async move {
+            let mut samples = Vec::new();
+            loop {
+                if failed.load(Ordering::SeqCst) {
+                    break;
+                }
+                let index = next_index.fetch_add(1, Ordering::SeqCst);
+                if index >= params.requests {
+                    break;
+                }
+                match bench_with_retry(
+                    client.as_ref(),
+                    params.as_ref(),
+                    manifest.as_ref(),
+                    model.as_ref(),
+                    counters.as_ref(),
+                )
+                .await
+                {
+                    Ok(sample) => samples.push(sample),
+                    Err(error) => {
+                        failed.store(true, Ordering::SeqCst);
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(samples)
+        });
+    }
+
+    let mut samples = Vec::new();
+    let mut failure: Option<CliError> = None;
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok(Ok(mut worker_samples)) => samples.append(&mut worker_samples),
+            Ok(Err(error)) => {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+                workers.abort_all();
+            }
+            Err(join_error) => {
+                if join_error.is_panic() {
+                    workers.abort_all();
+                    if failure.is_none() {
+                        failure = Some(CliError::io(
+                            "benchmark worker task panicked".to_owned(),
+                            "Retry the benchmark; report this bug if it repeats.",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let wall_secs = wall_started.elapsed().as_secs_f64();
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if samples.len() != params.requests as usize {
+        return Err(CliError::io(
+            format!(
+                "benchmark completed {} of {} requests",
+                samples.len(),
+                params.requests
+            ),
+            "Retry the benchmark; the run was interrupted.",
+        ));
+    }
+    let wall_ms = wall_secs * 1_000.0;
+    let mut latencies: Vec<f64> = samples.iter().map(|sample| sample.latency_ms).collect();
+    latencies.sort_by(f64::total_cmp);
+    let wall_safe = if wall_secs > 0.0 {
+        wall_secs
+    } else {
+        f64::EPSILON
+    };
+    let completion_tokens_total: u64 = samples
+        .iter()
+        .map(|sample| u64::from(sample.accepted_tokens))
+        .sum();
+    let stream_deltas_total: u64 = samples.iter().map(|sample| sample.deltas).sum();
+    Ok(BenchNetReport {
+        peer: params.peer_node,
+        model: model.id.clone(),
+        mode: if params.stream {
+            "stream"
+        } else {
+            "non-stream"
+        },
+        prompt: params.prompt.clone(),
+        max_tokens: params.max_tokens,
+        requests: params.requests,
+        warmup: params.warmup,
+        concurrency: params.concurrency,
+        wall_ms: round_three(wall_ms),
+        throughput_rps: round_three(params.requests as f64 / wall_safe),
+        latency_min_ms: round_three(latencies[0]),
+        latency_p50_ms: round_three(percentile_nearest_rank(&latencies, 50.0)),
+        latency_p95_ms: round_three(percentile_nearest_rank(&latencies, 95.0)),
+        latency_p99_ms: round_three(percentile_nearest_rank(&latencies, 99.0)),
+        latency_max_ms: round_three(latencies[latencies.len() - 1]),
+        retries_total: counters.retries_total.load(Ordering::Relaxed),
+        overload_rejections_total: counters.overload_rejections_total.load(Ordering::Relaxed),
+        completion_tokens_total,
+        output_tokens_per_second: round_three(completion_tokens_total as f64 / wall_safe),
+        stream_deltas_total,
+        directory_ms,
+        pool: client.pool_stats(),
+    })
+}
+
+fn human_prompt_preview(prompt: &str) -> String {
+    let single_line: String = prompt
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    if single_line.chars().count() <= 80 {
+        single_line
+    } else {
+        let mut preview: String = single_line.chars().take(77).collect();
+        preview.push_str("...");
+        preview
+    }
+}
+
+fn format_bench_net_human(report: &BenchNetReport, color: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", paint(color, "1", "TensorNet network benchmark"));
+    let _ = writeln!(out, "  {:<12} {}", paint(color, "2", "peer"), report.peer);
+    let _ = writeln!(out, "  {:<12} {}", paint(color, "2", "model"), report.model);
+    let _ = writeln!(out, "  {:<12} {}", paint(color, "2", "mode"), report.mode);
+    let _ = writeln!(
+        out,
+        "  {:<12} {}",
+        paint(color, "2", "prompt"),
+        human_prompt_preview(&report.prompt)
+    );
+    let _ = writeln!(
+        out,
+        "  {:<12} {}",
+        paint(color, "2", "max-tokens"),
+        report.max_tokens
+    );
+    let _ = writeln!(
+        out,
+        "  {:<12} {} request(s), concurrency {}, warmup {}",
+        paint(color, "2", "load"),
+        report.requests,
+        report.concurrency,
+        report.warmup
+    );
+    let _ = writeln!(
+        out,
+        "  {:<12} {:.3} ms · {:.3} req/s",
+        paint(color, "2", "wall"),
+        report.wall_ms,
+        report.throughput_rps
+    );
+    let _ = writeln!(
+        out,
+        "  {:<12} min {:.3} · p50 {:.3} · p95 {:.3} · p99 {:.3} · max {:.3} ms",
+        paint(color, "2", "latency"),
+        report.latency_min_ms,
+        report.latency_p50_ms,
+        report.latency_p95_ms,
+        report.latency_p99_ms,
+        report.latency_max_ms
+    );
+    let _ = writeln!(
+        out,
+        "  {:<12} {} signed token(s) · {:.3} tok/s · {} stream delta(s)",
+        paint(color, "2", "tokens"),
+        report.completion_tokens_total,
+        report.output_tokens_per_second,
+        report.stream_deltas_total
+    );
+    let _ = writeln!(
+        out,
+        "  {:<12} {} retried request(s), {} overload rejection(s)",
+        paint(color, "2", "retries"),
+        report.retries_total,
+        report.overload_rejections_total
+    );
+    let _ = writeln!(
+        out,
+        "  {:<12} {:.3} ms",
+        paint(color, "2", "directory"),
+        report.directory_ms
+    );
+    let _ = writeln!(
+        out,
+        "  {:<12} opened {}, reused {}, open {}, replaced {}, evicted {}, pool-full {}",
+        paint(color, "2", "pool"),
+        report.pool.connections_opened_total,
+        report.pool.connections_reused_total,
+        report.pool.connections_open,
+        report.pool.connections_replaced_total,
+        report.pool.connections_evicted_total,
+        report.pool.pool_full_errors_total
+    );
+    out
+}
+
+fn print_bench_net_report(report: &BenchNetReport) {
+    let color = colors_enabled();
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "{}", format_bench_net_human(report, color));
+}
+
+async fn run_bench_net(args: BenchNetArgs) -> Result<(), CliError> {
+    let params = Arc::new(validate_bench_net_args(args)?);
+    let endpoint_options = if params.offline {
+        EndpointOptions {
+            bind_addr: params.bind,
+            ..EndpointOptions::offline_direct()
+        }
+    } else {
+        EndpointOptions {
+            bind_addr: params.bind,
+            ..EndpointOptions::default()
+        }
+    };
+    let client_config = IrohClientConfig {
+        endpoint: endpoint_options,
+        ..IrohClientConfig::default()
+    };
+    let client = Arc::new(
+        IrohClient::bind(
+            SecretKey::generate(),
+            client_config,
+            vec![params.peer_addr.clone()],
+        )
+        .await
+        .map_err(CliError::from_iroh)?,
+    );
+    let report = run_bench_net_measured(Arc::clone(&client), Arc::clone(&params)).await;
+    client.close().await;
+    let report = report?;
+    if params.json {
+        let payload = report.to_json();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned())
+        );
+    } else {
+        print_bench_net_report(&report);
+    }
+    Ok(())
 }
 
 async fn run_bench(
@@ -2370,5 +3179,347 @@ mod tests {
         };
         assert!(error.message.contains("--revocation"), "{}", error.message);
         assert!(error.help.contains("--mesh-revocation"), "{}", error.help);
+    }
+    fn bench_net_ticket() -> String {
+        let addr = EndpointAddr::new(SecretKey::from_bytes(&[9u8; 32]).public());
+        encode_peer_ticket(&addr).expect("encode peer ticket")
+    }
+
+    fn bench_net_args() -> BenchNetArgs {
+        BenchNetArgs {
+            peer: bench_net_ticket(),
+            prompt: "hello tensornet".to_owned(),
+            model: None,
+            max_tokens: 8,
+            requests: 20,
+            concurrency: 1,
+            warmup: 1,
+            stream: false,
+            offline: true,
+            bind: None,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn bench_net_validation_accepts_bounds_and_rejects_invalid_args() {
+        let params = validate_bench_net_args(bench_net_args()).expect("valid defaults");
+        assert_eq!(params.peer_node, Identity::from_seed([9u8; 32]).node_id());
+        assert_eq!(params.max_tokens, 8);
+        assert_eq!(params.requests, 20);
+        assert_eq!(params.concurrency, 1);
+        assert_eq!(params.warmup, 1);
+
+        let boundary = validate_bench_net_args(BenchNetArgs {
+            requests: 10_000,
+            concurrency: 256,
+            warmup: 100,
+            ..bench_net_args()
+        })
+        .expect("maximum requests/warmup/concurrency boundary is valid");
+        assert_eq!(boundary.requests + boundary.warmup, 10_100);
+
+        let invalid_ticket = validate_bench_net_args(BenchNetArgs {
+            peer: "not-a-ticket".to_owned(),
+            ..bench_net_args()
+        })
+        .err()
+        .expect("invalid ticket must fail");
+        assert!(
+            invalid_ticket.message.contains("invalid peer or ticket"),
+            "{}",
+            invalid_ticket.message
+        );
+
+        fn assert_invalid(mutate: impl FnOnce(&mut BenchNetArgs), expected: &str) {
+            let mut args = bench_net_args();
+            mutate(&mut args);
+            let error = validate_bench_net_args(args).err().expect("invalid args");
+            assert!(
+                error.message.contains(expected),
+                "expected {expected:?} in {:?}",
+                error.message
+            );
+        }
+        assert_invalid(
+            |args| args.prompt = "   ".to_owned(),
+            "--prompt must not be empty",
+        );
+        assert_invalid(|args| args.max_tokens = 0, "--max-tokens must be 1..=256");
+        assert_invalid(|args| args.max_tokens = 257, "--max-tokens must be 1..=256");
+        assert_invalid(|args| args.requests = 0, "--requests must be 1..=10000");
+        assert_invalid(
+            |args| args.requests = 10_001,
+            "--requests must be 1..=10000",
+        );
+        assert_invalid(|args| args.concurrency = 0, "--concurrency must be 1..=256");
+        assert_invalid(
+            |args| {
+                args.requests = 20;
+                args.concurrency = 257;
+            },
+            "--concurrency must be 1..=256",
+        );
+        assert_invalid(
+            |args| {
+                args.requests = 2;
+                args.concurrency = 3;
+            },
+            "--concurrency must be <= --requests",
+        );
+        assert_invalid(
+            |args| {
+                args.requests = 2;
+                args.concurrency = 1;
+                args.warmup = 101;
+            },
+            "--warmup must be 0..=100",
+        );
+        assert_invalid(
+            |args| args.model = Some("   ".to_owned()),
+            "--model must not be blank",
+        );
+        assert_invalid(
+            |args| args.model = Some(" model ".to_owned()),
+            "--model must not have leading or trailing whitespace",
+        );
+        assert_invalid(
+            |args| args.model = Some("bad id".to_owned()),
+            "--model is not a valid model id",
+        );
+    }
+
+    #[test]
+    fn bench_net_percentile_and_rounding_helpers() {
+        assert_eq!(percentile_nearest_rank(&[], 50.0), 0.0);
+        assert_eq!(percentile_nearest_rank(&[7.0], 99.0), 7.0);
+        let sorted = [1.0, 2.0, 3.0, 4.0, 100.0];
+        assert_eq!(percentile_nearest_rank(&sorted, 50.0), 3.0);
+        assert_eq!(percentile_nearest_rank(&sorted, 95.0), 100.0);
+        assert_eq!(percentile_nearest_rank(&sorted, 99.0), 100.0);
+        assert_eq!(percentile_nearest_rank(&sorted, 10.0), 1.0);
+        assert_eq!(round_three(1.23456), 1.235);
+        assert_eq!(round_three(0.0004), 0.0);
+    }
+
+    fn sample_bench_net_report() -> BenchNetReport {
+        BenchNetReport {
+            peer: NodeId::new([3u8; 32]),
+            model: "mock-tiny".to_owned(),
+            mode: "stream",
+            prompt: "hello tensornet".to_owned(),
+            max_tokens: 8,
+            requests: 4,
+            warmup: 1,
+            concurrency: 2,
+            wall_ms: 12.5,
+            throughput_rps: 320.0,
+            latency_min_ms: 1.0,
+            latency_p50_ms: 3.0,
+            latency_p95_ms: 5.0,
+            latency_p99_ms: 5.0,
+            latency_max_ms: 6.0,
+            retries_total: 1,
+            overload_rejections_total: 2,
+            completion_tokens_total: 32,
+            output_tokens_per_second: 2_560.0,
+            stream_deltas_total: 32,
+            directory_ms: 0.75,
+            pool: ConnectionPoolStats::default(),
+        }
+    }
+
+    #[test]
+    fn bench_net_report_json_and_human_output_have_documented_fields() {
+        let report = sample_bench_net_report();
+        let value = report.to_json();
+        assert_eq!(value["peer"], report.peer.to_string());
+        assert_eq!(value["model"], "mock-tiny");
+        assert_eq!(value["mode"], "stream");
+        assert_eq!(value["prompt"], "hello tensornet");
+        assert_eq!(value["max_tokens"], 8);
+        assert_eq!(value["requests"], 4);
+        assert_eq!(value["warmup"], 1);
+        assert_eq!(value["concurrency"], 2);
+        assert_eq!(value["latency_ms"]["min"], 1.0);
+        assert_eq!(value["latency_ms"]["p50"], 3.0);
+        assert_eq!(value["latency_ms"]["p95"], 5.0);
+        assert_eq!(value["latency_ms"]["p99"], 5.0);
+        assert_eq!(value["latency_ms"]["max"], 6.0);
+        assert_eq!(value["retries_total"], 1);
+        assert_eq!(value["overload_rejections_total"], 2);
+        assert_eq!(value["completion_tokens_total"], 32);
+        assert_eq!(value["stream_deltas_total"], 32);
+        assert_eq!(value["directory_ms"], 0.75);
+        assert_eq!(value["pool"]["connections_open"], 0);
+        assert_eq!(value["pool"]["pool_full_errors_total"], 0);
+
+        let human = format_bench_net_human(&report, false);
+        for expected in [
+            "TensorNet network benchmark",
+            "peer",
+            "model",
+            "mock-tiny",
+            "mode",
+            "stream",
+            "prompt",
+            "hello tensornet",
+            "max-tokens",
+            "latency",
+            "p50 3.000",
+            "p99 5.000",
+            "32 signed token(s)",
+            "retries",
+            "directory",
+            "pool",
+        ] {
+            assert!(human.contains(expected), "missing {expected:?} in {human}");
+        }
+        assert_eq!(human_prompt_preview("a\nb\tc"), "a b c");
+        let long = "x".repeat(200);
+        let preview = human_prompt_preview(&long);
+        assert_eq!(preview.chars().count(), 80);
+        assert!(preview.ends_with("..."));
+    }
+
+    async fn bench_fixture() -> (
+        Identity,
+        InferRequest,
+        InferResponse,
+        SignedNodeManifest,
+        ModelProfile,
+        NodeId,
+    ) {
+        let identity = Identity::from_seed([5u8; 32]);
+        let node_id = identity.node_id();
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let worker = Worker::new(Arc::new(identity.clone()), engine, default_device_profile());
+        let manifest = worker.signed_manifest().expect("signed manifest");
+        let model = manifest.manifest.models[0].clone();
+        let request = bench_net_request("hello tensornet", &model.id, 8);
+        let response = worker
+            .handle_infer(request.clone())
+            .await
+            .expect("mock inference");
+        (identity, request, response, manifest, model, node_id)
+    }
+
+    #[tokio::test]
+    async fn bench_net_receipt_verification_rejects_each_mismatch() {
+        let (identity, request, response, manifest, model, node_id) = bench_fixture().await;
+        assert_eq!(
+            verify_bench_response(&request, &response, &manifest, node_id, &model, 8)
+                .expect("valid response verifies"),
+            8
+        );
+
+        let mut bad_request = request.clone();
+        bad_request.request_id = RequestId::new_random();
+        let error = verify_bench_response(&bad_request, &response, &manifest, node_id, &model, 8)
+            .expect_err("request id mismatch");
+        assert!(error.contains("request id"), "{error}");
+
+        let mut tampered = response.clone();
+        tampered.receipt.signature[0] ^= 0xff;
+        let error = verify_bench_response(&request, &tampered, &manifest, node_id, &model, 8)
+            .expect_err("tampered receipt");
+        assert!(error.contains("receipt chain failed"), "{error}");
+
+        // A valid receipt signed by a different node must fail the signer == peer check.
+        let other_identity = Identity::from_seed([6u8; 32]);
+        let other_engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let other_worker = Worker::new(
+            Arc::new(other_identity),
+            other_engine,
+            default_device_profile(),
+        );
+        let other_response = other_worker
+            .handle_infer(request.clone())
+            .await
+            .expect("other worker inference");
+        let error = verify_bench_response(&request, &other_response, &manifest, node_id, &model, 8)
+            .expect_err("wrong signer");
+        assert!(error.contains("receipt signer"), "{error}");
+
+        let mut different_messages = request.clone();
+        different_messages.messages = vec![ChatMessage::new("user", "different prompt")];
+        let error = verify_bench_response(
+            &different_messages,
+            &response,
+            &manifest,
+            node_id,
+            &model,
+            8,
+        )
+        .expect_err("input digest mismatch");
+        assert!(error.contains("input digest mismatch"), "{error}");
+
+        let mut changed_output = response.clone();
+        changed_output.output.push_str(" tampered");
+        let error = verify_bench_response(&request, &changed_output, &manifest, node_id, &model, 8)
+            .expect_err("output digest mismatch");
+        assert!(error.contains("output digest mismatch"), "{error}");
+
+        let mut wrong_tokens = response.clone();
+        wrong_tokens.completion_tokens += 1;
+        let error = verify_bench_response(&request, &wrong_tokens, &manifest, node_id, &model, 8)
+            .expect_err("token count mismatch");
+        assert!(error.contains("completion_tokens"), "{error}");
+
+        let error = verify_bench_response(&request, &response, &manifest, node_id, &model, 1)
+            .expect_err("accepted exceeds max_tokens");
+        assert!(error.contains("exceeds max_tokens"), "{error}");
+
+        let mut different_model = model.clone();
+        different_model.digest[0] ^= 0xff;
+        let error =
+            verify_bench_response(&request, &response, &manifest, node_id, &different_model, 8)
+                .expect_err("model digest mismatch");
+        assert!(error.contains("model digest"), "{error}");
+
+        let mut different_manifest_payload = manifest.manifest.clone();
+        different_manifest_payload.engine_digest = [9u8; 32];
+        let different_manifest = SignedNodeManifest::sign(&identity, different_manifest_payload)
+            .expect("re-sign manifest");
+        let error =
+            verify_bench_response(&request, &response, &different_manifest, node_id, &model, 8)
+                .expect_err("engine digest mismatch");
+        assert!(error.contains("engine digest"), "{error}");
+    }
+
+    #[test]
+    fn bench_net_retry_filter_only_accepts_two_exact_overload_messages() {
+        use tensornet_net::RemoteError;
+        assert!(is_retryable_overload(&NetError::Remote(RemoteError::new(
+            None,
+            RemoteErrorCode::Overloaded,
+            "inference rate limit exceeded",
+        ))));
+        assert!(is_retryable_overload(&NetError::Remote(RemoteError::new(
+            None,
+            RemoteErrorCode::Overloaded,
+            "too many in-flight requests",
+        ))));
+        for error in [
+            NetError::Remote(RemoteError::new(
+                None,
+                RemoteErrorCode::Overloaded,
+                "inference abort budget exhausted",
+            )),
+            NetError::Remote(RemoteError::new(
+                None,
+                RemoteErrorCode::HandlerFailed,
+                "inference rate limit exceeded",
+            )),
+            NetError::Remote(RemoteError::new(
+                None,
+                RemoteErrorCode::InvalidRequest,
+                "too many in-flight requests",
+            )),
+            NetError::Transport("inference rate limit exceeded".to_owned()),
+            NetError::Handler("too many in-flight requests".to_owned()),
+        ] {
+            assert!(!is_retryable_overload(&error), "must not retry {error:?}");
+        }
     }
 }

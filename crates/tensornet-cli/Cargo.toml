@@ -29,5 +29,6 @@ tensornet-iroh = { path = "../tensornet-iroh" }
 tensornet-llama = { path = "../tensornet-llama" }
 tensornet-net = { path = "../tensornet-net" }
 tensornet-node = { path = "../tensornet-node" }
+tensornet-trust = { path = "../tensornet-trust" }
 thiserror.workspace = true
 tokio.workspace = true
