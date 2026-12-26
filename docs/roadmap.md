@@ -204,7 +204,7 @@ Deferred honestly during M4-C:
 - Streaming to an M4-B peer fails that attempt (no silent downgrade); non-streaming interop
   remains.
 - Chunks before the final verified chunk are tentative/unverified; there is no per-token proof
-  or cross-node mixing (one worker per stream); audit replay/tolerances → **M5/M6**.
+  or cross-node mixing (one worker per stream); audit replay/tolerances → **M5-B/M6**.
 - No WAN/scale streaming benchmark.
 
 ### M4-D-1 — directory freshness, revocation and bounded gossip (done)
@@ -577,8 +577,8 @@ Deferred honestly during M4-E-2:
   denial (validated requests fit the 1.25 MB QUIC stream window).
 - Partial billing/settlement for aborted streams and hard llama-server cancellation, pre-handshake
   filtering, relay-only per-IP visibility, Sybil resistance, persisted anti-rollback/revocation/
-  mesh/rate state, public revocation authority/OS keystore, sharded ring, privacy tiers,
-  OS sandboxing remain M5/M6 per below.
+  mesh/rate state, public revocation authority/OS keystore, M5-B native llama.cpp shard adapter/mesh sharding,
+  privacy tiers, OS sandboxing remain M5-B/M6 per below.
 
 Multi-mesh membership/routing research note (deferred): single mesh per process remains
 intentional — ALPN sets are fixed per endpoint, `MeshDirectoryCache` is bound to one
@@ -590,10 +590,46 @@ across meshes; no partial multi-mesh support is implied by M4-E-2.
 
 ## M5 — layer-sharded speculative ring
 
-- llama.cpp shard adapter: layers `[lo, hi)`, hidden-state I/O, per-shard KV, activation codec.
-- Short-fat ring, coordinator-in-region, direct return, speculative K+1 verification, async
-  pipeline, rollback, hot spare + checkpoint/re-prefill.
-- Multi-stage receipt chains and placement for heterogeneous devices; fit-first admission.
+### M5-A delivered (2026-12-26): layer-sharded reference ring, speculative K+1, multi-stage receipts
+
+- **Contracts/runtime delivered**: validated finite F32Le/F16Le `ActivationTensor` + shared shard
+  I/O (`tensornet-core`), incremental `ShardTranscript` (`tensornet-crypto`), `ShardEngine` /
+  `DraftProposer` contracts + deterministic `ReferenceShardEngine` (`shard-ref-tiny`, exact
+  documented toy math, per-shard KV, rollback, whole-vs-splits bit-exact, whole `Engine`,
+  `ReferenceDraftProposer`) (`tensornet-engine`), fit-first whole-then-ring scheduler with
+  checked memory formula/exclusions (`tensornet-sched`), atomic `settle_work_batch`
+  (`tensornet-ledger`), chain audit selection (`tensornet-trust`), shard wire v1 + 5 MiB frame
+  codec + LocalNetwork (`tensornet-net`), worker sessions with caller ownership/global 128 +
+  peer 16 quotas/TTL/fail-closed receipts and race-safe close/tombstone lifecycle
+  (`tensornet-node::shard`), reference-only ring coordinator with speculative K+1, rollback,
+  token0-first streaming, bounded timeouts, hot-spare replan, RAII drop cleanup, strict chain
+  verification, batch settlement, chain audit and `ChatOutcome.stages`
+  (`tensornet-node::ring`), public-only `ALPN_SHARD_MUX` pooled QUIC transport sharing inference
+  admission/rate/abort/request-timeout/metrics (`tensornet-iroh`), `x_tensornet.ring` gateway
+  metadata (`tensornet-gateway`). Whole-model/llama.cpp/CLI/legacy behavior remains unchanged.
+- **Evidence**: workspace 528 passed + 7 ignored; env real tests 5/5 llama + 2/2 iroh
+  `real_llama`; public two-process + private-mesh four-node CLI smokes (whole-model regression,
+  verified non-stream + SSE, no leftover llama-server); 12 `tests/shard.rs` QUIC shard tests,
+  27 coordinator ring tests, 2 mesh shard/ALPN-isolation tests in the 31-test mesh suite, and
+  engine reference tests (goldens, whole-vs-splits, rollback). Local loopback only; no speedup/
+  WAN/LLM-quality claims; shared inference defaults need tuning for multi-stage/multi-round rings.
+
+### M5-B deferred (honest residuals)
+
+- **Native llama.cpp layer-shard adapter** (`[lo, hi)` weight load, hidden-state I/O, per-shard KV):
+  blocked on stock `llama-server` 1.1.0 lacking those APIs and workspace `forbid(unsafe_code)`
+  (custom C FFI not admissible); requires an upstream/custom native backend and explicit
+  safety/build boundary decision. llama.cpp remains whole-model.
+- **Mesh-mode sharding**: shard ALPN is public-only; mesh nodes reject it. Needs per-shard RPC
+  `MeshAuth`/admission binding and shared-cache/revocation handling.
+- **Generic non-reference shard tokenizer contract**: coordinator ring execution is gated to
+  `shard-ref-tiny` + reference model digest; `ShardEngine`/wire/worker are generic extension
+  points, but tokenizer/vocab/detokenizer bindings for other engines are deferred.
+- **Optimizations/research**: cross-token async pipeline overlap, coordinator-in-region/direct-
+  return routing, KV checkpoint migration (hot spare only re-prefills prompt), speedup/latency
+  claims, replay/audit compute verification with calibrated tolerances (transcripts bind
+  activation exchanges; final-stage worker signs coordinator-supplied `output_text`), public
+  randomness beacon for audits/ring assignment.
 
 ## M6 — privacy tiers, economics, hardening
 
@@ -607,3 +643,39 @@ across meshes; no partial multi-mesh support is implied by M4-E-2.
 - Signed model manifests with provenance, allowlists, deep model-artifact scanning.
 - Persisted directory freshness floors and revocation state (survive restarts).
 - Persistent replicated ledger, global credit economy, multi-mesh/private-tier economics and persisted mesh state, real TUI, SDK.
+
+
+## M5-A delivered record (2026-12-26)
+
+- Feature commits: `d14dedc` (core activation/F16/shard I/O + transcript), `274807d` (reference
+  shard engine/draft), `4bbbc97` (fit-first ring scheduler), `dc25d2d` (atomic batch settlement),
+  `f1640bf` (chain audit selection), `c1ba4fe` (shard wire/frame codec/LocalNetwork), `01d7f7b`
+  (worker sessions/signed stage receipts), `4d74a2b` (fit-first ring coordinator core),
+  `27bed24` (speculative K+1/streaming/hot-spare/cancel cleanup), `287e0c4` (public iroh shard
+  mux transport), `fd7377d` (gateway ring metadata), plus docs/verification commits.
+- Reviews: builder-check revised spec → No High/Medium (Lows folded); every task reviewed by a
+  fresh subagent before commit. Post-review fixes: core F16/`-0.0` tests; engine public re-export,
+  128-token bound, count-0 cap order, exact tokenizer count, open validation order; sched ceil
+  tests + deterministic overflow; ledger precedence/aggregate tests; trust boundary/single-domain
+  tests; net read-validation/ownership/trait-default tests + slice frame order; node worker
+  Opening owner check + engine-close/Open race (retained Closed entries/tombstones/RAII guards)
+  + cancellation guards + gated tests; ring core contacted-only cleanup/exclusion + branch tests/
+  docs; draft 150 s timeout + checked_add classification + streaming-speculation/cancel tests;
+  iroh guarded denial/overload replies + rollback/3-stage/global-quota/timeout/malformed/pool/
+  sanitization/self-revocation/mesh-no-dial tests; gateway ledger assertions + new-error mapping.
+- Gates: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace --locked` (**528 passed + 7 ignored**), `RUSTDOCFLAGS="-D warnings"
+  cargo doc --workspace --no-deps` clean. Env-gated real tests: `tensornet-llama` 5/5 and
+  `tensornet-iroh --test real_llama` 2/2 passed. CLI smokes: public two-process (real llama node A
+  + mock node B via QUIC) listed both models, non-stream and SSE both returned `"The capital of
+  France is Paris."` (8 tokens, 240 credits, verified) and `n=2` returned HTTP 400 exact message;
+  private-mesh four-node (A real llama mesh, B bootstrapped to A, C/D bootstrapped only to B
+  listed A's real model via gossip and B served A's model non-stream + SSE verified, 8 tokens/240
+  credits); both smokes exited cleanly with no leftover llama-server.
+- Local reference ring evidence (loopback only, no speedup/WAN/LLM-quality claim): 27 node ring
+  tests + 12 `tests/shard.rs` QUIC shard tests + 2 mesh shard/ALPN-isolation tests + engine
+  reference tests (described above), exact golden model/engine digests and greedy
+  outputs `"honest peer honest woven"` / 12-token sequence verified against an independent
+  from-spec oracle; all splits 4+4, 3+5, 1+7, 2+3+3 and 1×8 bit-exact to whole engine.
+- CI: push and GitHub Actions run ID(s) pending Task 13; recorded in the follow-up
+  `docs: record M5-A CI verification` commit/spec Delivered record.

@@ -1,4 +1,114 @@
-# Architecture (M4-E-2)
+# Architecture (M5-A)
+
+## Scope of M5-A
+
+M5-A adds the complete layer-sharded **contract and runtime** for a deterministic reference ring,
+without changing wire v2, directory/mesh frames, manifest/receipt schema 1, whole-model engines
+(MockEngine/llama.cpp), legacy ALPN handlers, or CLI commands:
+
+- **Activation + transcript (`tensornet-core`, `tensornet-crypto`)**: private-field validating
+  `ActivationTensor` (finite-only F32Le/F16Le, safe-Rust RNE F16, shape/element/byte caps,
+  validating `Deserialize`), shared `ShardForwardInput`/`ShardForwardOutput` wire-shape validation
+  and `ShardTranscript` (`tensornet.shard.transcript.v1`, `u64_be(len) || postcard(tensor)`).
+- **Reference shard engine (`tensornet-engine::shard`)**: generic `ShardEngine`/`DraftProposer`
+  traits plus `ReferenceShardEngine` (`shard-ref-tiny`: 8 layers, hidden 8, vocab 16, 120 MiB
+  weights, 1 KiB/token KV, max sequence 4096, 256 sessions/300 s engine TTL). Exact fixed-order
+  f32 toy math with no FMA/transcendentals (deterministic rational attention weights), per-layer
+  local KV, atomic forward/rollback, bit-exact whole-vs-split equivalence, whole `Engine`
+  generate/stream, tokenizer/detokenizer/argmax and `ReferenceDraftProposer` oracle. It is a
+  protocol test engine, not an LLM or speedup claim.
+- **Placement (`tensornet-sched`)**: whole-model best-fit ranking unchanged; when no candidate
+  fits whole, `plan_ring`/`choose_placement(_excluding)` build a contiguous fit-first ring with
+  checked u128 MiB formula (`ceil(weights*k/layers) + ceil(kv*ctx*k/(1024*layers))`), largest
+  usable memory first then `NodeId`, dedup by max usable, excluded set for hot-spare replanning,
+  and `InsufficientShardedMemory`.
+
+### M5-A worker sessions, ring coordinator and receipts
+
+- **Shard wire (`tensornet-net::shard`)**: `[u32 BE len][u16 BE version=1][postcard]` frames with
+  `len` in `2..=5 MiB` checked before allocation; messages
+  `ShardOpen/Forward/Rollback/Finalize/Close` and `ShardReply::Ok(Opened|Forward|RolledBack|
+  Finalized|Closed)` / `Error(RemoteError)`; validation on encode and decode (ids, model, ranges,
+  context 1..=16,777,216, tokens 1..=128, finalize accepted 1..=1,048,576, output text <=2 MiB,
+  tensor invariants, reply output exactly one tensor, receipt schema/range/token bounds); trait
+  defaults (`NodeService::shard` Handler "shard RPC is not supported", `shard_from` delegates to
+  `shard`, `NodeTransport::shard` Transport unsupported) and frame-roundtripped
+  `LocalNetwork::shard`.
+- **Worker sessions (`tensornet-node::shard`)**: `Worker::with_shard_engine` validates digest and
+  model equality with the whole engine. Sessions are keyed `(request_id, chunk)`, owned by the
+  authenticated caller (`shard_from(remote_node)` from QUIC; trusted local `None` from
+  LocalNetwork), capped 128 global / 16 per peer and pruned call-driven after 120 s. Phase mutex
+  `Opening/Active/Closed` serializes lifecycle; map std-mutex is never held across awaits; TTL
+  prune uses `try_lock` + same-Arc double-check; Closed entries/tombstones stay in the map until
+  `engine.close_shard` completes (RAII `SessionMapGuard`, including cancellation) so a trailing
+  close cannot delete a concurrently reopened engine session; Open recovers orphan
+  `SessionExists` once via close+retry. Input role validation leaves sessions active; engine,
+  digest, transcript or output-shape/role errors fail closed (remove + close). Outputs are
+  validated by stage role (`hidden` non-final, `logits` final), rows, cols and `prompt_tokens`.
+  Finalize is always terminal and signs `ReceiptBody` (schema 1, chunk, layer range, model/engine
+  digest, messages/transcript/output digests, accepted tokens, OS nonce, unix ms) before closing
+  the engine; repeated Finalize is unknown; Close is idempotent and calls `close_shard`
+  unconditionally for absent keys. Open enforces exactly one offered model profile per id.
+- **Coordinator (`tensornet-node::ring`, `lib`)**: `PreparedChat` has private
+  `PreparedPlacement::{Whole{ranking}, Ring{candidates, context_tokens}}` and
+  `infer_context_tokens`. Reference-model requests preflight prompt tokenization and
+  `prompt + max_tokens <= 4096`, validate `context_tokens` 1..=MAX, plan with
+  `context_tokens.max(needed).min(4096)`, and use whole ranking first. Non-reference models keep
+  the existing whole-model `InsufficientMemory` error when no whole node fits (ring runtime is
+  reference-only; `ShardEngine`/wire are generic M5-B extension points).
+- **Ring execution**: each attempt opens only contacted stages (recorded before Open), chains
+  prompt then token forwards, verifies per-stage output roles/rows/widths/prompt_tokens and
+  attributes failures to the producing stage. Speculative loop uses input `[pending] + drafts`
+  with `k_round = min(k, remaining - 1)` (k 1..=16 via `with_speculation`), verifies logit rows
+  `0..=K`, accepts prefix drafts, replaces at first mismatch, issues ordered `Rollback` of
+  `K - j` tokens to every stage and keeps pending as the last replacement; full acceptance adds a
+  bonus token from row K and requires no rollback. Token0 is emitted before the loop (so
+  `max_tokens == 1` streams), later text deltas are detokenized suffix growth; every shard/draft
+  await is raced against `deltas.closed()` when streaming and bounded by `RING_CALL_TIMEOUT`
+  (150 s), draft timeout is fatal `NodeError::Draft`, and consumer disconnect is fatal
+  `Transport("stream consumer disconnected")` after awaited cleanup with no settlement.
+- **Finalize/verification/settlement/audit**: each stage Finalize returns a signed receipt;
+  `verify_chain` (signatures, request, chunk order, contiguous ranges, digest links, coverage)
+  plus signer == stage node, layer range == plan, model/engine digest == manifest, first input
+  digest == messages digest, last output digest == output text digest and all accepted tokens ==
+  emitted completion tokens. Wire-invalid receipts are rejected by `ShardReply::validate` earlier
+  (Stage retryable); wire-valid tampering is fatal Trust/ReceiptMismatch. Verified receipts settle
+  in one atomic `Ledger::settle_work_batch` (cost = tokens * stage layers, one Spend total +
+  first-seen Earns); audit uses `AuditSelector::is_selected_chain` for >1 stages else
+  `is_selected`. `ChatOutcome.stages` carries ordered `StageOutcome {node, layer_lo, layer_hi,
+  cost, receipt}` for whole (single stage) and ring.
+- **Hot spare/cleanup/cancellation**: stage errors before any streaming delta exclude the failed
+  node plus contacted stages whose cleanup Close failed/timed out (2 s each), then replan up to
+  `max_attempts = 3` with fresh prompt prefill; failures after an emitted delta end with
+  `NoHealthyNode` without retry/settlement. `RingCleanupGuard` tracks contacted stages and on
+  future drop spawns best-effort sequential Close calls via `Handle::try_current()` with 2 s
+  timeouts. Timeout/drop/Close behavior is bounded; no KV checkpoint migration.
+- **Public iroh transport (`tensornet-iroh`)**: public-only `ALPN_SHARD_MUX` (8 public ALPNs = 4
+  mux + 4 legacy; mesh 6 unchanged) handled by `ShardHandler`/`MuxProtocol::Shard` on the public
+  router only. Server reads `ShardRequest` under `io_timeout` with stream-scoped malformed churn
+  helper (8-strike), checks own-revocation denial, shares `begin_inference` admission
+  (global/per-peer/per-IP concurrency, token buckets, abort budget, request_timeout,
+  `InferenceAccounting`, `SendResetGuard`, shared inference metrics), calls
+  `service.shard_from(remote_node, request)` cancellable on closed/stopped/timeout, validates
+  replies (invalid → sanitized Internal "shard response validation failed"), and writes guarded
+  replies without closing the sibling connection on stream failure. Client `IrohClient::shard`
+  is public-only (mesh returns "shard RPC is unavailable in mesh mode"), checks revocation,
+  validates request, acquires pooled `(node, ALPN_SHARD_MUX)` connection (no legacy fallback),
+  retries open once on stale reused lease, bounds open/write/finish/read with `infer_timeout`,
+  resets/stop on timeout/error via `ClientStreamGuard`, maps clean EOF to Transport and wire
+  errors to Wire. 8 public ALPNs and shared admission apply; docs/config note 4 public mux
+  connections per pooled client under per-IP default 32. Multi-stage/multi-round rings must tune
+  shared inference defaults (`inference_rate` key burst 16 @ 0.5 s / IP 32 @ 0.25 s; abort budget
+  key 8 @ 10 s / IP 16 @ 5 s; per-peer in-flight default 2) or hit `Overloaded`/rate limits.
+- **Gateway**: `x_tensornet.ring` array only when `stages.len() > 1` in non-stream and SSE finish
+  metadata; single-node JSON unchanged. New `NodeError::ShardConfig`/`Draft` map to 500
+  `internal_error`.
+- **Local evidence/residuals**: localhost QUIC/LocalNetwork tests only; no speedup/WAN/LLM-quality
+  claims. M5-B defers native llama.cpp layer-shard adapter (stock 1.1.0 lacks API; workspace
+  forbids unsafe), mesh sharding, generic non-reference tokenizer contract, cross-token overlap/
+  direct-return routing, KV checkpoint migration, replay/audit tolerance; TTL prune is
+  call-driven (bounded slots/KV until next shard call); final-stage worker signs
+  coordinator-supplied output_text without detokenizer recomputation.
 
 ## Scope of M4-E-2
 
@@ -147,7 +257,7 @@ unchanged.
   5 internal task failure (mux stream task panic).
 - Defaults: `IrohServerConfig.max_concurrent_streams = 16`,
   `connection_idle_timeout = 30 s`, `AbuseConfig.max_connections_per_ip = 32` (raised from 16
-  to fit up to ~10 pooled clients × 3 public mux ALPN connections behind one NAT/host while
+  to fit up to ~8 pooled clients × 4 public mux ALPN connections (infer/stream/directory/shard) behind one NAT/host while
   using half the global 64 cap; tunable for larger NAT/CI hosts); client
   `ConnectionPoolConfig::default() = { 20 s, 64 }`. Pool idle 20 s < server mux idle 30 s;
   legacy `close_grace` remains 2 s; QUIC keepalive/path defaults are preserved by the transport
@@ -271,7 +381,7 @@ unchanged:
    tombstones; `is_active_member` and `pinned_member_active` support admission/serving.
 3. **Mesh wire protocol (`tensornet-iroh::mesh`)**: dedicated ALPNs
    `tensornet.directory.mesh.v1`, `tensornet.infer.mesh.v1`,
-   `tensornet.infer.stream.mesh.v1` (public nodes advertise only the four public ALPNs; mesh
+   `tensornet.infer.stream.mesh.v1` (at M4-D-2 public nodes advertised four public ALPNs; M5-A expands the public set to eight incl. mux + shard; mesh
    nodes advertise only the three mesh ALPNs). Version-1 frames reuse the shared internal
    versioned framing helpers with a parameterized max size: auth frame `MeshAuth { delegation }`
    maximum 8 KiB; directory frame `MeshDirectoryMessage::{SyncRequest(MeshSyncRequest {
@@ -440,8 +550,9 @@ The M2/M3 local trust loop and the real llama.cpp worker are unchanged in behavi
 Still local/in-memory: ledger, audit lottery, public directory freshness/revocation state,
 private-mesh member/revocation/tombstone state and M4-E-1/E-2 rate/abort/connection/pool state
 (lost on restart), public tier only for the gateway (private meshes are separate
-access-controlled groups, not TEE tiers); no multi-mesh membership per process, no sharded
-ring (M5), no TEE/crypto tiers or OS sandbox (M6). M4-E-2 delivered mux multiplexing and
+access-controlled groups, not TEE tiers); no multi-mesh membership per process, no TEE/crypto tiers or OS sandbox (M6). M5-A delivers a
+reference shard ring/speculative coordinator/multi-stage receipts (M5-B native llama.cpp shard
+adapter and mesh sharding deferred); M4-E-2 delivered mux multiplexing and
 client connection pooling; legacy peers and legacy fallback connections remain unpooled
 one-shot, and WAN/scale benchmark evidence remains future/M6.
 M4-E-1 adds bounded in-process abuse controls, prompt inference cancellation and server
@@ -450,17 +561,17 @@ metrics at the iroh protocol boundary (see the M4-E-1 section below).
 ## Crate graph
 
 ```
-tensornet-core          types, postcard codec, receipt body, shared limits, validation (no I/O)
+tensornet-core          types, activation tensors/F16, shard I/O, postcard codec, receipt body, shared limits (no I/O)
 tensornet-crypto        Ed25519 identities, BLAKE3 digests, SignedReceipt
 tensornet-identity      TNID key files, atomic 0600 creation, NodeKey/TransportSecret (M4-A/B)
-tensornet-trust         verify_chain, AuditSelector, audit_seed_for
-tensornet-ledger        credits + stake + append-only journal (in-memory)
-tensornet-sched         fit-first whole-model ranking
-tensornet-engine        Engine trait (incl. streaming deltas) + deterministic MockEngine
+tensornet-trust         verify_chain, AuditSelector (single + chain), audit_seed_for
+tensornet-ledger        credits + stake + append-only journal, atomic batch settlement (in-memory)
+tensornet-sched         fit-first whole-model ranking + ring placement
+tensornet-engine        Engine trait + MockEngine + ShardEngine/DraftProposer + deterministic ReferenceShardEngine
 tensornet-llama         GGUF scanner, ModelManifest, Unix HTTP client (incl. incremental streaming), SSE engine, LlamaServerEngine
-tensornet-net           Directory/NodeTransport/NodeService/ManifestSource traits, DirectoryView/Cache, revocations, mesh records/views/cache, signed manifests, wire v2, LocalNetwork
-tensornet-iroh          iroh/QUIC transport: IrohNode (legacy + mux handlers), IrohClient (Directory+NodeTransport) + bounded ConnectionPool, directory v1/v2, streaming ALPNs, public/mesh legacy + mux ALPNs/messages, tickets/revocation/mesh tokens
-tensornet-node          Worker (sync + streaming), Coordinator (prepare/stream), LocalSwarm builders, build_coordinator helpers
+tensornet-net           transport/service traits, directory/mesh/revocations, manifests, wire v2, shard RPC/frame codec, LocalNetwork
+tensornet-iroh          iroh/QUIC transport: IrohNode/IrohClient, legacy+mux ALPNs incl. public-only shard, pool, directory/mesh, tickets/revocation/mesh tokens
+tensornet-node          Worker shard sessions + receipts, ring coordinator (speculation/streaming/hot-spare), LocalSwarm builders
 tensornet-gateway       axum router: /health, /v1/models, /v1/chat/completions (JSON + incremental SSE)
 tensornet-cli           `tensornet` binary: demo, serve (--p2p/--revocation/--mesh-invite/--mesh-revocation), bench-net, id, revoke, mesh init|invite|revoke, bench, --identity-key
 ```
@@ -790,9 +901,9 @@ online mode keeps wildcard client sockets for relay access). At M4-B both server
 endpoints offered ALPNs `tensornet.infer.v2` (non-streaming wire v2),
 `tensornet.infer.stream.v1` (streaming wire v2 chunks), `tensornet.directory.v1` (legacy
 manifest exchange), and `tensornet.directory.v2` (bounded manifest + revocation snapshot
-sync); M4-E-2 adds the six mux ALPNs on top (see the M4-E-2 section above) while the legacy
-ALPNs remain. Tests bind offline endpoints to `127.0.0.1:0` so no external network is
-touched.
+sync); M4-E-2 added six mux ALPNs and M5-A adds public-only `ALPN_SHARD_MUX` on top (see the
+M4-E-2 and M5-A sections above) while the legacy ALPNs remain. Tests bind offline endpoints to
+`127.0.0.1:0` so no external network is touched.
 
 ### Directory protocol v1 (legacy compatibility, `tensornet-iroh::directory`, ALPN `tensornet.directory.v1`)
 
@@ -1040,7 +1151,7 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
   between scan and llama-server's read (TOCTOU); M6's verified model/artifact fetch must verify digests on
   fetch, and M6 adds sandboxing/provenance.
 - `llama-server`'s `usage` token counts are trusted by the worker when signing receipts, as
-  with the mock engine; replay/audits arrive in M5/M6.
+  with the mock engine; replay/audits remain M5-B/M6.
 
 ## Threading and state
 
@@ -1104,19 +1215,19 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
 
 ## Extension points (why this is reusable)
 
-| Trait / type | Current state (M4-E-2) | Next implementation |
+| Trait / type | Current state (M5-A) | Next implementation |
 |---|---|---|
-| `Engine` (`tensornet-engine`) | `MockEngine`, `LlamaServerEngine` + `generate_stream` bounded delta streaming | sharded layer adapter (M5) |
+| `Engine`/`ShardEngine` (`tensornet-engine`) | `MockEngine`, `LlamaServerEngine` + `generate_stream`; generic `ShardEngine`/`DraftProposer` + deterministic `ReferenceShardEngine` (whole + shard) | native llama.cpp shard adapter; mesh sharding; generic non-reference tokenizer contract (M5-B) |
 | `Directory`, `DirectoryView`, `DirectoryCache` (`tensornet-net`) | `LocalNetwork` (loopback + revocations) and `IrohClient`/`IrohNode` (QUIC v2 gossip + v1 fallback, bounded freshness/revocation cache) | multi-mesh routing; persisted freshness/revocation state (M6) |
 | `MeshDirectoryCache`, `MeshDirectoryView`, `MeshDelegation`, `MeshCacheHandle` (`tensornet-net::mesh`, `tensornet-iroh`) | private-mesh admission, mesh-scoped gossip, shared node/client cache, authority revocation incl. bounded tombstone floor | multi-mesh membership; persisted mesh state / larger bounded stores (M6) |
-| `NodeTransport`, `NodeService` (`tensornet-net`) | `LocalNetwork` and `IrohClient`/`IrohNode` for non-streaming + streaming (`infer_stream`) with revoked-target refusal, pooled mux connections + Connect-only legacy fallback, RPC timeout coverage, prompt server-side cancellation and abort budgets | WAN benchmark evidence/scale tuning (tool supports WAN); partial billing (M6); multi-mesh routing |
+| `NodeTransport`, `NodeService` (`tensornet-net`) | `LocalNetwork` and `IrohClient`/`IrohNode` for non-streaming/streaming + shard RPC incl. `shard_from` caller ownership; revoked-target refusal, pooled mux connections (shard public-only, no legacy fallback), RPC timeout coverage, shared admission/abort budgets | WAN benchmark evidence/scale tuning; partial billing (M6); mesh sharding/native adapter (M5-B); multi-mesh routing |
 | `ManifestSource` (`tensornet-net`) | `Worker` signs fresh manifests; `IrohNode` caches/gossips them alongside revocations and refreshes own `MeshMember` in mesh mode | artifact provenance (M6) |
 | `Identity` store | `tensornet-identity` TNID key files + `TransportSecret`; CLI `--identity-key`/`revoke`/`id`/`mesh`; iroh key binding; public self-revocation and mesh authority invite/revocation tokens | OS keystore / device-bound identity, authority rotation/threshold (M6) |
 | Node manifest + revocation | `SignedNodeManifest`, `SignedRevocation` and `SignedMeshInvite`/`SignedMeshRevocation`/`MeshDelegation`/`MeshMember` verified at register/startup, refresh, server send, sync merge, client cache, admission, and coordinator view filtering | persisted anti-rollback/mesh floors (M6) |
-| Wire contract | framed v2 inference (non-stream + `StreamChunk`) + directory v1/v2 snapshots + version-1 mesh auth/directory frames over QUIC on legacy and mux ALPNs; 64/64 caps, 8 KiB auth / 256 KiB directory caps, packing, timeouts, global/per-IP/per-peer in-flight caps (mesh keyed by invitee), per-IP/per-key token buckets, connection caps, mesh pre-auth gate (legacy close codes vs mux stream-scoped structured errors), stream cap/idle/churn limit/code 5, typed writer/terminal resets, `InferenceAccounting`, 26-field `ServerMetricsSnapshot`, pool/fallback/verification (`bench-net`) | partial billing (M6); broader WAN/scale evidence; multi-mesh routing |
-| `Ledger` | in-memory map + journal | persistent ledger, global starter pool (M6) |
-| `AuditSelector` seed | deterministic demo seed from request id | public randomness beacon revealed after commitment (M6) |
-| `Placement` | whole-model fit-first | sharded ring planner (M5) |
+| Wire contract | framed v2 inference (non-stream + `StreamChunk`) + directory v1/v2 snapshots + version-1 mesh auth/directory frames + M5-A shard RPC frames (5 MiB cap) over QUIC on legacy and mux ALPNs (shard public-only); 64/64 caps, 8 KiB auth / 256 KiB directory caps, packing, timeouts, global/per-IP/per-peer in-flight caps (mesh keyed by invitee), per-IP/per-key token buckets, connection caps, mesh pre-auth gate (legacy close codes vs mux stream-scoped structured errors), stream cap/idle/churn limit/code 5, typed writer/terminal resets, `InferenceAccounting`, 26-field `ServerMetricsSnapshot`, pool/fallback/verification (`bench-net`) | partial billing (M6); broader WAN/scale evidence; multi-mesh routing |
+| `Ledger` | in-memory map + journal + atomic single/batch work settlement | persistent ledger, global starter pool (M6) |
+| `AuditSelector` | single receipt + multi-receipt chain selection (seed remains deterministic demo seed from request id) | public randomness beacon revealed after commitment (M6) |
+| `Placement` (`tensornet-sched`) | whole-model fit-first + contiguous layer ring planner (`plan_ring`/`choose_placement_excluding`, exclusions, checked memory formula) | non-reference ring tokenizer/runtime + native llama.cpp shard adapter (M5-B) |
 | `Tiers` | `Public` only at the gateway | Verified / Confidential / Private (M6) |
 | `ModelManifest` (`tensornet-llama`) | local GGUF scan + BLAKE3 pin; model digests advertised in signed node manifests | artifact fetch/provenance/allowlists (M6) |
 
