@@ -1,4 +1,231 @@
-# Architecture (M4-E-1)
+# Architecture (M4-E-2)
+
+## Scope of M4-E-2
+
+M4-E-2 adds connection multiplexing, a bounded client pool, a network benchmark CLI, gateway
+`stream_options`/`n` handling and explicit stream reset/cancellation semantics while keeping
+wire v2, directory v1/v2, mesh frames, `NodeManifest`/receipt schemas and legacy ALPN handlers
+unchanged.
+
+### ALPN capability negotiation and legacy preservation
+
+- Six mux ALPNs are added: `tensornet.directory.v2.mux`, `tensornet.infer.v2.mux`,
+  `tensornet.infer.stream.v1.mux`, `tensornet.directory.mesh.v1.mux`,
+  `tensornet.infer.mesh.v1.mux`, `tensornet.infer.stream.mesh.v1.mux`. They carry the exact
+  same wire frames as their legacy counterparts (directory v2 frames, wire v2 inference
+  frames, mesh `MeshAuth` preamble + wire/mesh directory frames); the ALPN is the capability
+  signal. Public servers advertise the mux public set + legacy `ALPN_INFERENCE`,
+  `ALPN_INFERENCE_STREAM`, `ALPN_DIRECTORY`, `ALPN_DIRECTORY_V2` (directory v1 is legacy
+  only); mesh servers advertise only mesh mux + legacy mesh sets (never public ALPNs).
+- **Legacy handlers are preserved exactly (M4-E-1 behavior)**: single stream per connection,
+  mesh pre-auth gate before `accept_bi`, `io_timeout` reads, read/write failures close the
+  connection with existing codes, wrong/malformed application frames get the same terminal or
+  close behavior, `finish_connection` waits `close_grace` then closes. The only addition is
+  `StreamActivityGuard` accounting (`streams_accepted_total`/`streams_active`).
+- The server binds with a `QuicTransportConfig` built from `IrohServerConfig`:
+  `max_concurrent_bidi_streams = max_concurrent_streams` (default
+  `DEFAULT_MAX_CONCURRENT_STREAMS = 16`, validated `1..=1024`) and
+  `max_concurrent_uni_streams = 0` (servers never need client-initiated uni streams). The
+  QUIC stream limit is the first backpressure layer; clients block in `open_bi` when at cap.
+
+### Server multiplex loop, stream scope and accounting
+
+- Handler structs carry a `multiplex: bool`; legacy ALPNs dispatch to the M4-E-1 handlers, mux
+  ALPNs dispatch to `serve_mux_connection` (public: directory v2/infer/stream; mesh: mesh
+  directory/infer/stream).
+- `serve_mux_connection` holds one connection permit (`admit_connection`) for the connection
+  lifetime, keeps a `JoinSet` of per-stream tasks capped by `max_concurrent_streams`
+  (defense in depth on top of the QUIC limit), drains completed tasks with `try_join_next`,
+  and runs a `connection_idle_timeout` timer (default 30 s) **only when the task set is empty**
+  (the timer restarts after the last stream completes). Idle close is immediate
+  `connection.close(0, "idle")` + `connections_idle_closed_total` (no post-local-close grace
+  wait). A task panic (`JoinError::is_panic`) closes the connection with app code 5
+  `APP_CLOSE_INTERNAL` `"internal error"`; all join sites inspect panics and `accept_bi`/`join`
+  `None`/error paths break. On non-idle exit the loop drains tasks up to `close_grace` (a panic
+  during drain closes code 5 and breaks), calls `tasks.shutdown().await` for stragglers, then
+  closes `0/"done"` only if still open. Per-stream IP is captured from `connection_ip` at
+  stream accept (so relay→direct upgrade is picked up by later streams).
+- Each mux stream gets a `StreamActivityGuard` (increments `streams_accepted_total` +
+  `streams_active`; drop decrements active even on abort/panic). Malformed/truncated/reset/read
+  timeout streams are stream-scoped: no terminal frame, `send.reset(0)` + `recv.stop(0)`, and
+  a shared per-connection consecutive-malformed counter increments; any successfully decoded
+  frame resets it to 0; reaching `MAX_MUX_MALFORMED_STREAMS = 8` closes the connection with
+  `APP_CLOSE_PROTOCOL_ERROR` (siblings settle via accounting guards). Application terminal
+  results (invalid request, denials, overload/rate/abort, service errors, timeouts, write
+  failures) finish only that stream; the connection closes only on admission-cap failure, peer
+  close, task panic code 5, malformed churn limit, or idle close.
+- Mux mesh pre-auth gate (`mux_mesh_auth_gate`) runs per stream before reading auth: on
+  concurrency/rate denial it writes one structured terminal `Overloaded` error for that stream
+  (`"too many in-flight mesh auth requests"` / `"mesh auth rate limit exceeded"`;
+  `MeshDirectoryMessage::Error` for directory mesh, `WireBody::Error` with `request_id: None`
+  for inference/stream), increments the existing metrics, stops recv without reading
+  auth/request, and leaves the pooled connection/siblings alive. Legacy mesh pre-auth keeps
+  pre-stream connection close codes 3/4.
+- **Inference accounting guard**: every started mux inference wraps its `AbortReservation` in
+  `InferenceAccounting` with explicit exactly-once settlements (`settle_response`,
+  `settle_client_aborted`, `settle_writer_failed`/`settle_write_failed`) and a latched
+  `mark_timeout`. Unsettled `Drop` (task abort, panic, loop shutdown) marks the reservation
+  unpaid and counts `inference_aborted_by_client_total` (or `inference_write_failed_total` if a
+  timeout was already latched), so the quiescent partition invariant
+  `started == responses + aborted_by_client + write_failed` holds under arbitrary task aborts
+  and the abort budget is consumed deterministically. Delivered timeout terminals still count
+  as `responses` + `timed_out` and consume budget.
+- **Typed writer/terminal outcomes and resets**: streaming writer outcomes are
+  `Send(SendStream) | Stopped | Failed | ConnectionClosed`; terminal/directory writes return
+  `Written | Stopped | Failed`. `send.stopped()` races `io_timeout` writes using biased
+  selects; stop/failure/timeout explicitly reset the send stream (`SendResetGuard` also resets
+  on task abort/panic mid-write; helper resets on failure; normal finish is disarmed before
+  drop) so abandoned streams never fall back to `SendStream` drop (`finish`) and retain QUIC
+  credit. The writer task has a panic-notify guard and an `AbortOnDrop` handle kept armed
+  across awaits; a writer panic wakes the handler and maps to `write_failed`. Non-stream mux
+  selects biased `connection.closed()`, `send.stopped()`, `timeout_at(request_timeout,
+  service)`; client stop/close drops the service future and settles aborted. Streaming main
+  selects biased connection close, writer-stopped notify, writer-failed notify, and timeout/
+  service; done branches await the writer outcome and route deterministically (a late stop or
+  close still settles abort, a failed writer settles write-failed, a successful drain writes
+  the terminal).
+
+### Client pool and RPC routing
+
+- `pool.rs`: `ConnectionPoolConfig { idle_timeout: 20 s, max_connections: 64 }` (validated;
+  `IrohClientConfig.pool`), `ConnectionPoolStats { connections_open,
+  connections_opened_total, connections_reused_total, connections_replaced_total,
+  connections_evicted_total, pool_full_errors_total }` via
+  `IrohClient::pool_stats()`. Entries are keyed by `(NodeId, &'static [u8] mux ALPN)`; each has
+  a `tokio::sync::Mutex` connect lock (single-flight connect/replacement) and a short
+  `std::sync::Mutex<EntryState { connection, generation, leases, last_used }>`.
+  `acquire` reuses a healthy connection when `leases > 0 || last_used.elapsed() < idle_timeout`
+  (bumping reused), otherwise takes/closes the existing connection with `"pool replace"` and
+  bumps replaced only if one was actually taken, then connects under `connect_timeout`. At
+  capacity it evicts the LRU sole-Arc entry with `leases == 0`, unlocked state and a
+  connection (`"pool evict"`, bumps evicted), purging empty entries orphaned by cancelled
+  connects; if all entries are active it bumps `pool_full_errors_total` and fails closed with
+  `IrohError::Io("connection pool is full of active connections")`. Failed connects remove
+  their empty entry when nothing else holds it (cleanup adds no replaced/evicted bumps; an old
+  connection already taken and replaced before the failed connect stays counted; returns a
+  closed error if `close_all` raced). Store-after-connect re-checks `closed` and that the entry is still mapped under the
+  entries lock, closing any late connection, so `close_all` and connects cannot orphan an open
+  entry. `PoolLease` Drop decrements leases and only updates `last_used`/clears a closed
+  connection when its generation still matches (stale lease drops never disturb a replacement);
+  `invalidate` takes/closes only on generation match; `close_all` sets closed, drains entries
+  and closes current connections; `connect_unpooled` checks closed before/after connect.
+- `IrohClient` routes directory v2, mesh directory, non-stream and streaming RPCs through mux
+  ALPNs with the pool. Initial acquire uses `connect_timeout`; everything after (open_bi,
+  stale-retry, request write, exchange) runs inside the existing `manifest_timeout` /
+  `infer_timeout`, so queued `open_bi` at the server stream cap is bounded and cancellable.
+  `open_mux_stream` retries once only when the lease was reused and `open_bi` failed (invalidates
+  + drops + re-acquires inside the same RPC budget, opens once more); a fresh lease open failure
+  invalidates and returns `IrohError::Io(context: err)` without reconnecting; all retry/reacquire
+  errors are mapped to `Io` (never raw `Connect`). `ClientStreamGuard` resets the request send
+  half and stops recv unless a terminal frame completed, so timeouts/cancellation/protocol
+  errors do not leave truncated requests or hold credit on pooled connections; normal terminal
+  paths disarm it. Deltas channel/disconnect handling and all existing error strings are
+  preserved.
+- **Uniform fallback predicate**: only an initial mux `pool.acquire` returning
+  `IrohError::Connect` triggers unpooled legacy fallback. `Timeout`, pool-full/closed `Io`, and
+  any post-connect/open/exchange error never downgrade.
+  - Directory: mux v2 connect rejection → legacy v2 unpooled; legacy v2 initial Connect
+    rejection → legacy v1 unpooled; legacy v2 timeout/exchange errors propagate (no v1).
+  - Mesh directory/inference/stream: mux ALPN Connect rejection → matching legacy mesh ALPN
+    (directory: `ALPN_DIRECTORY_MESH`; inference/stream: `ALPN_INFERENCE_MESH`/
+    `ALPN_INFERENCE_STREAM_MESH`); other errors propagate.
+  - Public inference/stream: mux Connect rejection → `ALPN_INFERENCE`/`ALPN_INFERENCE_STREAM`.
+  - Legacy connections are one-shot, closed after the exchange/timeout, not pooled; legacy
+    v1 directory keeps its `manifest request timed out` message; RPC timeout messages unchanged.
+
+### Metrics, configuration and tuning
+
+- `ServerMetricsSnapshot` now has 26 fields: adds `streams_active` (gauge accepted streams
+  executing handlers, legacy + mux), `streams_accepted_total` (every accepted stream), and
+  `connections_idle_closed_total` (server mux idle closes only). `mesh_auth_attempts_total` is
+  per legacy connection / per mux stream; `inference_aborted_by_client_total` includes stream
+  cancellation and accounting-guard fallback for aborted/panicked tasks;
+  `inference_write_failed_total` includes writer-task panic/failure and unsettled timeout
+  guards.
+- `App close codes`: 1 protocol error (also malformed churn limit), 2 io timeout, 3 overloaded
+  (legacy connection cap/pre-auth concurrency), 4 rate limited (legacy pre-auth mesh rate),
+  5 internal task failure (mux stream task panic).
+- Defaults: `IrohServerConfig.max_concurrent_streams = 16`,
+  `connection_idle_timeout = 30 s`, `AbuseConfig.max_connections_per_ip = 32` (raised from 16
+  to fit up to ~10 pooled clients × 3 public mux ALPN connections behind one NAT/host while
+  using half the global 64 cap; tunable for larger NAT/CI hosts); client
+  `ConnectionPoolConfig::default() = { 20 s, 64 }`. Pool idle 20 s < server mux idle 30 s;
+  legacy `close_grace` remains 2 s; QUIC keepalive/path defaults are preserved by the transport
+  config builder.
+
+### Gateway streaming options and `bench-net`
+
+- Gateway `ChatCompletionRequest` accepts `stream_options: { include_usage: bool? }`
+  (deserialization validates the shape; both true/false/absent accepted) and `n: i64?`.
+  `n` absent or 1 is accepted; any other integer (0, 2, >u32, negative) returns HTTP 400
+  `invalid_request_error` with exact message
+  `n must be 1 (multi-choice n>1 is not supported), got {n}`. Malformed JSON types (number
+  `stream_options`, string `include_usage`, string/float `n`) are JSON rejections mapped to
+  400. The verified SSE finish chunk always emits `usage` + `x_tensornet` regardless of
+  `include_usage`.
+- CLI `bench-net` validates peer ticket, prompt, model id, max tokens (1..=256), requests
+  (1..=10000), concurrency (1..=256, ≤ requests), warmup (0..=100) before binding; binds an
+  ephemeral `IrohClient` (offline direct or online relay/n0, optional bind, default pool/
+  timeouts); times one directory query; requires the peer's own manifest (`node_id == peer`,
+  `verify_at(now)`) and selects `--model` or the first model; runs sequential warmup then
+  `concurrency` JoinSet workers pulling indices from an `AtomicU32` (first error stops issuing,
+  `abort_all`, drain remaining, return first error; `client.close()` always runs). Each attempt
+  builds a fresh `InferRequest`; streaming uses a bounded(64) channel drained by a task whose
+  delta count is awaited even on error. Only `NetError::Remote(Overloaded)` with message
+  `"inference rate limit exceeded"` or `"too many in-flight requests"` is retried with
+  50 ms→500 ms backoff inside a 150 s `DEFAULT_INFER_TIMEOUT` per-request deadline; other
+  errors abort. Every response is verified before counting: request id, exactly one receipt
+  via `verify_chain(request_id, &[receipt], Some(model.layers))`, signer == peer, manifest
+  `verify_at(now)`, receipt model digest == manifest model digest, engine digest == manifest
+  engine digest, input digest == `messages_digest(request.messages)`, output digest ==
+  `digest(output bytes)`, `response.completion_tokens == receipt.body.accepted_tokens <=
+  max_tokens`. Latency stats (nearest-rank percentiles, 3 decimals) use only the final
+  successful attempt; tokens counted are signed `accepted_tokens`. Output fields: peer, model,
+  mode, prompt, max_tokens, requests, warmup, concurrency, wall_ms, throughput_rps,
+  latency_ms {min,p50,p95,p99,max}, retries_total, overload_rejections_total,
+  completion_tokens_total, output_tokens_per_second, stream_deltas_total, directory_ms, pool.
+
+### Multi-mesh research note (deferred)
+
+Single mesh per process remains a deliberate invariant (ALPN sets are fixed per endpoint,
+`MeshDirectoryCache` is bound to one `MeshId`, pool keys have no mesh dimension, and
+server/client handlers hold one mesh invite/delegation). Supporting multiple memberships would
+need per-mesh endpoint handles or mesh-tagged ALPNs, per-mesh caches/schedulers/revocation
+isolation in `NodeState`/`IrohClient`, mesh-scoped connection-pool keys, and an operator model
+for which mesh a request may use. Deferred to future work/M6; documented so embedders do not
+assume multi-mesh routing.
+
+### M4-E-2 simplifications and residuals (explicit)
+
+- **Lazy pool idle**: there is no background reaper; idle entries are replaced lazily on
+  acquire (or by server idle close/`close_all`). `connections_open` is a healthy gauge; closed
+  entries are cleared on acquire/lease drop/`close_all`. Bounded by `max_connections`; active
+  full pools fail closed.
+- **Legacy fallback**: probes the mux ALPN first on initial Connect rejection, has no
+  capability cache, and always uses unpooled one-shot legacy connections; old peers never get
+  multiplexing; old clients keep hitting legacy server handlers unchanged (v1 directory is
+  legacy only). Post-connect mux protocol errors do not downgrade.
+- **Mux failure scope**: malformed/truncated/reset/cancelled read streams are stream-scoped
+  (unlike legacy close-on-protocol-error) and bounded by the per-connection 8-strike churn
+  limit, stream cap, QUIC windows, `io_timeout`, rate/concurrency gates and idle timeout;
+  malformed streams are not charged to directory/inference token buckets directly. Structured
+  mux mesh pre-auth errors are written without reading auth/request; validated requests fit
+  the 1.25 MB QUIC stream window, but a hypothetical raw frame up to the 4 MiB wire cap could
+  still be mid-write when the server stops recv, surfacing a transport error instead of the
+  structured denial (normal clients unaffected).
+- **Abort/classification**: stream stop (`send.stopped`) is classified client-abort before
+  service completion; write errors/timeouts are write-failed; late stops/terminal stops follow
+  typed outcomes; task abort/panic settles via the accounting guard. There is still no partial
+  billing or hard llama-server cancellation (M6), and the abort-budget/limiter tables remain
+  in-memory/process-local.
+- **Backpressure**: bounded channels, QUIC stream/window defaults, server stream cap, pool cap
+  and `--concurrency` are the knobs; no custom flow-control tuning UI.
+- **Per-IP connection cap**: default 32 fits pooled clients behind NAT but is not a Sybil
+  defense; pre-handshake filtering and relay-only per-IP controls remain out of scope (M6).
+- **Benchmarks/gateway**: `bench-net` retries only rate/in-flight Overloaded responses; other
+  failures abort; per-attempt latency excludes retry backoff. Local loopback numbers are local
+  evidence only (unoptimized dev build); no WAN results claimed. `n>1` multi-choice streaming
+  is rejected, and gateway HTTP rate limits are not implemented (M6).
 
 ## Scope of M4-E-1
 
@@ -211,10 +438,12 @@ The M2/M3 local trust loop and the real llama.cpp worker are unchanged in behavi
   the gateway and coordinator while leaving non-streaming behavior unchanged.
 
 Still local/in-memory: ledger, audit lottery, public directory freshness/revocation state,
-private-mesh member/revocation/tombstone state and M4-E-1 rate/abort/connection limiter state
+private-mesh member/revocation/tombstone state and M4-E-1/E-2 rate/abort/connection/pool state
 (lost on restart), public tier only for the gateway (private meshes are separate
-access-controlled groups, not TEE tiers); no multi-mesh membership per process, no connection
-pooling/reuse yet (M4-E-2/M6), no sharded ring (M5), no TEE/crypto tiers or OS sandbox (M6).
+access-controlled groups, not TEE tiers); no multi-mesh membership per process, no sharded
+ring (M5), no TEE/crypto tiers or OS sandbox (M6). M4-E-2 delivered mux multiplexing and
+client connection pooling; legacy peers and legacy fallback connections remain unpooled
+one-shot, and WAN/scale benchmark evidence remains future/M6.
 M4-E-1 adds bounded in-process abuse controls, prompt inference cancellation and server
 metrics at the iroh protocol boundary (see the M4-E-1 section below).
 
@@ -230,10 +459,10 @@ tensornet-sched         fit-first whole-model ranking
 tensornet-engine        Engine trait (incl. streaming deltas) + deterministic MockEngine
 tensornet-llama         GGUF scanner, ModelManifest, Unix HTTP client (incl. incremental streaming), SSE engine, LlamaServerEngine
 tensornet-net           Directory/NodeTransport/NodeService/ManifestSource traits, DirectoryView/Cache, revocations, mesh records/views/cache, signed manifests, wire v2, LocalNetwork
-tensornet-iroh          iroh/QUIC transport: IrohNode server, IrohClient (Directory+NodeTransport), directory v1/v2, streaming ALPN, public + mesh ALPNs/messages, tickets/revocation/mesh tokens
+tensornet-iroh          iroh/QUIC transport: IrohNode (legacy + mux handlers), IrohClient (Directory+NodeTransport) + bounded ConnectionPool, directory v1/v2, streaming ALPNs, public/mesh legacy + mux ALPNs/messages, tickets/revocation/mesh tokens
 tensornet-node          Worker (sync + streaming), Coordinator (prepare/stream), LocalSwarm builders, build_coordinator helpers
 tensornet-gateway       axum router: /health, /v1/models, /v1/chat/completions (JSON + incremental SSE)
-tensornet-cli           `tensornet` binary: demo, serve (--p2p/--revocation/--mesh-invite/--mesh-revocation), id, revoke, mesh init|invite|revoke, bench, --identity-key
+tensornet-cli           `tensornet` binary: demo, serve (--p2p/--revocation/--mesh-invite/--mesh-revocation), bench-net, id, revoke, mesh init|invite|revoke, bench, --identity-key
 ```
 
 Rules:
@@ -557,11 +786,13 @@ endpoint and returns `IrohError::Timeout`. `EndpointOptions::offline_direct()` u
 `clear_ip_transports()` runs first so only the requested IP socket is bound (no implicit
 IPv6 wildcard); CLI `--p2p-bind` applies only to the server endpoint, and in offline mode the
 client reuses the same IP with an ephemeral port (so a loopback bind confines both sockets;
-online mode keeps wildcard client sockets for relay access). Both server and client
-endpoints offer ALPNs `tensornet.infer.v2` (non-streaming wire v2),
+online mode keeps wildcard client sockets for relay access). At M4-B both server and client
+endpoints offered ALPNs `tensornet.infer.v2` (non-streaming wire v2),
 `tensornet.infer.stream.v1` (streaming wire v2 chunks), `tensornet.directory.v1` (legacy
 manifest exchange), and `tensornet.directory.v2` (bounded manifest + revocation snapshot
-sync). Tests bind offline endpoints to `127.0.0.1:0` so no external network is touched.
+sync); M4-E-2 adds the six mux ALPNs on top (see the M4-E-2 section above) while the legacy
+ALPNs remain. Tests bind offline endpoints to `127.0.0.1:0` so no external network is
+touched.
 
 ### Directory protocol v1 (legacy compatibility, `tensornet-iroh::directory`, ALPN `tensornet.directory.v1`)
 
@@ -842,17 +1073,23 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
   limiters use short-lived `std::sync::Mutex` guards around integer counters/maps with RAII
   permits/reservations; the directory cache uses another short-lived
   `std::sync::Mutex<DirectoryCache>` (no lock held across `.await`, poison recovered). Each
-  connection is handled by its own Router task; one request per connection. Streaming spawns a
-  writer task owning the delta receiver and selects on `connection.closed()`, a writer-failure
-  `Notify` and `timeout_at`; the handler drops the service future on abort/writer failure,
-  releases class permits and abort reservations immediately after terminal I/O (before
-  `finish_connection`), and only the connection permit is held through `close_grace`. A
-  client that reads a successful response but delays closing its connection therefore does not
-  hold request concurrency slots or abort tokens.
+  legacy connection is handled by its own Router task (one request, then close after
+  `close_grace`). Each mux connection is handled by a Router task that owns a `JoinSet` of
+  stream tasks (capped by `max_concurrent_streams`, idle timer only while empty, bounded drain
+  then `shutdown` on exit); legacy streaming spawns the same writer task shape and mux
+  streaming selects on `connection.closed()`, writer-stopped/writer-failed `Notify`,
+  `send.stopped()` and `timeout_at`; handlers drop the service future on abort/writer failure,
+  release class permits and abort reservations immediately after terminal I/O, and mux tasks
+  use `InferenceAccounting` so task abort/panic (e.g. connection-loop shutdown) settles
+  exactly once. Connection permits are held for connection lifetime (legacy `close_grace` only
+  waits for the peer close after I/O; mux `close_grace` bounds stream-task drain).
 - `IrohClient` snapshots its `RwLock<BTreeMap<NodeId, EndpointAddr>>` peer map before awaiting
   network I/O; `add_peer` is a brief synchronous write, and its `Mutex<DirectoryCache>` /
   shared `MeshCacheHandle` mutex are held only for synchronous cache reads/merges, never across
-  `.await`.
+  `.await`. Its `Arc<ConnectionPool>` stores entries under a short `std::sync::Mutex` map whose
+  per-entry `tokio::sync::Mutex` serializes connects; entry state uses a short
+  `std::sync::Mutex` and is never locked across `.await`. In-flight RPC futures hold a
+  `PoolLease` (RAII) and a `ClientStreamGuard` (reset/stop on early drop).
 - `MeshNodeState.cache` and `MeshClientState.cache` wrap `MeshDirectoryCache` in a short-lived
   `std::sync::Mutex` (poison recovered); `MeshCacheHandle` is an opaque `Arc` clone shared by
   the CLI mesh node and its delegated client so revocation/member observations apply to both
@@ -862,19 +1099,21 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
 - `tensornet-gateway` streaming state owns the coordinator `JoinHandle` and delta receiver;
   dropping the SSE response drops the receiver, which cancels the coordinator request; the
   detached task exits after reporting consumer-disconnected without settling.
+  `ChatCompletionRequest` deserializes optional `stream_options`/`n`; validation rejects
+  `n != 1` before preparation; the finish chunk always includes usage + `x_tensornet`.
 
 ## Extension points (why this is reusable)
 
-| Trait / type | M4-E-1 state | Next implementation |
+| Trait / type | Current state (M4-E-2) | Next implementation |
 |---|---|---|
 | `Engine` (`tensornet-engine`) | `MockEngine`, `LlamaServerEngine` + `generate_stream` bounded delta streaming | sharded layer adapter (M5) |
 | `Directory`, `DirectoryView`, `DirectoryCache` (`tensornet-net`) | `LocalNetwork` (loopback + revocations) and `IrohClient`/`IrohNode` (QUIC v2 gossip + v1 fallback, bounded freshness/revocation cache) | multi-mesh routing; persisted freshness/revocation state (M6) |
 | `MeshDirectoryCache`, `MeshDirectoryView`, `MeshDelegation`, `MeshCacheHandle` (`tensornet-net::mesh`, `tensornet-iroh`) | private-mesh admission, mesh-scoped gossip, shared node/client cache, authority revocation incl. bounded tombstone floor | multi-mesh membership; persisted mesh state / larger bounded stores (M6) |
-| `NodeTransport`, `NodeService` (`tensornet-net`) | `LocalNetwork` and `IrohClient`/`IrohNode` for non-streaming + streaming (`infer_stream`) with revoked-target refusal, prompt server-side cancellation and abort budgets | connection pooling/reuse + WAN benchmarks (M4-E-2/M6) |
+| `NodeTransport`, `NodeService` (`tensornet-net`) | `LocalNetwork` and `IrohClient`/`IrohNode` for non-streaming + streaming (`infer_stream`) with revoked-target refusal, pooled mux connections + Connect-only legacy fallback, RPC timeout coverage, prompt server-side cancellation and abort budgets | WAN benchmark evidence/scale tuning (tool supports WAN); partial billing (M6); multi-mesh routing |
 | `ManifestSource` (`tensornet-net`) | `Worker` signs fresh manifests; `IrohNode` caches/gossips them alongside revocations and refreshes own `MeshMember` in mesh mode | artifact provenance (M6) |
 | `Identity` store | `tensornet-identity` TNID key files + `TransportSecret`; CLI `--identity-key`/`revoke`/`id`/`mesh`; iroh key binding; public self-revocation and mesh authority invite/revocation tokens | OS keystore / device-bound identity, authority rotation/threshold (M6) |
 | Node manifest + revocation | `SignedNodeManifest`, `SignedRevocation` and `SignedMeshInvite`/`SignedMeshRevocation`/`MeshDelegation`/`MeshMember` verified at register/startup, refresh, server send, sync merge, client cache, admission, and coordinator view filtering | persisted anti-rollback/mesh floors (M6) |
-| Wire contract | framed v2 inference (non-stream + `StreamChunk`) + directory v1/v2 snapshots + version-1 mesh auth/directory frames over QUIC; 64/64 caps, 8 KiB auth / 256 KiB directory caps, packing, timeouts, global/per-IP/per-peer in-flight caps (mesh keyed by invitee), per-IP/per-key token buckets, connection caps, mesh pre-auth gate, abort budget, `ServerMetricsSnapshot` (wire/ALPN/`RemoteErrorCode` unchanged) | connection reuse/pooling + WAN benchmarks (M4-E-2/M6); partial billing (M6) |
+| Wire contract | framed v2 inference (non-stream + `StreamChunk`) + directory v1/v2 snapshots + version-1 mesh auth/directory frames over QUIC on legacy and mux ALPNs; 64/64 caps, 8 KiB auth / 256 KiB directory caps, packing, timeouts, global/per-IP/per-peer in-flight caps (mesh keyed by invitee), per-IP/per-key token buckets, connection caps, mesh pre-auth gate (legacy close codes vs mux stream-scoped structured errors), stream cap/idle/churn limit/code 5, typed writer/terminal resets, `InferenceAccounting`, 26-field `ServerMetricsSnapshot`, pool/fallback/verification (`bench-net`) | partial billing (M6); broader WAN/scale evidence; multi-mesh routing |
 | `Ledger` | in-memory map + journal | persistent ledger, global starter pool (M6) |
 | `AuditSelector` seed | deterministic demo seed from request id | public randomness beacon revealed after commitment (M6) |
 | `Placement` | whole-model fit-first | sharded ring planner (M5) |
@@ -892,7 +1131,7 @@ or `RemoteErrorCode`:
 
   | Control | Global | Per-IP | Per-key | Notes |
   |---|---|---|---|---|
-  | Connections | 64 | 16 | 8 | key = authenticated remote endpoint id (pre-auth) |
+  | Connections | 64 | 32 | 8 | key = authenticated remote endpoint id (pre-auth); per-IP default raised 16 → 32 in M4-E-2 for pooled clients |
   | Inference concurrency | 8 (`max_in_flight_requests`) | 4 (`max_in_flight_per_ip`) | 2 (`max_in_flight_per_peer`) | key = remote endpoint (public) or mesh invitee (post-auth) |
   | Directory concurrency | 16 | 8 | 4 | key = remote endpoint (public) or mesh invitee (post-auth) |
   | Mesh-auth concurrency | 16 | 8 | 4 | key = remote endpoint; held only through auth/read |
@@ -999,9 +1238,11 @@ or `RemoteErrorCode`:
   until it next observes the closed socket, and dropping the engine future removes its
   internal timer. There is no partial billing/settlement or hard engine cancellation RPC; the
   abort budget bounds repeated client attempts, not that backend tail.
-- **No gateway rate limits / no pooling**: HTTP gateway rate limiting is not part of M4-E-1;
-  connection pooling/reuse and WAN benchmarks remain M4-E-2/M6. Metrics are process-local
-  atomics (no persistence/HTTP endpoint/latency histograms).
+- **No gateway rate limits / no pooling (at M4-E-1; M4-E-2 later delivered mux pooling)**:
+  HTTP gateway rate limiting is not part of M4-E-1/E-2; connection pooling/reuse was delivered
+  in M4-E-2 (see the M4-E-2 section above) while WAN/scale benchmark evidence remains
+  future/M6. Metrics are process-local atomics (no persistence/HTTP endpoint/latency
+  histograms).
 - **No cached-state change**: public/mesh cache caps and in-memory/persistence residuals from
   M4-D-1/D-2 are unchanged.
 
@@ -1086,9 +1327,10 @@ or `RemoteErrorCode`:
   direct discovery of newly gossiped nodes still requires peer tickets; old v1 peers neither
   understand nor propagate revocations (new clients still enforce locally known revocations
   against v1 responses), and there is no full eclipse/Sybil resistance yet.
-- **One RPC per QUIC connection** (no pooling/multiplexing yet), for directory,
-  non-streaming, and streaming RPCs. Streaming cancellation closes the connection. Pooling is
-  deferred to M4-E-2/M6.
+- **One RPC per legacy QUIC connection** (no pooling/multiplexing at M4-C; M4-E-2 later
+  added mux ALPNs, pooled persistent connections and stream-scoped cancellation while keeping
+  the legacy single-RPC handlers), for directory, non-streaming, and streaming RPCs. Legacy
+  streaming cancellation closes the connection.
 - **Tentative streaming with verification at completion**: content chunks before the finish
   chunk are unverified; the final receipt still binds the complete output and token count, and
   settlement/audit selection happen only after the terminal response. There is no per-token
@@ -1098,8 +1340,9 @@ or `RemoteErrorCode`:
   by ALPN; an M4-B peer's rejection is an ordinary failed attempt, never a silent downgrade to
   post-hoc non-streaming output. Non-streaming requests keep using `tensornet.infer.v2`.
 - **SSE feature scope**: gateway always emits usage + `x_tensornet` on the finish chunk;
-  client `stream_options`, `n>1` streaming, and CLI `demo`/`bench` streaming output are not
-  implemented. The `serve` gateway streams automatically.
+  M4-E-2 later added `stream_options.include_usage` acceptance and `n=1` validation (other
+  `n` rejected with HTTP 400), while `n>1` multi-choice streaming and CLI `demo`/`bench`
+  streaming output remain unimplemented. The `serve` gateway streams automatically.
 - **No WAN/scale streaming benchmark**: verified locally against llama.cpp and over loopback
   QUIC; production performance tuning (pooling, backpressure knobs, SSE compression) is later.
 - **Model artifacts are not transferred**: signed node manifests carry model ids/digests and
@@ -1110,7 +1353,8 @@ or `RemoteErrorCode`:
 - **Rate limiting was concurrency-based in M4-D-1**: global/per-peer in-flight caps +
   timeouts + frame caps; M4-E-1 adds per-IP/per-key token buckets, per-IP-aware
   directory/mesh-auth/inference concurrency caps, connection caps, mesh pre-auth gating,
-  abort budgets and metrics (see the M4-E-1 section above). Pooling remains M4-E-2/M6.
+  abort budgets and metrics (see the M4-E-1 section above). M4-E-2 delivered multiplexing and
+  client pooling; WAN/scale benchmark evidence remains future/M6.
 - **Same Ed25519 key for signing and transport**: bound via `TransportSecret` (zeroized,
   redacted); key files remain Unix-permission protected, not passphrase-encrypted.
 - **Local identity/lifecycle**: keys are local `TNID` files; TLS certificates are iroh's

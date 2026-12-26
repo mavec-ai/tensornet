@@ -1,4 +1,4 @@
-# Protocol (M4-E-1)
+# Protocol (M4-E-2)
 
 ## Canonical encoding
 
@@ -299,23 +299,45 @@ signature and time verification happen at use sites (`serve --mesh-invite`, star
 
 ### ALPNs and identity binding
 
-- `tensornet.infer.v2` — non-streaming inference wire v2 frames (`Request`, `Response`,
-  `Error`; stream chunks are rejected as unexpected here).
-- `tensornet.infer.stream.v1` — streaming inference wire v2 frames (M4-C): one `Request`, zero
-  or more `StreamChunk`s, then exactly one terminal `Response` or `Error`.
-- `tensornet.directory.v1` — legacy directory protocol v1 frames (own-manifest request/
-  response), kept for M4-B/M4-C peers.
-- `tensornet.directory.v2` — directory protocol v2 frames (M4-D-1): bounded manifest +
-  revocation snapshot sync (`DirectoryMessageV2`).
-- `tensornet.directory.mesh.v1` — private-mesh directory sync frames (`MeshDirectoryMessage`,
-  version 1, 256 KiB cap, delegation + mesh view).
-- `tensornet.infer.mesh.v1` — private-mesh non-streaming inference: one `MeshAuth` preamble
-  frame (max 8 KiB) followed by the unchanged wire-v2 request/response frames.
-- `tensornet.infer.stream.mesh.v1` — private-mesh streaming inference: one `MeshAuth` preamble
-  frame followed by wire-v2 streaming request/chunks/terminal frames.
+Legacy single-RPC-per-connection ALPNs (wired to the unchanged M4-E-1 handlers):
 
-Public nodes advertise only the four public ALPNs; private-mesh nodes advertise only the three
-mesh ALPNs (no public fallback in mesh mode; public clients cannot query mesh nodes).
+- `tensornet.infer.v2` (`ALPN_INFERENCE`) — non-streaming inference wire v2 frames (`Request`,
+  `Response`, `Error`; stream chunks are rejected as unexpected here).
+- `tensornet.infer.stream.v1` (`ALPN_INFERENCE_STREAM`) — streaming inference wire v2 frames
+  (M4-C): one `Request`, zero or more `StreamChunk`s, then exactly one terminal `Response` or
+  `Error`.
+- `tensornet.directory.v1` (`ALPN_DIRECTORY`) — legacy directory protocol v1 frames
+  (own-manifest request/response), kept for M4-B/M4-C peers; v1 directory has no mux ALPN.
+- `tensornet.directory.v2` (`ALPN_DIRECTORY_V2`) — directory protocol v2 frames (M4-D-1):
+  bounded manifest + revocation snapshot sync (`DirectoryMessageV2`).
+- `tensornet.directory.mesh.v1` (`ALPN_DIRECTORY_MESH`) — private-mesh directory sync frames
+  (`MeshDirectoryMessage`, version 1, 256 KiB cap, delegation + mesh view).
+- `tensornet.infer.mesh.v1` (`ALPN_INFERENCE_MESH`) — private-mesh non-streaming inference: one
+  `MeshAuth` preamble frame (max 8 KiB) followed by the unchanged wire-v2 request/response
+  frames.
+- `tensornet.infer.stream.mesh.v1` (`ALPN_INFERENCE_STREAM_MESH`) — private-mesh streaming
+  inference: one `MeshAuth` preamble frame followed by wire-v2 streaming request/chunks/terminal
+  frames.
+
+Multiplex capability ALPNs (M4-E-2) carry the **same wire frames** with many concurrent
+bidirectional streams per connection:
+
+- `tensornet.directory.v2.mux` (`ALPN_DIRECTORY_MUX`) — directory v2 frames.
+- `tensornet.infer.v2.mux` (`ALPN_INFERENCE_MUX`) — non-streaming inference wire v2 frames.
+- `tensornet.infer.stream.v1.mux` (`ALPN_INFERENCE_STREAM_MUX`) — streaming inference wire v2
+  frames.
+- `tensornet.directory.mesh.v1.mux` (`ALPN_DIRECTORY_MESH_MUX`) — mesh directory frames.
+- `tensornet.infer.mesh.v1.mux` (`ALPN_INFERENCE_MESH_MUX`) — mesh `MeshAuth` + non-streaming
+  wire v2 frames, per stream.
+- `tensornet.infer.stream.mesh.v1.mux` (`ALPN_INFERENCE_STREAM_MESH_MUX`) — mesh `MeshAuth` +
+  streaming wire v2 frames, per stream.
+
+Public nodes advertise the seven public ALPNs (three public mux + four legacy); private-mesh
+nodes advertise the six mesh ALPNs (three mesh mux + three legacy mesh); no public ALPN is
+accepted by a mesh node and vice versa (mesh mode never falls back to public ALPNs). The ALPN
+is the capability negotiation: there is no wire flag or banner, so old clients keep selecting
+legacy ALPNs and new clients fall back unpooled to legacy ALPNs when the initial mux ALPN
+connect is rejected.
 
 The QUIC/TLS endpoint key is the node's Ed25519 identity (`EndpointId` bytes == `NodeId`).
 On the server, `IrohNode::start` requires the manifest source to return at least one currently
@@ -524,7 +546,9 @@ tokens are described in the mesh section above (`tensornet-mesh-invite-v1:` /
 
 ### Inference RPC, timeouts, and limits
 
-One RPC = one QUIC connection + one bi-directional stream. Client writes one
+**Legacy inference ALPNs:** one RPC = one QUIC connection + one bi-directional stream
+(M4-E-2 mux ALPNs multiplex many streams over one pooled connection; see the M4-E-2 section
+above). Client writes one
 `WireBody::Request`, finishes the send side, reads one frame and requires `WireBody::Response`
 with matching `request_id` or maps `WireBody::Error` to `NetError::Remote`; I/O/timeout
 failures plus unexpected frames, clean EOF, and request-id mismatch become
@@ -546,7 +570,7 @@ failures plus unexpected frames, clean EOF, and request-id mismatch become
 | `max_in_flight_per_peer` | 2 | concurrent inference requests per remote endpoint id/invitee |
 | `max_in_flight_per_ip` | 4 | concurrent inference requests per normalized observed IP |
 | `max_connections` | 64 | active protocol connections (global) |
-| `max_connections_per_ip` | 16 | active protocol connections per normalized observed IP |
+| `max_connections_per_ip` | 32 (16 before M4-E-2) | active protocol connections per normalized observed IP |
 | `max_connections_per_key` | 8 | active protocol connections per remote endpoint id |
 | `max_directory_in_flight` / `_per_ip` / `_per_peer` | 16 / 8 / 4 | directory concurrency caps |
 | `max_mesh_auth_in_flight` / `_per_ip` / `_per_peer` | 16 / 8 / 4 | mesh-auth concurrency caps |
@@ -577,8 +601,9 @@ wire limits. Only the connection permit spans `close_grace`.
 
 ### Streaming inference RPC (`tensornet.infer.stream.v1`, M4-C)
 
-One streaming RPC = one QUIC connection + one bi-directional stream (same one-RPC-per-
-connection rule). Frame sequence:
+**Legacy streaming ALPN:** one streaming RPC = one QUIC connection + one bi-directional stream
+(same legacy one-RPC-per-connection rule; mux ALPNs multiplex streams over pooled connections).
+Frame sequence:
 
 ```
 client ── Request ──► server
@@ -655,7 +680,7 @@ Default controls:
 | Mesh auth (pre-auth) | 32 burst, 1 per 125 ms | 16 burst, 1 per 250 ms | 16 / 8 / 4 |
 | Inference (public + mesh post-auth) | 32 burst, 1 per 250 ms | 16 burst, 1 per 500 ms | 8 (`max_in_flight_requests`) / 4 (`max_in_flight_per_ip`) / 2 (`max_in_flight_per_peer`) |
 | Abort budget (inference) | 16 burst, 1 per 5 s | 8 burst, 1 per 10 s | — |
-| Connections | per-IP cap 16 | per-key cap 8 | global cap 64 |
+| Connections | per-IP cap 32 (16 before M4-E-2) | per-key cap 8 | global cap 64 |
 
 Keying and order:
 
@@ -682,14 +707,17 @@ Keying and order:
   then abort reservation, then rate (`"too many in-flight requests"`, `"inference abort budget
   exhausted"`, `"inference rate limit exceeded"`). Overload/abort rejection consumes no
   rate/abort tokens; a rate rejection drops the permit and refunds the abort reservation.
-- App close reasons: `1` protocol error, `2` io timeout, `3` overloaded (connection cap or mesh
-  pre-auth concurrency), `4` rate limited (mesh pre-auth rate). Rejections before a request id
-  is available close the connection; peers see an ordinary transport closure. All other new
-  rejections happen after frame parsing and are `WireBody::Error(RemoteErrorCode::Overloaded,
-  <explicit message>)` without a request id for directory errors and with the request id for
-  inference errors.
-- Mesh specifics: `mesh_auth` attempts count every mesh handler connection past the connection
-  cap; `mesh_auth_denied_total` increments exactly once for (a) inference
+- App close reasons: `1` protocol error (legacy handlers; mux malformed churn limit), `2` io
+  timeout (legacy), `3` overloaded (legacy connection cap or mesh pre-auth concurrency), `4`
+  rate limited (legacy mesh pre-auth rate), `5` internal task failure (mux stream-task panic).
+  On legacy ALPNs, rejections before a request id is available close the connection; peers see
+  an ordinary transport closure. All other new rejections happen after frame parsing and are
+  `WireBody::Error(RemoteErrorCode::Overloaded, <explicit message>)` without a request id for
+  directory errors and with the request id for inference errors (mux mesh pre-auth structured
+  errors are described in the M4-E-2 section above).
+- Mesh specifics: `mesh_auth_attempts_total` counts every mesh auth attempt past connection
+  admission (legacy: once per connection before stream accept; mux: once per stream before
+  reading auth); `mesh_auth_denied_total` increments exactly once for (a) inference
   `mesh_inference_admission` Err, (b) mesh directory admission HandlerFailed errors (invalid
   own membership or delegation denial; not mesh-id mismatch/clock/internal errors), and (c)
   post-merge caller/own-revocation denials in directory response processing. Mesh directory
@@ -704,15 +732,143 @@ Keying and order:
   `inference_timed_out_total` even if its terminal write later fails; a delivered timeout
   terminal also increments `inference_responses_total`. Denial/rate/abort/overload rejections
   start no service and consume no abort budget.
-- Metrics: `IrohNode::metrics() -> ServerMetricsSnapshot` (`Copy`, `Serialize`) exposes active
-  gauges (`connections_active`, `directory_active`, `mesh_auth_active`, `inference_active`)
-  and monotonic totals for connections accepted/rejected by reason, directory
+- Metrics: `IrohNode::metrics() -> ServerMetricsSnapshot` (`Copy`, `Serialize`, 26 fields in
+  M4-E-2) exposes active gauges (`connections_active`, `streams_active`, `directory_active`,
+  `mesh_auth_active`, `inference_active`) and monotonic totals for connections
+  accepted/rejected by reason, `connections_idle_closed_total` (server mux idle closes only),
+  `streams_accepted_total` (legacy + mux accepted streams), directory
   started/rate-limited/overloaded, mesh-auth attempts/rate-limited/overloaded/denied, and
   inference started/responses/rate-limited/abort-budget-rejected/overloaded/aborted-by-client/
   timed-out/write-failed. At quiescence `inference_started_total ==
   inference_responses_total + inference_aborted_by_client_total +
-  inference_write_failed_total`. Active class permits and abort reservations drop after
-  terminal I/O and before `finish_connection`; only the connection permit spans `close_grace`.
+  inference_write_failed_total` (mux tasks use `InferenceAccounting` so aborts/panics still
+  settle once). Legacy handlers drop class permits and abort reservations after terminal I/O
+  before `finish_connection`; mux handlers drop them immediately after the terminal write and
+  mux stream tasks finish before the connection's bounded drain/`shutdown`. Legacy connection
+  permits span `close_grace`; mux connection permits span the connection lifetime.
+
+### Multiplexed transport, client pool, timeouts and fallback (M4-E-2)
+
+**Server mux loop.** Legacy ALPN handlers are unchanged (single accept, pre-auth gate before
+accept for mesh, close on read/write/protocol failure, `finish_connection` wait
+`close_grace`). Each mux connection admits one connection permit for its lifetime and runs a
+`JoinSet` loop accepting bidirectional streams up to `max_concurrent_streams` (default 16,
+1..=1024; server transport advertises this as `max_concurrent_bidi_streams` and
+`max_concurrent_uni_streams = 0`). When the task set is empty, a `connection_idle_timeout`
+timer (default 30 s) closes the connection with `connection.close(0, "idle")` and increments
+`connections_idle_closed_total`; any active stream (including long service calls) suppresses
+the idle close and the full timer restarts once tasks drain. Task panics are joined and close
+the connection with app code 5 `"internal error"`; non-idle exits drain tasks for up to
+`close_grace`, then `JoinSet::shutdown` aborts stragglers (accounting guards settle aborted
+work), closing `0/"done"` if still open. Each accepted stream increments
+`streams_accepted_total`/`streams_active` (RAII guard; legacy handlers added to the same
+gauge).
+
+**Stream scope.** Per-stream handlers read frames under `io_timeout`. A malformed, truncated,
+reset or read-timeout stream is ended without a terminal frame via `send.reset(0)` +
+`recv.stop(0)` and increments a per-connection consecutive-malformed counter; any successfully
+decoded frame resets that counter; reaching `MAX_MUX_MALFORMED_STREAMS = 8` closes the
+connection `APP_CLOSE_PROTOCOL_ERROR` (code 1) and aborts/settles siblings. Application
+results (invalid frame kind, directory/inference denials, overload/rate/abort, service
+errors, timeouts, write failure/stop) finish only that stream. Mux mesh pre-auth gate runs per
+stream before auth (concurrency then rate, keyed by observed IP captured at stream accept +
+remote endpoint): on denial it writes one structured terminal `Overloaded` error
+(`"too many in-flight mesh auth requests"` / `"mesh auth rate limit exceeded"`) for that
+stream (`MeshDirectoryMessage::Error` for directory mesh; `WireBody::Error` with
+`request_id: None` for inference/stream), increments the existing metrics, stops recv without
+reading auth/request, and keeps the connection/siblings alive. Legacy mesh pre-auth keeps
+connection close codes 3/4.
+
+**Cancellation, typed outcomes and resets.** Mux non-stream inference selects biased
+`connection.closed()`, `send.stopped()`, `timeout_at(request_timeout, service.infer)`;
+connection close or client `STOP_SENDING` drops the service future promptly and consumes the
+abort reservation as `inference_aborted_by_client_total`; timeout latches
+`inference_timed_out_total` and still writes a delivered `GenerationFailed` terminal.
+Streaming mux spawns a writer task returning `WriterOutcome::{Send(SendStream), Stopped,
+Failed, ConnectionClosed}` (writes race biased `send.stopped()` vs `io_timeout`); main selects
+biased connection close, writer-stopped notify, writer-failed notify, timeout/service; on
+writer failure the connection stays open and only the stream is reset/classified
+`inference_write_failed_total`; sibling streams survive. Terminal/directory writes return
+`Written | Stopped | Failed` (race `send.stopped()` vs write+finish timeout) and explicitly
+`reset(0)` on non-written outcomes; the streaming writer task, the non-stream response path
+after admission, and guarded directory write helpers use a `SendResetGuard` so panic/abort
+unwinds reset instead of gracefully finishing (early denial/pre-auth responses write small
+terminals through the helpers, which reset on write failure/stop, without an extra guard). Every started
+mux inference has an `InferenceAccounting` guard: explicit settle methods
+(`settle_response`, `settle_client_aborted`, `settle_writer_failed`/`settle_write_failed`)
+apply exactly once; an unsettled drop (task abort/panic/loop shutdown) marks the reservation
+unpaid and classifies `aborted_by_client` (or `write_failed` if timeout was latched). Thus
+`inference_started_total == inference_responses_total +
+inference_aborted_by_client_total + inference_write_failed_total` at quiescence even under
+task aborts/panics. Delivered normal/service-error/timeout terminals count as responses and
+refund budget unless timed out (timeouts consume budget); client abort, writer failure and
+terminal failure consume budget.
+
+**Client pool (`ConnectionPoolConfig`).** `IrohClientConfig.pool` defaults to
+`idle_timeout = 20 s`, `max_connections = 64` (validated positive / ≥1). Entries are keyed by
+`(NodeId, mux ALPN)`; one connection per key multiplexes concurrent streams. `acquire`:
+
+1. fails closed with `IrohError::Io("connection pool is closed")` after `close_all`;
+2. looks up/inserts an entry; at `max_connections` it evicts the LRU entry that is the sole
+   Arc holder, unlocked, with `leases == 0` and a connection (`"pool evict"`, bumps
+   `connections_evicted_total`), after purging empty entries orphaned by cancelled connects;
+   if none is eligible it bumps `pool_full_errors_total` and returns
+   `IrohError::Io("connection pool is full of active connections")` without inserting;
+3. serializes per entry via a `tokio::sync::Mutex` connect lock; reuses a healthy connection
+   when `leases > 0 || last_used.elapsed() < idle_timeout` (bumps
+   `connections_reused_total`); otherwise takes/closes any existing connection with
+   `"pool replace"` (bumps `connections_replaced_total` only if one was actually taken) and
+   connects under `connect_timeout` (`Connect`/`Timeout` mapped as before);
+4. on connect success stores the new connection (incremented non-zero generation, leases+1,
+   `last_used = now`, bumps `connections_opened_total`) only while the pool is open and the
+   entry still mapped (lock-ordered against `close_all`; a late connection is closed and
+   `"connection pool is closed"` returned); on connect failure removes the empty entry when
+   nothing else holds it (cleanup adds no replaced/evicted bumps; an old connection already
+   taken and replaced before the failed connect stays counted); a closed race returns the
+   closed error.
+
+`PoolLease` Drop decrements leases and only updates `last_used`/clears a closed connection when
+its generation still matches the entry (stale-generation drops never touch a replacement).
+`invalidate` takes/closes the connection only on generation match (`"pool invalidate"`).
+`close_all` sets closed, drains entries and closes connections `"client close"`;
+`IrohClient::close()` calls it before closing the endpoint. `connections_open` in
+`ConnectionPoolStats` counts healthy connections stored in entries. `connect_unpooled` checks
+closed before and after connect (closing any late connection).
+
+**Client RPC routing and timeouts.** Initial mux acquire uses `connect_timeout`; `open_bi`,
+stale retry, request write, response/stream exchange all run inside the existing RPC timeout
+(`manifest_timeout` for directory, `infer_timeout` for inference/stream), so queued `open_bi`
+at the server stream cap is bounded. On client timeout/cancel/protocol error,
+`ClientStreamGuard` resets the request send half and stops recv (unless a terminal frame
+completed), leaving the pooled connection healthy for siblings. `open_mux_stream` retries
+exactly once only when the lease was reused (`open_bi` failure → invalidate, drop, re-acquire
+inside the same RPC budget, open once more); a fresh lease open failure invalidates and
+returns `IrohError::Io(context: err)` without reconnecting; retry/reacquire errors are mapped
+to `Io` (never raw `Connect`).
+
+**Fallback predicate.** Only an initial mux `pool.acquire` error of `IrohError::Connect`
+triggers unpooled legacy fallback. `Timeout`, pool-full/closed `Io`, and any post-connect,
+open or exchange error never downgrade:
+
+| RPC | Mux ALPN attempt | Fallback chain on initial `Connect` only | Legacy timeout/error text |
+|---|---|---|---|
+| Public directory | `tensornet.directory.v2.mux` | legacy `tensornet.directory.v2` → on its initial `Connect` only legacy `tensornet.directory.v1` | `directory sync timed out after ...` / `manifest request timed out after ...` |
+| Mesh directory | `tensornet.directory.mesh.v1.mux` | legacy `tensornet.directory.mesh.v1` | `mesh directory sync timed out after ...` |
+| Public inference | `tensornet.infer.v2.mux` | legacy `tensornet.infer.v2` | `inference request timed out after ...` |
+| Public streaming | `tensornet.infer.stream.v1.mux` | legacy `tensornet.infer.stream.v1` | `inference request timed out after ...` |
+| Mesh inference/stream | mesh mux ALPNs | `tensornet.infer.mesh.v1` / `tensornet.infer.stream.mesh.v1` | `inference request timed out after ...` |
+
+Legacy fallback connections are one-shot unpooled connections closed after the exchange (or
+timeout); only the mux path is pooled. Client `close()` closes all pooled connections and the
+endpoint; pool stats are exposed via `IrohClient::pool_stats()`.
+
+**Config defaults added in M4-E-2:** server `max_concurrent_streams = 16`,
+`connection_idle_timeout = 30 s`, `AbuseConfig.max_connections_per_ip = 32` (raised from 16 so
+several pooled clients with 3 public mux ALPN connections each coexist behind one NAT/host;
+tune `AbuseConfig` for larger NAT/CI hosts); client `ConnectionPoolConfig { 20 s, 64 }`. App
+close codes: 1 protocol error (incl. malformed churn), 2 io timeout, 3 overloaded (legacy
+connection cap/pre-auth concurrency), 4 rate limited (legacy pre-auth mesh rate), 5 internal
+task failure (mux stream task panic).
 
 ### Model digests in P2P
 
@@ -829,7 +985,7 @@ Error body: `{"error": {"message": "...", "type": "..."}}`.
 
 | Status | `type` | Cause |
 |---|---|---|
-| 400 | `invalid_request_error` | malformed JSON, invalid `model` id, empty/over-limit `messages`, blank role/content, `max_tokens` outside `1..=256`, over-limit content |
+| 400 | `invalid_request_error` | malformed JSON, invalid `model` id, empty/over-limit `messages`, blank role/content, `max_tokens` outside `1..=256`, over-limit content, `n != 1` (`"n must be 1 (multi-choice n>1 is not supported), got {n}"`), malformed `stream_options`/`n` JSON types |
 | 402 | `insufficient_credits` | pre-authorization exceeds available credits |
 | 404 | `model_not_found` | no online node hosts the model (after manifest verification) |
 | 409 | `conflicting_model_digest` | verified nodes advertise different digests for the same model id |
@@ -859,15 +1015,24 @@ the gateway emits one SSE error event `data: {"error":{"message":"...","type":".
 the same `NodeError` → error-type mapping and ends the stream **without** a finish chunk or
 `[DONE]`; no credits move and no audit record is produced. If the client drops the SSE
 connection mid-stream, the delta receiver drops, generation is cancelled, and the request is
-not settled. The gateway always emits usage and `x_tensornet` on the finish chunk; client
-`stream_options` fields and `n>1` remain unsupported/ignored.
+not settled.
+
+OpenAI compatibility options (M4-E-2): the request accepts optional
+`stream_options: {"include_usage": <bool>}` (validated as an object/boolean; `true`, `false`
+and absent are all accepted) and optional `n`. The verified finish chunk always includes
+`usage` and `x_tensornet` for every `include_usage` value (documented superset). `n` absent or
+`1` is accepted; `n: 0`, `n > 1` (including values beyond `u32`), and negative `n` return HTTP
+400 `invalid_request_error` with `"n must be 1 (multi-choice n>1 is not supported), got {n}"`
+before placement/SSE; non-integer `n` or malformed `stream_options` types are JSON rejections
+mapped to 400 `invalid_request_error`. Multi-choice `n>1` streaming remains deferred.
 
 ## Open protocol items (M4-E-2+)
 
-- Connection reuse/pooling (still one QUIC connection per RPC); client SSE `stream_options`
-  handling and `n>1` streaming (M4-E-2/M6); WAN/scale benchmarks.
-- Gossip transport addresses (not signed/carried; tickets carry them), multi-mesh membership,
-  persisted directory/mesh/revocation floors/tombstones, persisted rate/abort state (M6).
+- WAN/scale benchmark evidence (`bench-net` supports WAN; only local loopback numbers are
+  claimed), `n>1` multi-choice streaming, and gateway HTTP rate limits (M6).
+- Gossip transport addresses (not signed/carried; tickets carry them), multi-mesh membership
+  (single mesh per process; research note in `docs/roadmap.md`), persisted
+  directory/mesh/revocation floors/tombstones, persisted rate/abort state (M6).
 - Partial billing/settlement or hard engine cancellation for aborted streams; pre-handshake
   connection/rate filtering; per-IP visibility for relay-only peers; Sybil resistance beyond
   bounded tables/per-IP caps (M6/future).
