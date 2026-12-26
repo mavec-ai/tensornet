@@ -556,7 +556,8 @@ Deferred honestly during M4-E-1:
 - **Tests**: workspace **427 passed + 7 ignored** (up from 358 + 7 at M4-E-1); fmt, clippy
   `-D warnings`, workspace tests (`--locked`), rustdoc `-D warnings` clean; feature commits
   `63e7dbc` (server mux), `3512496` (client pool/routing), `a506cfa` (gateway),
-  `2123eb4` (CLI `bench-net`) plus this docs commit; subagent review before each commit (Task 1/2
+  `2123eb4` (CLI `bench-net`), `9897431` (docs) plus the follow-up verification commit; CI
+  run `51877620735` green (2m7s); subagent review before each commit (Task 1/2
   Low fixes applied and re-confirmed; gateway/CLI reviewed).
 
 Deferred honestly during M4-E-2:

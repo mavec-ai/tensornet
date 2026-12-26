@@ -149,7 +149,7 @@ Steps:
 - [x] **Step 2: Full gates**: fmt, clippy `-D warnings`, workspace tests `--locked` (record counts), rustdoc `-D warnings`.
 - [x] **Step 3: Env real tests**: llama 5/5; iroh real_llama 2/2 (public+mesh now mux pooled streaming/non-stream).
 - [x] **Step 4: CLI smokes + local bench**: public P2P two-process smoke; private-mesh four-node smoke; `bench-net` mock node non-stream/stream with concurrency >1 (retries if needed) and real llama node small run; record honest local numbers/no leftovers.
-- [ ] **Step 5: Docs review/gates/review/commit** `docs: document M4-E-2 multiplexing, pool, benchmarks and streaming options`; push; monitor CI until green; confirm `git status` clean. (Checked off in the follow-up verification commit after CI completes.)
+- [x] **Step 5: Docs review/gates/review/commit** `docs: document M4-E-2 multiplexing, pool, benchmarks and streaming options`; push; monitor CI until green; confirm `git status` clean. (Docs commit `9897431`; GitHub Actions run `51877620735` green in 2m7s; verified clean in follow-up commit.)
 
 
 ---
@@ -166,4 +166,4 @@ Steps:
 - Real env tests: llama 5/5; iroh `real_llama` 2/2 (public + mesh, pooled mux).
 - CLI smokes: public two-process (non-stream + SSE verified Paris answer, n=2 HTTP 400, clean exit); private-mesh four-node (A real llama, B peer A, C/D peer B-only gossip lists A model; B routes A non-stream + stream; clean exits, no leftover llama-server).
 - Local `bench-net` evidence (unoptimized dev build, localhost, not WAN): see spec Delivered record (mock non-stream 20 req/conc 2/warmup 1 with 22 overload rejections / 5 retries; mock stream; real SmolLM2 non-stream/stream numbers).
-- CI: recorded in follow-up verification commit after push; clean tree after docs/verification commits.
+- CI: docs commit `9897431` pushed; GitHub Actions run `51877620735` (`fmt, clippy, test, docs`) green in 2m7s; this follow-up verification commit records the run and confirms the clean tree.
