@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use miette::Diagnostic;
+use tensornet_audit::{AuditStore, AuditStoreConfig, AuditStoreError};
 use tensornet_core::{ChatMessage, GenerateRequest, ModelProfile, NodeId, RequestId};
 use tensornet_crypto::{Identity, digest as crypto_digest, messages_digest};
 use tensornet_engine::{Engine, EngineError, MockEngine};
@@ -25,6 +26,7 @@ use tensornet_iroh::{
     decode_peer_ticket, decode_revocation_token, encode_mesh_invite_token,
     encode_mesh_revocation_token, encode_peer_ticket, encode_revocation_token,
 };
+use tensornet_ledger::{Ledger, LedgerError};
 use tensornet_llama::{LlamaConfig, LlamaError, LlamaServerEngine};
 use tensornet_net::{
     Directory, InferRequest, InferResponse, MAX_MESH_INVITE_TTL_MS, MAX_MESH_REVOCATIONS,
@@ -33,10 +35,12 @@ use tensornet_net::{
     SignedMeshInvite, SignedMeshRevocation, SignedNodeManifest, SignedRevocation, unix_ms_now,
 };
 use tensornet_node::local::{
-    LocalSwarm, build_coordinator_from, build_local_swarm, build_swarm_with_engine,
-    build_swarm_with_worker_identity, default_device_profile, detected_device_profile,
+    LocalSwarm, LocalSwarmConfig, build_coordinator_from_with_ledger, build_local_swarm,
+    build_swarm_with_config, build_swarm_with_engine, build_swarm_with_worker_identity,
+    default_device_profile, detected_device_profile,
 };
 use tensornet_node::{AuditReplayStatus, ChatOutcome, ChatRequest, NodeError, Worker};
+use tensornet_store::{Store, StoreError};
 use thiserror::Error;
 use tokio::task::JoinSet;
 
@@ -76,6 +80,9 @@ enum Command {
         /// Persistent worker identity key file (load or create; 0600 in a private directory)
         #[arg(long)]
         identity_key: Option<PathBuf>,
+        /// Persistent local state directory (0700, single writer: keys, ledger, audit records, P2P caches)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
     /// Start an OpenAI-compatible gateway backed by the in-process swarm
     Serve {
@@ -94,6 +101,9 @@ enum Command {
         /// Persistent worker identity key file (load or create; 0600 in a private directory)
         #[arg(long)]
         identity_key: Option<PathBuf>,
+        /// Persistent local state directory (0700, single writer: keys, ledger, audit records, P2P caches)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
         /// Serve and coordinate over real iroh/QUIC P2P transport (default: local loopback)
         #[arg(long)]
         p2p: bool,
@@ -303,6 +313,15 @@ impl CliError {
             NodeError::Audit(_) => {
                 "The worker's answer failed audit replay verification and was not settled."
             }
+            NodeError::AuditStore(_) => {
+                "Check --state-dir permissions, disk space, and state integrity; audit evidence is persisted before settlement and corrupt state is never reset automatically."
+            }
+            NodeError::Ledger(LedgerError::Persistence(_) | LedgerError::Corrupt(_)) => {
+                "Check --state-dir permissions, disk space, and state integrity; corrupt ledger state is never reset automatically."
+            }
+            NodeError::Ledger(_) => {
+                "Check available credits, stake, request size, and that the client and worker identities differ; no ledger error settles."
+            }
             NodeError::InvalidRequest(_) => {
                 "Check --max-tokens (1..=256) and make sure the prompt is not empty."
             }
@@ -416,9 +435,58 @@ impl CliError {
         }
     }
 
+    fn from_store(error: StoreError) -> Self {
+        let help = match &error {
+            StoreError::Locked(_) => {
+                "Another tensornet process is using this --state-dir; stop it or choose another directory."
+            }
+            StoreError::AlreadyClaimed(_) => {
+                "A state snapshot is already open by another in-process cache; share the cache handle instead of opening a second writer."
+            }
+            StoreError::InsecureDirectory { .. }
+            | StoreError::InsecurePermissions { .. }
+            | StoreError::WrongOwner { .. } => {
+                "Use a private state directory owned by you (chmod 700 <dir>) and regular state files with no group/other permission bits."
+            }
+            StoreError::NotRegularFile(_) => {
+                "Pass --state-dir containing regular files (not symlinks, sockets, or directories named like state files)."
+            }
+            StoreError::Corrupt { .. }
+            | StoreError::UnsupportedVersion { .. }
+            | StoreError::Sequence { .. }
+            | StoreError::TooLarge { .. } => {
+                "The state directory is corrupt, incompatible, or exceeds size limits; restore it from backup or use a fresh --state-dir (state is never reset automatically)."
+            }
+            StoreError::Io { .. }
+            | StoreError::AlreadyExists(_)
+            | StoreError::WalNotReplayed(_)
+            | StoreError::Poisoned(_)
+            | StoreError::InvalidName(_)
+            | StoreError::UnsupportedPlatform(_) => {
+                "Check that --state-dir is writable with free disk space and supported on this platform; do not delete state files unless intentionally resetting."
+            }
+        };
+        Self {
+            message: error.to_string(),
+            help: help.to_owned(),
+        }
+    }
+
+    fn from_audit_store(error: AuditStoreError) -> Self {
+        Self {
+            message: error.to_string(),
+            help: "Check --state-dir permissions, disk space, and state integrity; corrupt audit state is never reset automatically. Use a fresh --state-dir only when intentionally resetting local state."
+                .to_owned(),
+        }
+    }
+
+    fn from_ledger(error: LedgerError) -> Self {
+        Self::from_node(NodeError::Ledger(error))
+    }
+
     fn io(message: String, help: &str) -> Self {
         Self {
-            message,
+            message: message.to_owned(),
             help: help.to_owned(),
         }
     }
@@ -431,6 +499,7 @@ struct ServeArgs {
     llama_server: Option<PathBuf>,
     threads: Option<u32>,
     identity_key: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
     p2p: bool,
     p2p_offline: bool,
     p2p_bind: Option<SocketAddr>,
@@ -452,6 +521,7 @@ async fn main() -> miette::Result<()> {
             llama_server,
             threads,
             identity_key,
+            state_dir,
         } => {
             run_demo(
                 &prompt,
@@ -461,6 +531,7 @@ async fn main() -> miette::Result<()> {
                 llama_server,
                 threads,
                 identity_key,
+                state_dir,
             )
             .await
         }
@@ -470,6 +541,7 @@ async fn main() -> miette::Result<()> {
             llama_server,
             threads,
             identity_key,
+            state_dir,
             p2p,
             p2p_offline,
             p2p_bind,
@@ -484,6 +556,7 @@ async fn main() -> miette::Result<()> {
                 llama_server,
                 threads,
                 identity_key,
+                state_dir,
                 p2p,
                 p2p_offline,
                 p2p_bind,
@@ -555,33 +628,95 @@ async fn start_llama_engine(
         .map_err(CliError::from_llama)
 }
 
+struct SwarmState {
+    _store: Arc<Store>,
+    worker_identity: Arc<Identity>,
+    client_identity: Arc<Identity>,
+    ledger: Ledger,
+    audit_store: AuditStore,
+}
+
+fn open_local_state(state_dir: &Path, identity_key: Option<&Path>) -> Result<SwarmState, CliError> {
+    let store = Arc::new(Store::open(state_dir).map_err(CliError::from_store)?);
+    let worker_key = identity_key
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state_dir.join("worker.key"));
+    let worker_identity =
+        Arc::new(tensornet_identity::load_or_create(&worker_key).map_err(CliError::from_identity)?);
+    let client_identity = Arc::new(
+        tensornet_identity::load_or_create(&state_dir.join("client.key"))
+            .map_err(CliError::from_identity)?,
+    );
+    let ledger = Ledger::open(Arc::clone(&store)).map_err(CliError::from_ledger)?;
+    let audit_store = AuditStore::open(Arc::clone(&store), AuditStoreConfig::default())
+        .map_err(CliError::from_audit_store)?;
+    Ok(SwarmState {
+        _store: store,
+        worker_identity,
+        client_identity,
+        ledger,
+        audit_store,
+    })
+}
+
 async fn build_swarm(
     model: Option<PathBuf>,
     llama_server: Option<PathBuf>,
     threads: Option<u32>,
     identity_key: Option<PathBuf>,
     audit_bps: u16,
+    state_dir: Option<&Path>,
 ) -> Result<(LocalSwarm, EngineKind), CliError> {
-    let worker_identity = match &identity_key {
-        Some(path) => Some(Arc::new(
-            tensornet_identity::load_or_create(path).map_err(CliError::from_identity)?,
-        )),
+    let state = match state_dir {
+        Some(dir) => Some(open_local_state(dir, identity_key.as_deref())?),
         None => None,
     };
+    let worker_identity = if state.is_none() {
+        match &identity_key {
+            Some(path) => Some(Arc::new(
+                tensornet_identity::load_or_create(path).map_err(CliError::from_identity)?,
+            )),
+            None => None,
+        }
+    } else {
+        None
+    };
     let Some(model_path) = model else {
-        let swarm = match worker_identity {
-            Some(identity) => {
-                let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
-                build_swarm_with_worker_identity(
+        let engine: Arc<dyn Engine> = Arc::new(MockEngine::new());
+        let swarm = match state {
+            Some(state) => {
+                let SwarmState {
+                    _store,
+                    worker_identity,
+                    client_identity,
+                    ledger,
+                    audit_store,
+                } = state;
+                build_swarm_with_config(LocalSwarmConfig {
                     engine,
-                    identity,
-                    default_device_profile(),
-                    100_000,
+                    worker_identity,
+                    client_identity,
+                    device: default_device_profile(),
+                    ledger,
+                    starter_credit: 100_000,
                     audit_bps,
-                )
+                    audit_store: Some(audit_store),
+                })
                 .await
             }
-            None => build_local_swarm(100_000, audit_bps).await,
+            None => match worker_identity {
+                Some(identity) => {
+                    build_swarm_with_worker_identity(
+                        engine,
+                        identity,
+                        default_device_profile(),
+                        100_000,
+                        audit_bps,
+                    )
+                    .await
+                }
+                None => build_local_swarm(100_000, audit_bps).await,
+            },
         }
         .map_err(CliError::from_node)?;
         return Ok((swarm, EngineKind::Mock));
@@ -589,11 +724,33 @@ async fn build_swarm(
     let engine = start_llama_engine(model_path, llama_server, threads).await?;
     let engine: Arc<dyn Engine> = Arc::new(engine);
     let device = detected_device_profile();
-    let swarm = match worker_identity {
-        Some(identity) => {
-            build_swarm_with_worker_identity(engine, identity, device, 100_000, audit_bps).await
+    let swarm = match state {
+        Some(state) => {
+            let SwarmState {
+                _store,
+                worker_identity,
+                client_identity,
+                ledger,
+                audit_store,
+            } = state;
+            build_swarm_with_config(LocalSwarmConfig {
+                engine,
+                worker_identity,
+                client_identity,
+                device,
+                ledger,
+                starter_credit: 100_000,
+                audit_bps,
+                audit_store: Some(audit_store),
+            })
+            .await
         }
-        None => build_swarm_with_engine(engine, device, 100_000, audit_bps).await,
+        None => match worker_identity {
+            Some(identity) => {
+                build_swarm_with_worker_identity(engine, identity, device, 100_000, audit_bps).await
+            }
+            None => build_swarm_with_engine(engine, device, 100_000, audit_bps).await,
+        },
     }
     .map_err(CliError::from_node)?;
     Ok((swarm, EngineKind::Llama))
@@ -1564,6 +1721,7 @@ async fn run_bench(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_demo(
     prompt: &str,
     max_tokens: u32,
@@ -1572,6 +1730,7 @@ async fn run_demo(
     llama_server: Option<PathBuf>,
     threads: Option<u32>,
     identity_key: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let max_allowed = tensornet_gateway::GATEWAY_MAX_TOKENS;
     if !(1..=max_allowed).contains(&max_tokens) {
@@ -1580,7 +1739,15 @@ async fn run_demo(
             "Pass --max-tokens 24 (the default) or any value up to 256.",
         ));
     }
-    let (swarm, engine) = build_swarm(model, llama_server, threads, identity_key, 1_000).await?;
+    let (swarm, engine) = build_swarm(
+        model,
+        llama_server,
+        threads,
+        identity_key,
+        1_000,
+        state_dir.as_deref(),
+    )
+    .await?;
     let context_tokens = estimate_context_tokens(prompt);
     let started = Instant::now();
     let outcome = swarm
@@ -1762,6 +1929,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), CliError> {
         args.threads,
         args.identity_key,
         250,
+        args.state_dir.as_deref(),
     )
     .await?;
     let listener = tokio::net::TcpListener::bind(parsed)
@@ -2039,15 +2207,27 @@ fn load_authority_key(path: &Path) -> Result<tensornet_identity::NodeKey, CliErr
     })
 }
 
-fn load_existing_worker_key(path: &Path) -> Result<tensornet_identity::NodeKey, CliError> {
+fn load_existing_worker_key(
+    path: &Path,
+    from_state_dir: bool,
+) -> Result<tensornet_identity::NodeKey, CliError> {
     tensornet_identity::load_node_key(path).map_err(|error| {
         if let IdentityStoreError::Io { source, .. } = &error
             && source.kind() == std::io::ErrorKind::NotFound
         {
+            let help = if from_state_dir {
+                format!(
+                    "Mesh mode requires an existing worker key at {}. Create it with `tensornet id --identity-key {}` (or pass `--identity-key <path>`), then obtain an invite for that node id.",
+                    path.display(),
+                    path.display()
+                )
+            } else {
+                "Mesh mode requires an existing --identity-key for the invited node. Create it with `tensornet id --identity-key <path>`, then obtain an invite for that node id."
+                    .to_owned()
+            };
             return CliError {
                 message: error.to_string(),
-                help: "Mesh mode requires an existing --identity-key for the invited node. Create it with `tensornet id --identity-key <path>`, then obtain an invite for that node id."
-                    .to_owned(),
+                help,
             };
         }
         CliError::from_identity(error)
@@ -2276,9 +2456,14 @@ fn preflight_mesh_serve(args: &ServeArgs, now: u64) -> Result<MeshServePreflight
             "Use --mesh-revocation with mesh-authority revocation tokens, or drop --mesh-invite for a public node.",
         ));
     }
-    let Some(identity_key) = args.identity_key.as_ref() else {
+    let effective_identity_key = args
+        .identity_key
+        .clone()
+        .or_else(|| args.state_dir.as_ref().map(|dir| dir.join("worker.key")));
+    let Some(identity_key) = effective_identity_key.as_ref() else {
         return Err(CliError::io(
-            "--mesh-invite requires an existing --identity-key".to_owned(),
+            "--mesh-invite requires an existing --identity-key (or --state-dir worker.key)"
+                .to_owned(),
             "Pass --identity-key pointing at the invited worker key (create one with `tensornet id --identity-key <path>`), then issue the invite for that node id.",
         ));
     };
@@ -2346,7 +2531,8 @@ fn preflight_mesh_serve(args: &ServeArgs, now: u64) -> Result<MeshServePreflight
                 .to_owned(),
         });
     }
-    let worker_key = load_existing_worker_key(identity_key)?;
+    let from_state_dir = args.identity_key.is_none() && args.state_dir.is_some();
+    let worker_key = load_existing_worker_key(identity_key, from_state_dir)?;
     if worker_key.identity.node_id() != invite.invitee() {
         return Err(CliError {
             message: format!(
@@ -2394,6 +2580,14 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
             "Check the system clock.",
         )
     })?;
+    let state_store = match args.state_dir.as_deref() {
+        Some(dir) => Some(Arc::new(Store::open(dir).map_err(CliError::from_store)?)),
+        None => None,
+    };
+    let effective_identity_key = args
+        .identity_key
+        .clone()
+        .or_else(|| args.state_dir.as_ref().map(|dir| dir.join("worker.key")));
     let mesh_mode = args.mesh_invite.is_some();
     let (node_key, invite, mesh_revocations, mesh_id, public_revocations, revocation_count) =
         if mesh_mode {
@@ -2425,7 +2619,7 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
                 ))));
             }
             let count = public_revocations.len();
-            let node_key = match &args.identity_key {
+            let node_key = match &effective_identity_key {
                 Some(path) => tensornet_identity::load_or_create_node_key(path)
                     .map_err(CliError::from_identity)?,
                 None => tensornet_identity::generate_node_key().map_err(CliError::from_identity)?,
@@ -2438,6 +2632,24 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
         transport_secret,
     } = node_key;
     let worker_identity = Arc::new(identity);
+    let client_key = match (state_store.as_ref(), args.state_dir.as_deref()) {
+        (Some(_), Some(dir)) => Some(
+            tensornet_identity::load_or_create_node_key(&dir.join("client.key"))
+                .map_err(CliError::from_identity)?,
+        ),
+        _ => None,
+    };
+    let ledger = match state_store.as_ref() {
+        Some(store) => Ledger::open(Arc::clone(store)).map_err(CliError::from_ledger)?,
+        None => Ledger::new(),
+    };
+    let audit_store = match state_store.as_ref() {
+        Some(store) => Some(
+            AuditStore::open(Arc::clone(store), AuditStoreConfig::default())
+                .map_err(CliError::from_audit_store)?,
+        ),
+        None => None,
+    };
 
     let listener = tokio::net::TcpListener::bind(parsed)
         .await
@@ -2483,27 +2695,58 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
     };
     let secret_key = SecretKey::from_bytes(transport_secret.as_bytes());
     let iroh_node = if let Some(invite) = invite.clone() {
-        IrohNode::start_mesh(
-            secret_key,
-            server_config,
-            worker.clone(),
-            worker.clone(),
-            MeshServerConfig {
-                invite,
-                initial_revocations: mesh_revocations.clone(),
-            },
-        )
-        .await
+        let mesh_config = MeshServerConfig {
+            invite,
+            initial_revocations: mesh_revocations.clone(),
+        };
+        match state_store.as_ref() {
+            Some(store) => {
+                IrohNode::start_mesh_with_state(
+                    secret_key,
+                    server_config,
+                    worker.clone(),
+                    worker.clone(),
+                    mesh_config,
+                    Arc::clone(store),
+                )
+                .await
+            }
+            None => {
+                IrohNode::start_mesh(
+                    secret_key,
+                    server_config,
+                    worker.clone(),
+                    worker.clone(),
+                    mesh_config,
+                )
+                .await
+            }
+        }
         .map_err(CliError::from_iroh)?
     } else {
-        IrohNode::start_with_revocations(
-            secret_key,
-            server_config,
-            worker.clone(),
-            worker.clone(),
-            public_revocations.clone(),
-        )
-        .await
+        match state_store.as_ref() {
+            Some(store) => {
+                IrohNode::start_with_revocations_and_state(
+                    secret_key,
+                    server_config,
+                    worker.clone(),
+                    worker.clone(),
+                    public_revocations.clone(),
+                    Arc::clone(store),
+                )
+                .await
+            }
+            None => {
+                IrohNode::start_with_revocations(
+                    secret_key,
+                    server_config,
+                    worker.clone(),
+                    worker.clone(),
+                    public_revocations.clone(),
+                )
+                .await
+            }
+        }
         .map_err(CliError::from_iroh)?
     };
 
@@ -2517,8 +2760,22 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
             endpoint: client_endpoint,
             ..IrohClientConfig::default()
         };
+        let (client_secret, client_identity) = match &client_key {
+            Some(key) => (
+                SecretKey::from_bytes(key.transport_secret.as_bytes()),
+                Arc::new(key.identity.clone()),
+            ),
+            None => {
+                let identity = Arc::new(Identity::generate().map_err(|err| {
+                    CliError::io(
+                        format!("cannot generate client identity: {err}"),
+                        "Check the OS random source.",
+                    )
+                })?);
+                (SecretKey::generate(), identity)
+            }
+        };
         let client = if let Some(invite) = invite.as_ref() {
-            let client_secret = SecretKey::generate();
             let client_node_id = NodeId::new(*client_secret.public().as_bytes());
             let delegation =
                 MeshDelegation::sign(worker_identity.as_ref(), invite.clone(), client_node_id)
@@ -2532,26 +2789,51 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
                     "mesh node did not expose a mesh cache handle".to_owned(),
                 ))
             })?;
-            Arc::new(
-                IrohClient::bind_mesh_with_cache(
-                    client_secret,
-                    client_config,
-                    bootstraps,
-                    MeshClientConfig {
-                        delegation,
-                        initial_revocations: mesh_revocations.clone(),
-                    },
-                    cache,
-                )
-                .await
-                .map_err(CliError::from_iroh)?,
-            )
-        } else {
-            Arc::new(
-                IrohClient::bind(SecretKey::generate(), client_config, bootstraps)
+            let mesh_config = MeshClientConfig {
+                delegation,
+                initial_revocations: mesh_revocations.clone(),
+            };
+            let bound = match state_store.as_ref() {
+                Some(store) => {
+                    IrohClient::bind_mesh_with_cache_and_state(
+                        client_secret,
+                        client_config,
+                        bootstraps,
+                        mesh_config,
+                        cache,
+                        Arc::clone(store),
+                    )
                     .await
-                    .map_err(CliError::from_iroh)?,
-            )
+                }
+                None => {
+                    IrohClient::bind_mesh_with_cache(
+                        client_secret,
+                        client_config,
+                        bootstraps,
+                        mesh_config,
+                        cache,
+                    )
+                    .await
+                }
+            }
+            .map_err(CliError::from_iroh)?;
+            Arc::new(bound)
+        } else {
+            let bound = match state_store.as_ref() {
+                Some(store) => {
+                    IrohClient::bind_with_cache_and_state(
+                        client_secret,
+                        client_config,
+                        bootstraps,
+                        iroh_node.directory_cache_handle(),
+                        Arc::clone(store),
+                    )
+                    .await
+                }
+                None => IrohClient::bind(client_secret, client_config, bootstraps).await,
+            }
+            .map_err(CliError::from_iroh)?;
+            Arc::new(bound)
         };
         let tail: Result<(Arc<tensornet_node::Coordinator>, String), CliError> = async {
             if invite.is_none() {
@@ -2561,18 +2843,20 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
                         .map_err(CliError::from_iroh)?;
                 }
             }
-            let client_identity = Arc::new(Identity::generate().map_err(|err| {
-                CliError::io(
-                    format!("cannot generate client identity: {err}"),
-                    "Check the OS random source.",
-                )
-            })?);
-            let coordinator = Arc::new(
-                build_coordinator_from(Arc::clone(&client), client_identity, 100_000, 250)
-                    .map_err(CliError::from_node)?,
-            );
+            let coordinator = build_coordinator_from_with_ledger(
+                Arc::clone(&client),
+                client_identity,
+                ledger,
+                100_000,
+                250,
+            )
+            .map_err(CliError::from_node)?;
+            let coordinator = match audit_store {
+                Some(store) => coordinator.with_audit_store(store),
+                None => coordinator,
+            };
             let ticket = encode_peer_ticket(&iroh_node.addr()).map_err(CliError::from_iroh)?;
-            Ok((coordinator, ticket))
+            Ok((Arc::new(coordinator), ticket))
         }
         .await;
         match tail {
@@ -2628,6 +2912,14 @@ async fn run_serve_p2p(args: ServeArgs, parsed: SocketAddr) -> Result<(), CliErr
     );
     if let Some(mesh_id) = mesh_id {
         let _ = writeln!(out, "  {:<7} {mesh_id}", paint(color, "2", "mesh"));
+    }
+    if let Some(state_dir) = args.state_dir.as_ref() {
+        let _ = writeln!(
+            out,
+            "  {:<7} {}",
+            paint(color, "2", "state"),
+            state_dir.display()
+        );
     }
     let _ = writeln!(out, "  {:<7} {ticket}", paint(color, "2", "ticket"));
     let _ = writeln!(
@@ -2970,6 +3262,174 @@ mod tests {
     }
 
     #[test]
+    fn state_dir_flag_parses_for_demo_and_serve() {
+        let parsed = Cli::try_parse_from([
+            "tensornet",
+            "demo",
+            "--state-dir",
+            "/tmp/tensornet-state",
+            "--json",
+        ])
+        .expect("parse demo state dir");
+        match parsed.command {
+            Command::Demo { state_dir, .. } => {
+                assert_eq!(state_dir, Some(PathBuf::from("/tmp/tensornet-state")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let parsed =
+            Cli::try_parse_from(["tensornet", "serve", "--state-dir", "/tmp/tensornet-state"])
+                .expect("parse serve state dir");
+        match parsed.command {
+            Command::Serve { state_dir, .. } => {
+                assert_eq!(state_dir, Some(PathBuf::from("/tmp/tensornet-state")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn state_and_ledger_errors_map_to_actionable_help() {
+        let locked = CliError::from_store(StoreError::Locked(PathBuf::from("/tmp/state/LOCK")));
+        assert!(
+            locked.help.contains("Another tensornet process"),
+            "{}",
+            locked.help
+        );
+        let claimed =
+            CliError::from_store(StoreError::AlreadyClaimed("directory.snapshot".to_owned()));
+        assert!(
+            claimed.help.contains("shared cache") || claimed.help.contains("share the cache"),
+            "{}",
+            claimed.help
+        );
+        let insecure = CliError::from_store(StoreError::InsecureDirectory {
+            path: PathBuf::from("/tmp/state"),
+            reason: "mode 755".to_owned(),
+        });
+        assert!(insecure.help.contains("chmod 700"), "{}", insecure.help);
+        let corrupt = CliError::from_store(StoreError::Corrupt {
+            path: PathBuf::from("/tmp/state/ledger.snapshot"),
+            offset: 0,
+            reason: "checksum".to_owned(),
+        });
+        assert!(corrupt.help.contains("corrupt"), "{}", corrupt.help);
+        assert!(corrupt.help.contains("never reset"), "{}", corrupt.help);
+        let io = CliError::from_store(StoreError::Io {
+            path: PathBuf::from("/tmp/state/LOCK"),
+            source: std::io::Error::other("disk full"),
+        });
+        assert!(io.help.contains("writable"), "{}", io.help);
+        let audit = CliError::from_audit_store(AuditStoreError::Config("bad".to_owned()));
+        assert!(audit.help.contains("--state-dir"), "{}", audit.help);
+        let audit_node = CliError::from_node(NodeError::AuditStore("store failed".to_owned()));
+        assert!(
+            audit_node.help.contains("--state-dir"),
+            "{}",
+            audit_node.help
+        );
+        let ledger = CliError::from_node(NodeError::Ledger(LedgerError::Persistence(
+            "disk full".to_owned(),
+        )));
+        assert!(ledger.help.contains("--state-dir"), "{}", ledger.help);
+        let ledger_corrupt = CliError::from_node(NodeError::Ledger(LedgerError::Corrupt(
+            "bad journal".to_owned(),
+        )));
+        assert!(
+            ledger_corrupt.help.contains("never reset"),
+            "{}",
+            ledger_corrupt.help
+        );
+        let ledger_credits =
+            CliError::from_node(NodeError::Ledger(LedgerError::InsufficientCredits {
+                available: 1,
+                needed: 2,
+            }));
+        assert!(
+            !ledger_credits.help.contains("--state-dir"),
+            "{}",
+            ledger_credits.help
+        );
+        assert!(
+            ledger_credits.help.contains("credits"),
+            "{}",
+            ledger_credits.help
+        );
+        let state = CliError::from_iroh(IrohError::State("mismatch".to_owned()));
+        assert!(state.help.contains("--state-dir"), "{}", state.help);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mesh_missing_worker_key_help_mentions_state_dir() {
+        let missing = std::env::temp_dir().join(format!(
+            "tensornet-cli-missing-worker-{}-{}.key",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let error = match load_existing_worker_key(&missing, true) {
+            Err(error) => error,
+            Ok(_) => panic!("missing worker key must fail"),
+        };
+        let expected = missing.display().to_string();
+        assert!(error.help.contains(&expected), "{}", error.help);
+        assert!(error.help.contains("tensornet id"), "{}", error.help);
+        let error = match load_existing_worker_key(&missing, false) {
+            Err(error) => error,
+            Ok(_) => panic!("missing worker key must fail"),
+        };
+        assert!(error.help.contains("--identity-key"), "{}", error.help);
+        assert!(!error.help.contains(&expected), "{}", error.help);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn state_dir_swarm_attaches_persistent_audit_store() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "tensornet-cli-audit-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("temp dir");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod temp dir");
+        let state = base.join("state");
+        let (swarm, _) = build_swarm(None, None, None, None, 10_000, Some(&state))
+            .await
+            .expect("build stateful swarm");
+        let outcome = swarm
+            .coordinator
+            .chat(ChatRequest {
+                model: swarm.model.id.clone(),
+                messages: vec![ChatMessage::new("user", "hi")],
+                context_tokens: estimate_context_tokens("hi"),
+                max_tokens: 4,
+            })
+            .await
+            .expect("chat");
+        assert_eq!(outcome.audit_replay, AuditReplayStatus::Verified);
+        let record = outcome.audit_record.expect("audit record");
+        let audit_id = record.audit_id().expect("audit id");
+        drop(swarm);
+
+        let store = Arc::new(Store::open(&state).expect("reopen store"));
+        let audit =
+            AuditStore::open(store, AuditStoreConfig::default()).expect("reopen audit store");
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit.ids(), vec![audit_id]);
+        drop(audit);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn revoke_and_revocation_flags_parse() {
         let parsed = Cli::try_parse_from([
             "tensornet",
@@ -3221,6 +3681,7 @@ mod tests {
             llama_server: None,
             threads: None,
             identity_key: None,
+            state_dir: None,
             p2p: true,
             p2p_offline: true,
             p2p_bind: None,

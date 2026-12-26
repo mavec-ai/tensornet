@@ -20,15 +20,18 @@ getrandom.workspace = true
 hex.workspace = true
 miette.workspace = true
 serde_json.workspace = true
+tensornet-audit = { path = "../tensornet-audit" }
 tensornet-core = { path = "../tensornet-core" }
 tensornet-crypto = { path = "../tensornet-crypto" }
 tensornet-engine = { path = "../tensornet-engine" }
 tensornet-gateway = { path = "../tensornet-gateway" }
 tensornet-identity = { path = "../tensornet-identity" }
 tensornet-iroh = { path = "../tensornet-iroh" }
+tensornet-ledger = { path = "../tensornet-ledger" }
 tensornet-llama = { path = "../tensornet-llama" }
 tensornet-net = { path = "../tensornet-net" }
 tensornet-node = { path = "../tensornet-node" }
+tensornet-store = { path = "../tensornet-store" }
 tensornet-trust = { path = "../tensornet-trust" }
 thiserror.workspace = true
 tokio.workspace = true
