@@ -21,11 +21,12 @@ use tensornet_iroh::{
     ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_MESH_MUX, ALPN_DIRECTORY_MUX, ALPN_DIRECTORY_V2,
     ALPN_INFERENCE, ALPN_INFERENCE_MESH, ALPN_INFERENCE_MESH_MUX, ALPN_INFERENCE_MUX,
     ALPN_INFERENCE_STREAM_MESH, ALPN_INFERENCE_STREAM_MESH_MUX, ALPN_INFERENCE_STREAM_MUX,
-    AbuseConfig, EndpointAddr, EndpointOptions, IrohClient, IrohClientConfig, IrohError, IrohNode,
-    IrohServerConfig, MeshClientConfig, MeshServerConfig, RateLimitConfig, SecretKey,
-    TokenBucketConfig,
+    ALPN_SHARD_MUX, AbuseConfig, EndpointAddr, EndpointOptions, IrohClient, IrohClientConfig,
+    IrohError, IrohNode, IrohServerConfig, MeshClientConfig, MeshServerConfig, RateLimitConfig,
+    SecretKey, TokenBucketConfig,
 };
 use tensornet_ledger::Ledger;
+use tensornet_net::shard::{ShardOpen, ShardRequest};
 use tensornet_net::{
     DEFAULT_MANIFEST_TTL_MS, DeltaSender, Directory, InferRequest, InferResponse,
     MANIFEST_SCHEMA_V1, MAX_CHUNK_BYTES, MAX_MESH_MEMBERS, MAX_MESH_REVOCATION_TOMBSTONES,
@@ -1281,6 +1282,7 @@ async fn mesh_cross_mesh_and_public_isolation() {
         ALPN_DIRECTORY_MUX,
         ALPN_INFERENCE_MUX,
         ALPN_INFERENCE_STREAM_MUX,
+        ALPN_SHARD_MUX,
     ] {
         assert!(
             tokio::time::timeout(
@@ -3582,4 +3584,37 @@ async fn mesh_closed_pool_directory_does_not_probe_legacy() {
         "closed pool must not probe legacy mesh directory ALPN"
     );
     node.shutdown().await.expect("shutdown node");
+}
+
+#[tokio::test]
+async fn mesh_client_shard_is_unavailable_in_mesh_mode() {
+    let authority = authority_seed(231);
+    let now = unix_ms_now().expect("clock");
+    let (node, _worker, invite) =
+        start_mesh_node(60, &authority, now, DEFAULT_MANIFEST_TTL_MS, 60, Vec::new()).await;
+    let client = delegated_client(61, 60, invite, vec![node.addr()], Vec::new()).await;
+    let request_id = RequestId::parse("req-mesh-shard").expect("id");
+    let error = client
+        .shard(
+            node_id_of(60),
+            ShardRequest::Open(ShardOpen {
+                request_id,
+                chunk: 0,
+                model: "shard-ref-tiny".to_owned(),
+                layer_lo: 0,
+                layer_hi: 1,
+                context_tokens: 8,
+            }),
+        )
+        .await
+        .expect_err("mesh shard must be unavailable");
+    match error {
+        NetError::Transport(message) => {
+            assert_eq!(message, "shard RPC is unavailable in mesh mode");
+        }
+        other => panic!("expected mesh-mode transport error, got {other:?}"),
+    }
+    assert_eq!(node.metrics().connections_accepted_total, 0);
+    assert_eq!(client.pool_stats().connections_opened_total, 0);
+    node.shutdown().await.expect("shutdown");
 }

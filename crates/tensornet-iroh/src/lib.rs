@@ -13,11 +13,14 @@
 //!   [`ALPN_DIRECTORY`], and [`ALPN_DIRECTORY_V2`] keep the M4-B..M4-E-1
 //!   single-stream handlers (one RPC, then close after `close_grace`);
 //! - multiplex ALPNs [`ALPN_INFERENCE_MUX`], [`ALPN_INFERENCE_STREAM_MUX`],
-//!   and [`ALPN_DIRECTORY_MUX`] accept concurrent streams capped by
-//!   [`IrohServerConfig::max_concurrent_streams`] with an idle close timer and
-//!   stream-scoped cancellation/error handling.
+//!   [`ALPN_DIRECTORY_MUX`], and public-only [`ALPN_SHARD_MUX`] accept
+//!   concurrent streams capped by [`IrohServerConfig::max_concurrent_streams`]
+//!   with an idle close timer and stream-scoped cancellation/error handling;
+//!   shard RPCs share the inference admission/rate/abort-budget/timeout
+//!   controls and inference-class server metrics, are pooled per `(node,
+//!   ALPN)`, and have no legacy fallback.
 //!
-//! Private-mesh nodes advertise only mesh ALPNs: multiplex
+//! Private-mesh nodes advertise only mesh ALPNs (never [`ALPN_SHARD_MUX`]): multiplex
 //! [`ALPN_DIRECTORY_MESH_MUX`], [`ALPN_INFERENCE_MESH_MUX`],
 //! [`ALPN_INFERENCE_STREAM_MESH_MUX`] plus legacy [`ALPN_DIRECTORY_MESH`],
 //! [`ALPN_INFERENCE_MESH`], and [`ALPN_INFERENCE_STREAM_MESH`], with auth
@@ -100,6 +103,8 @@ pub const ALPN_DIRECTORY_MUX: &[u8] = b"tensornet.directory.v2.mux";
 pub const ALPN_INFERENCE_MUX: &[u8] = b"tensornet.infer.v2.mux";
 /// Multiplex ALPN for streaming inference (multiple streams per connection).
 pub const ALPN_INFERENCE_STREAM_MUX: &[u8] = b"tensornet.infer.stream.v1.mux";
+/// Multiplex ALPN for public layer-shard RPCs (multiple streams per connection).
+pub const ALPN_SHARD_MUX: &[u8] = b"tensornet.shard.v1.mux";
 /// Multiplex ALPN for mesh directory sync (multiple streams per connection).
 pub const ALPN_DIRECTORY_MESH_MUX: &[u8] = b"tensornet.directory.mesh.v1.mux";
 /// Multiplex ALPN for mesh non-streaming inference (multiple streams per connection).

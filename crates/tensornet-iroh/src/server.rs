@@ -45,8 +45,9 @@ use crate::{
     ALPN_DIRECTORY, ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_MESH_MUX, ALPN_DIRECTORY_MUX,
     ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH, ALPN_INFERENCE_MESH_MUX,
     ALPN_INFERENCE_MUX, ALPN_INFERENCE_STREAM, ALPN_INFERENCE_STREAM_MESH,
-    ALPN_INFERENCE_STREAM_MESH_MUX, ALPN_INFERENCE_STREAM_MUX, IrohError,
+    ALPN_INFERENCE_STREAM_MESH_MUX, ALPN_INFERENCE_STREAM_MUX, ALPN_SHARD_MUX, IrohError,
 };
+use tensornet_net::shard::{ShardReply, ShardResponse, read_shard_request, write_shard_reply};
 
 const APP_CLOSE_PROTOCOL_ERROR: u32 = 1;
 const APP_CLOSE_IO_TIMEOUT: u32 = 2;
@@ -203,6 +204,7 @@ enum MuxProtocol {
     DirectoryMesh,
     Infer,
     InferStream,
+    Shard,
 }
 
 enum MuxAuthGate {
@@ -397,6 +399,34 @@ impl Drop for InferenceAccounting {
     }
 }
 
+async fn write_mux_shard_reply_guarded(
+    send: SendStream,
+    reply: &ShardReply,
+    io_timeout: Duration,
+) -> TerminalWrite {
+    let mut guard = SendResetGuard::new(send);
+    let outcome = write_mux_shard_reply(guard.stream(), reply, io_timeout).await;
+    guard.disarm();
+    outcome
+}
+
+async fn write_mux_shard_reply(
+    send: &mut SendStream,
+    reply: &ShardReply,
+    io_timeout: Duration,
+) -> TerminalWrite {
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let result = tokio::select! {
+        biased;
+        _ = &mut stopped => None,
+        result = tokio::time::timeout(io_timeout, async {
+            write_shard_reply(&mut *send, reply).await.is_ok() && send.finish().is_ok()
+        }) => Some(matches!(result, Ok(true))),
+    };
+    finish_mux_write(send, result)
+}
+
 async fn write_mux_terminal(
     send: &mut SendStream,
     frame: &WireFrame,
@@ -507,6 +537,12 @@ enum InferOutcome {
     ClientClosed,
     TimedOut,
     Service(Box<Result<InferResponse, NetError>>),
+}
+
+enum ShardOutcome {
+    ClientClosed,
+    TimedOut,
+    Service(Box<Result<ShardResponse, NetError>>),
 }
 
 enum StreamRace {
@@ -1626,7 +1662,7 @@ impl NodeState {
                 let frame = WireFrame::new(WireBody::Error(overload_error(message)));
                 let _ = write_mux_terminal(send, &frame, self.config.io_timeout).await;
             }
-            MuxProtocol::DirectoryV2 => {}
+            MuxProtocol::DirectoryV2 | MuxProtocol::Shard => {}
         }
         let _ = recv.stop(0u32.into());
     }
@@ -1895,6 +1931,129 @@ impl NodeState {
                 )
                 .await;
             }
+            MuxProtocol::Shard => {
+                self.handle_mux_shard(connection, remote_node, client_ip, send, recv, &malformed)
+                    .await;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_mux_shard(
+        &self,
+        connection: Connection,
+        remote_node: NodeId,
+        client_ip: Option<IpAddr>,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        malformed: &AtomicUsize,
+    ) {
+        let request =
+            match tokio::time::timeout(self.config.io_timeout, read_shard_request(&mut recv)).await
+            {
+                Ok(Ok(Some(request))) => {
+                    reset_mux_malformed(malformed);
+                    request
+                }
+                _ => {
+                    self.mux_stream_read_failed(&connection, &mut send, &mut recv, malformed);
+                    return;
+                }
+            };
+        let request_id = request.request_id().clone();
+        if let Some(message) = self.service_denial_message() {
+            let reply = ShardReply::Error(RemoteError::new(
+                Some(request_id),
+                RemoteErrorCode::HandlerFailed,
+                message,
+            ));
+            let _ = write_mux_shard_reply_guarded(send, &reply, self.config.io_timeout).await;
+            return;
+        }
+        let (permit, reservation) = match self.begin_inference(client_ip, remote_node) {
+            Ok(admitted) => admitted,
+            Err(message) => {
+                let reply = ShardReply::Error(RemoteError::new(
+                    Some(request_id),
+                    RemoteErrorCode::Overloaded,
+                    message,
+                ));
+                let _ = write_mux_shard_reply_guarded(send, &reply, self.config.io_timeout).await;
+                return;
+            }
+        };
+        let mut accounting = InferenceAccounting::new(reservation, Arc::clone(&self.abuse.metrics));
+        let mut send_guard = SendResetGuard::new(send);
+        let outcome = self
+            .run_shard_mux_cancellable(&connection, send_guard.stream(), remote_node, request)
+            .await;
+        let mut reply = match outcome {
+            ShardOutcome::ClientClosed => {
+                let _ = send_guard.stream().reset(0u32.into());
+                send_guard.disarm();
+                let _ = recv.stop(0u32.into());
+                accounting.settle_client_aborted();
+                drop(permit);
+                return;
+            }
+            ShardOutcome::TimedOut => {
+                accounting.mark_timeout();
+                ShardReply::Error(RemoteError::new(
+                    Some(request_id.clone()),
+                    RemoteErrorCode::GenerationFailed,
+                    "shard request timed out",
+                ))
+            }
+            ShardOutcome::Service(result) => match *result {
+                Ok(response) => ShardReply::Ok(response),
+                Err(NetError::Handler(message)) => ShardReply::Error(RemoteError::new(
+                    Some(request_id.clone()),
+                    RemoteErrorCode::HandlerFailed,
+                    message,
+                )),
+                Err(other) => ShardReply::Error(RemoteError::new(
+                    Some(request_id.clone()),
+                    RemoteErrorCode::Internal,
+                    other.to_string(),
+                )),
+            },
+        };
+        if reply.validate().is_err() {
+            reply = ShardReply::Error(RemoteError::new(
+                Some(request_id),
+                RemoteErrorCode::Internal,
+                "shard response validation failed",
+            ));
+        }
+        let written =
+            write_mux_shard_reply(send_guard.stream(), &reply, self.config.io_timeout).await;
+        send_guard.disarm();
+        drop(permit);
+        match written {
+            TerminalWrite::Written => accounting.settle_response(),
+            TerminalWrite::Stopped => accounting.settle_client_aborted(),
+            TerminalWrite::Failed => accounting.settle_write_failed(),
+        }
+    }
+
+    async fn run_shard_mux_cancellable(
+        &self,
+        connection: &Connection,
+        send: &SendStream,
+        caller: NodeId,
+        request: tensornet_net::shard::ShardRequest,
+    ) -> ShardOutcome {
+        let mut stopped = std::pin::pin!(send.stopped());
+        let mut service = std::pin::pin!(self.service.shard_from(caller, request));
+        let deadline = tokio::time::Instant::now() + self.config.request_timeout;
+        tokio::select! {
+            biased;
+            _ = connection.closed() => ShardOutcome::ClientClosed,
+            _ = &mut stopped => ShardOutcome::ClientClosed,
+            result = tokio::time::timeout_at(deadline, &mut service) => match result {
+                Ok(service_result) => ShardOutcome::Service(Box::new(service_result)),
+                Err(_) => ShardOutcome::TimedOut,
+            },
         }
     }
 
@@ -2769,6 +2928,25 @@ impl ProtocolHandler for StreamInferHandler {
     }
 }
 
+struct ShardHandler {
+    state: Arc<NodeState>,
+}
+
+impl std::fmt::Debug for ShardHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShardHandler")
+    }
+}
+
+impl ProtocolHandler for ShardHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        self.state
+            .serve_mux_connection(connection, MuxProtocol::Shard)
+            .await;
+        Ok(())
+    }
+}
+
 struct DirectoryHandler {
     state: Arc<NodeState>,
 }
@@ -2956,6 +3134,12 @@ impl IrohNode {
                 DirectoryV2Handler {
                     state: Arc::clone(&state),
                     multiplex: true,
+                },
+            )
+            .accept(
+                ALPN_SHARD_MUX,
+                ShardHandler {
+                    state: Arc::clone(&state),
                 },
             )
             .accept(

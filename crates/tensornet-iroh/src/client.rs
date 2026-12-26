@@ -30,7 +30,10 @@ use crate::{
     ALPN_DIRECTORY, ALPN_DIRECTORY_MESH, ALPN_DIRECTORY_MESH_MUX, ALPN_DIRECTORY_MUX,
     ALPN_DIRECTORY_V2, ALPN_INFERENCE, ALPN_INFERENCE_MESH, ALPN_INFERENCE_MESH_MUX,
     ALPN_INFERENCE_MUX, ALPN_INFERENCE_STREAM, ALPN_INFERENCE_STREAM_MESH,
-    ALPN_INFERENCE_STREAM_MESH_MUX, ALPN_INFERENCE_STREAM_MUX, IrohError,
+    ALPN_INFERENCE_STREAM_MESH_MUX, ALPN_INFERENCE_STREAM_MUX, ALPN_SHARD_MUX, IrohError,
+};
+use tensornet_net::shard::{
+    ShardReply, ShardRequest, ShardResponse, read_shard_reply, write_shard_request,
 };
 
 /// Configuration for a private-mesh client.
@@ -1214,6 +1217,90 @@ impl Directory for IrohClient {
     }
 }
 
+impl IrohClient {
+    /// Sends one public layer-shard RPC over a pooled multiplexed connection.
+    ///
+    /// Public mode only: mesh clients return a transport error. No legacy
+    /// fallback exists for shard RPCs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NetError::Transport` for mesh mode, revoked/unknown peers,
+    /// connect/open/write/read/timeout failures, `NetError::Wire` for invalid
+    /// request/reply frames, and `NetError::Remote` for remote application
+    /// errors.
+    pub async fn shard(
+        &self,
+        node: NodeId,
+        request: ShardRequest,
+    ) -> Result<ShardResponse, NetError> {
+        if self.mesh.is_some() {
+            return Err(NetError::Transport(
+                "shard RPC is unavailable in mesh mode".to_owned(),
+            ));
+        }
+        if lock_directory(&self.directory).is_revoked(node) {
+            return Err(NetError::Transport("node identity is revoked".to_owned()));
+        }
+        request.validate().map_err(NetError::Wire)?;
+        let endpoint_id = endpoint_id_of(node)?;
+        let addr = lock_peers(&self.peers)
+            .get(&node)
+            .cloned()
+            .unwrap_or_else(|| EndpointAddr::new(endpoint_id));
+        let lease = self
+            .pool
+            .acquire(node, &addr, ALPN_SHARD_MUX)
+            .await
+            .map_err(map_iroh_to_net)?;
+        let work = async {
+            let (_lease, send, recv) = self
+                .open_mux_stream(
+                    lease,
+                    node,
+                    &addr,
+                    ALPN_SHARD_MUX,
+                    "open shard stream failed",
+                )
+                .await
+                .map_err(map_iroh_to_net)?;
+            let mut guard = ClientStreamGuard::new(send, recv);
+            write_shard_request(guard.send_mut(), &request)
+                .await
+                .map_err(map_wire_io_to_net)?;
+            guard
+                .send_mut()
+                .finish()
+                .map_err(|err| NetError::Transport(format!("finish shard stream failed: {err}")))?;
+            let reply = match read_shard_reply(guard.recv_mut())
+                .await
+                .map_err(map_wire_io_to_net)?
+            {
+                Some(reply) => {
+                    guard.complete();
+                    reply
+                }
+                None => {
+                    return Err(NetError::Transport(
+                        "shard reply stream closed unexpectedly".to_owned(),
+                    ));
+                }
+            };
+            match reply {
+                ShardReply::Ok(response) => Ok(response),
+                ShardReply::Error(remote) => Err(NetError::Remote(remote)),
+            }
+        };
+        match tokio::time::timeout(self.config.infer_timeout, work).await {
+            Ok(result) => result,
+            Err(_) => Err(NetError::Transport(format!(
+                "shard request timed out after {:?}",
+                self.config.infer_timeout
+            ))),
+        }
+    }
+}
+
 #[async_trait]
 impl NodeTransport for IrohClient {
     async fn infer(&self, node: NodeId, request: InferRequest) -> Result<InferResponse, NetError> {
@@ -1281,6 +1368,10 @@ impl NodeTransport for IrohClient {
             }
             Err(other) => Err(map_iroh_to_net(other)),
         }
+    }
+
+    async fn shard(&self, node: NodeId, request: ShardRequest) -> Result<ShardResponse, NetError> {
+        IrohClient::shard(self, node, request).await
     }
 
     async fn infer_stream(
