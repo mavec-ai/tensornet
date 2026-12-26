@@ -3233,6 +3233,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",
+ "tensornet-audit",
  "tensornet-core",
  "tensornet-crypto",
  "tensornet-engine",

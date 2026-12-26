@@ -11,6 +11,7 @@
 //! 6. it settles credits atomically and runs the audit lottery.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,7 +26,7 @@ use tensornet_engine::shard::{
     DraftProposer, REFERENCE_MAX_SEQUENCE, REFERENCE_MODEL_ID, ShardEngine, reference_model,
     reference_tokenize,
 };
-use tensornet_engine::{Engine, Generation};
+use tensornet_engine::{Engine, Generation, mock_model};
 use tensornet_ledger::{Account, Ledger, LedgerError};
 use tensornet_net::shard::{ShardRequest, ShardResponse};
 use tensornet_net::{
@@ -35,13 +36,28 @@ use tensornet_net::{
     SignedNodeManifest, unix_ms_now,
 };
 use tensornet_sched::SchedError;
-use tensornet_trust::{AuditSelector, TrustError, audit_seed_for, verify_chain};
+use tensornet_trust::{AuditSelector, TrustError, verify_chain};
 use thiserror::Error;
 use tokio::sync::mpsc;
+
+pub use tensornet_audit::{
+    AUDIT_RECORD_DOMAIN, AUDIT_RECORD_SCHEMA_V1, AuditError, AuditRecord, AuditReplayStatus,
+    AuditStage, AuditTrace, DeterministicReplay, MAX_AUDIT_OUTPUT_BYTES,
+    MAX_AUDIT_RING_BATCH_TOKENS, MAX_AUDIT_ROLLBACK_TOKENS, MAX_AUDIT_STAGES,
+    MAX_AUDIT_TRACE_FORWARD_ROWS, MAX_AUDIT_TRACE_OPS, ReplayKind, ReplayReport, ReplayVerifier,
+    RingTrace, RingTraceOp,
+};
+pub use tensornet_trust::{
+    AuditSeed, AuditSeedSource, BEACON_DOMAIN, BEACON_SCHEMA_V1, BeaconEntry, DemoAuditSeedSource,
+    LocalBeacon, SignedBeaconEntry,
+};
 
 pub mod local;
 pub mod ring;
 pub mod shard;
+
+#[cfg(test)]
+mod audit_tests;
 
 /// Maximum speculative draft tokens per ring round.
 pub const MAX_SPECULATION_TOKENS: u32 = 16;
@@ -69,6 +85,8 @@ pub enum NodeError {
     Ledger(#[from] LedgerError),
     #[error("trust/verification error: {0}")]
     Trust(#[from] TrustError),
+    #[error("audit failed: {0}")]
+    Audit(#[from] AuditError),
     #[error("receipt does not match response: {0}")]
     ReceiptMismatch(&'static str),
     #[error("ledger lock poisoned")]
@@ -319,6 +337,10 @@ pub struct ChatOutcome {
     pub audit_selected: bool,
     /// Per-stage receipts in layer order (one whole-model stage or ring stages).
     pub stages: Vec<StageOutcome>,
+    /// Compute-replay audit status (separate from receipt binding).
+    pub audit_replay: AuditReplayStatus,
+    /// Audit evidence when replay was attempted for a selected or forced completion.
+    pub audit_record: Option<AuditRecord>,
 }
 
 #[derive(Debug)]
@@ -382,6 +404,7 @@ struct FinishContext<'a> {
     model: &'a ModelProfile,
     request: &'a ChatRequest,
     manifest: &'a NodeManifest,
+    infer_context_tokens: u32,
 }
 
 /// Client-side coordinator: placement, receipt verification, settlement.
@@ -391,6 +414,8 @@ pub struct Coordinator {
     transport: Arc<dyn NodeTransport>,
     ledger: Mutex<Ledger>,
     audit: AuditSelector,
+    audit_seed: Arc<dyn AuditSeedSource>,
+    replay: Arc<dyn ReplayVerifier>,
     max_attempts: usize,
     speculation_k: u32,
     draft: Option<Arc<dyn DraftProposer>>,
@@ -423,10 +448,26 @@ impl Coordinator {
             transport,
             ledger: Mutex::new(ledger),
             audit,
+            audit_seed: Arc::new(DemoAuditSeedSource),
+            replay: Arc::new(DeterministicReplay),
             max_attempts: 3,
             speculation_k: 0,
             draft: None,
         })
+    }
+
+    /// Configures the audit seed source (called after worker commitment).
+    #[must_use]
+    pub fn with_audit_seed_source(mut self, source: Arc<dyn AuditSeedSource>) -> Self {
+        self.audit_seed = source;
+        self
+    }
+
+    /// Configures the compute-replay verifier used for selected completions.
+    #[must_use]
+    pub fn with_replay_verifier(mut self, verifier: Arc<dyn ReplayVerifier>) -> Self {
+        self.replay = verifier;
+        self
     }
 
     /// Enables speculative drafting with `k` draft tokens per round.
@@ -477,10 +518,47 @@ impl Coordinator {
         let now = manifest_check_time()?;
         let view = self.directory.directory_view().await?;
         let manifests = view.verified_manifests_at(now);
+        let canonical_mock = mock_model();
+        let canonical_reference = reference_model();
         let mut unique: BTreeMap<String, ModelProfile> = BTreeMap::new();
+        let mut conflicting_reserved: BTreeMap<String, Digest> = BTreeMap::new();
         for manifest in manifests {
             for model in manifest.models {
+                let canonical = if model.id == canonical_mock.id {
+                    Some(&canonical_mock)
+                } else if model.id == canonical_reference.id {
+                    Some(&canonical_reference)
+                } else {
+                    None
+                };
+                if let Some(canonical) = canonical
+                    && &model != canonical
+                {
+                    if model.digest == canonical.digest {
+                        continue;
+                    }
+                    if let Some(existing) = unique.get(&model.id)
+                        && existing.digest != model.digest
+                    {
+                        return Err(NodeError::ConflictingModelDigest(model.id));
+                    }
+                    match conflicting_reserved.get(&model.id) {
+                        Some(digest) if *digest != model.digest => {
+                            return Err(NodeError::ConflictingModelDigest(model.id));
+                        }
+                        Some(_) => {}
+                        None => {
+                            conflicting_reserved.insert(model.id.clone(), model.digest);
+                        }
+                    }
+                    continue;
+                }
                 let id = model.id.clone();
+                if let Some(conflict) = conflicting_reserved.get(&id)
+                    && *conflict != model.digest
+                {
+                    return Err(NodeError::ConflictingModelDigest(id));
+                }
                 if let Some(existing) = unique.get(&id) {
                     if existing.digest != model.digest {
                         return Err(NodeError::ConflictingModelDigest(id));
@@ -512,6 +590,12 @@ impl Coordinator {
                 "max_tokens must be at least 1".to_owned(),
             ));
         }
+        if request.context_tokens == 0 || request.context_tokens > MAX_CONTEXT_TOKENS {
+            return Err(NodeError::InvalidRequest(format!(
+                "context_tokens must be 1..={MAX_CONTEXT_TOKENS}, got {}",
+                request.context_tokens
+            )));
+        }
 
         let now = manifest_check_time()?;
         let view = self.directory.directory_view().await?;
@@ -519,6 +603,16 @@ impl Coordinator {
         let Some(model) = find_unique_model(&verified, &request.model)? else {
             return Err(NodeError::ModelNotHosted(request.model.clone()));
         };
+        let canonical_mock = mock_model();
+        let canonical_reference = reference_model();
+        if (model.id == canonical_mock.id && model != canonical_mock)
+            || (model.id == canonical_reference.id && model != canonical_reference)
+        {
+            return Err(NodeError::InvalidRequest(format!(
+                "model profile for reserved model id {} does not match the canonical profile",
+                model.id
+            )));
+        }
         // Deduplicate duplicate manifests for one node deterministically:
         // newest `issued_unix_ms` wins; ties keep the first encountered, the
         // same rule the iroh directory client uses.
@@ -535,10 +629,14 @@ impl Coordinator {
         let candidates: Vec<(NodeId, DeviceProfile)> = manifests
             .values()
             .filter(|manifest| {
-                manifest
-                    .models
-                    .iter()
-                    .any(|candidate| candidate.id == model.id && candidate.digest == model.digest)
+                let reserved = model.id == canonical_mock.id || model.id == canonical_reference.id;
+                manifest.models.iter().any(|candidate| {
+                    if reserved {
+                        candidate == &model
+                    } else {
+                        candidate.id == model.id && candidate.digest == model.digest
+                    }
+                })
             })
             .map(|manifest| (manifest.node_id, manifest.device.clone()))
             .collect();
@@ -558,12 +656,6 @@ impl Coordinator {
         let is_reference =
             model.id == REFERENCE_MODEL_ID && model.digest == reference_model().digest;
         let (placement, infer_context_tokens, ring_prompt_tokens) = if is_reference {
-            if request.context_tokens == 0 || request.context_tokens > MAX_CONTEXT_TOKENS {
-                return Err(NodeError::InvalidRequest(format!(
-                    "context_tokens must be 1..={MAX_CONTEXT_TOKENS}, got {}",
-                    request.context_tokens
-                )));
-            }
             let prompt_tokens = reference_tokenize(&request.messages)
                 .map_err(|err| NodeError::InvalidRequest(err.to_string()))?;
             let prompt_count = u32::try_from(prompt_tokens.len())
@@ -626,6 +718,73 @@ impl Coordinator {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn audit_completion(
+        &self,
+        request_id: &RequestId,
+        receipts: &[SignedReceipt],
+        costs: &[u64],
+        force: bool,
+        build_record: impl FnOnce(AuditSeed) -> AuditRecord,
+    ) -> Result<(bool, AuditReplayStatus, Option<AuditRecord>), NodeError> {
+        if !force && self.audit.rate_bps() == 0 {
+            return Ok((false, AuditReplayStatus::NotSelected, None));
+        }
+        let seed = self.audit_seed.seed_for(request_id)?;
+        seed.validate()?;
+        let selected = self.audit.selects(&seed.value, receipts)?;
+        if !selected && !force {
+            return Ok((false, AuditReplayStatus::NotSelected, None));
+        }
+        let record = build_record(seed);
+        record.validate().map_err(NodeError::Audit)?;
+        match self.replay.verify(&record).await {
+            Ok(_) => Ok((selected, AuditReplayStatus::Verified, Some(record))),
+            Err(err) if !force && err.is_unsupported() => {
+                Ok((selected, AuditReplayStatus::Unavailable, Some(record)))
+            }
+            Err(err) => {
+                if let Some((index, node)) = err.culprit() {
+                    let bound = costs.get(index).copied().unwrap_or(0);
+                    let mut ledger = self.ledger.lock().map_err(|_| NodeError::LedgerPoisoned)?;
+                    let stake = ledger.account(node).stake_locked;
+                    let amount = stake.min(bound);
+                    if amount > 0 {
+                        ledger.slash(node, amount)?;
+                    }
+                }
+                Err(NodeError::Audit(err))
+            }
+        }
+    }
+
+    async fn chat_prepared_impl(
+        &self,
+        prepared: &PreparedChat,
+        force_audit: bool,
+    ) -> Result<ChatOutcome, NodeError> {
+        let PreparedPlacement::Whole { ranking } = &prepared.placement else {
+            return self.chat_ring_prepared(prepared, None, force_audit).await;
+        };
+        let mut last_error: Option<String> = None;
+        let mut attempts = 0usize;
+        for node in ranking.iter().take(self.max_attempts) {
+            attempts += 1;
+            match self.transport.infer(*node, prepared.infer_request()).await {
+                Ok(response) => {
+                    return self
+                        .finish_for(prepared, *node, response, force_audit, None)
+                        .await;
+                }
+                Err(err) => last_error = Some(err.to_string()),
+            }
+        }
+        Err(NodeError::NoHealthyNode {
+            attempts,
+            last: last_error.unwrap_or_else(|| "no candidate nodes".to_owned()),
+        })
+    }
+
     /// Runs one chat completion end to end with receipt verification and
     /// credit settlement.
     ///
@@ -656,22 +815,7 @@ impl Coordinator {
     /// planning fails, or verification/ledger/trust errors from a completed
     /// attempt.
     pub async fn chat_prepared(&self, prepared: &PreparedChat) -> Result<ChatOutcome, NodeError> {
-        let PreparedPlacement::Whole { ranking } = &prepared.placement else {
-            return self.chat_ring_prepared(prepared, None).await;
-        };
-        let mut last_error: Option<String> = None;
-        let mut attempts = 0usize;
-        for node in ranking.iter().take(self.max_attempts) {
-            attempts += 1;
-            match self.transport.infer(*node, prepared.infer_request()).await {
-                Ok(response) => return self.finish_for(prepared, *node, response),
-                Err(err) => last_error = Some(err.to_string()),
-            }
-        }
-        Err(NodeError::NoHealthyNode {
-            attempts,
-            last: last_error.unwrap_or_else(|| "no candidate nodes".to_owned()),
-        })
+        self.chat_prepared_impl(prepared, false).await
     }
 
     /// Runs one streaming chat completion end to end with receipt
@@ -722,7 +866,7 @@ impl Coordinator {
         deltas: DeltaSender,
     ) -> Result<ChatOutcome, NodeError> {
         let PreparedPlacement::Whole { ranking } = &prepared.placement else {
-            return self.chat_ring_prepared(prepared, Some(deltas)).await;
+            return self.chat_ring_prepared(prepared, Some(deltas), false).await;
         };
         let mut last_error: Option<String> = None;
         let mut attempts = 0usize;
@@ -822,7 +966,9 @@ impl Coordinator {
                             "streamed chunks do not match final output",
                         ));
                     }
-                    return self.finish_for(prepared, *node, response);
+                    return self
+                        .finish_for(prepared, *node, response, false, Some(&deltas))
+                        .await;
                 }
                 Err(err) => {
                     if emitted.load(Ordering::SeqCst) {
@@ -841,11 +987,14 @@ impl Coordinator {
         })
     }
 
-    fn finish_for(
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_for(
         &self,
         prepared: &PreparedChat,
         node: NodeId,
         response: InferResponse,
+        force_audit: bool,
+        deltas: Option<&DeltaSender>,
     ) -> Result<ChatOutcome, NodeError> {
         let manifest = prepared
             .manifests
@@ -859,15 +1008,26 @@ impl Coordinator {
             model: &prepared.model,
             request: &prepared.request,
             manifest,
+            infer_context_tokens: prepared.infer_context_tokens,
         };
-        self.finish_request(&context, prepared.request_id.clone(), response)
+        self.finish_request(
+            &context,
+            prepared.request_id.clone(),
+            response,
+            force_audit,
+            deltas,
+        )
+        .await
     }
 
-    fn finish_request(
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_request(
         &self,
         context: &FinishContext<'_>,
         request_id: RequestId,
         response: InferResponse,
+        force_audit: bool,
+        deltas: Option<&DeltaSender>,
     ) -> Result<ChatOutcome, NodeError> {
         let FinishContext {
             client,
@@ -875,6 +1035,7 @@ impl Coordinator {
             model,
             request,
             manifest,
+            infer_context_tokens,
         } = context;
         if response.request_id != request_id {
             return Err(NodeError::ReceiptMismatch("response request id mismatch"));
@@ -914,18 +1075,54 @@ impl Coordinator {
                 "completion tokens exceed max_tokens",
             ));
         }
+        if response.output.len() > MAX_OUTPUT_BYTES {
+            return Err(NodeError::ReceiptMismatch("output exceeds maximum size"));
+        }
 
         let cost = u64::from(response.completion_tokens)
             .checked_mul(u64::from(model.layers))
             .ok_or(NodeError::CostOverflow)?;
+        let (audit_selected, audit_replay, audit_record) = guard_stream_audit(
+            deltas,
+            self.audit_completion(
+                &request_id,
+                std::slice::from_ref(&response.receipt),
+                &[cost],
+                force_audit,
+                |seed| AuditRecord {
+                    schema: AUDIT_RECORD_SCHEMA_V1,
+                    request_id: request_id.clone(),
+                    model: (*model).clone(),
+                    messages: request.messages.clone(),
+                    context_tokens: *infer_context_tokens,
+                    max_tokens: request.max_tokens,
+                    output: response.output.clone(),
+                    prompt_tokens: response.prompt_tokens,
+                    completion_tokens: response.completion_tokens,
+                    cost,
+                    stages: vec![AuditStage {
+                        node: *node,
+                        layer_lo: 0,
+                        layer_hi: model.layers,
+                        cost,
+                        receipt: response.receipt.clone(),
+                    }],
+                    trace: AuditTrace::Whole,
+                    seed,
+                },
+            ),
+        )
+        .await?;
+        if let Some(deltas) = deltas
+            && deltas.is_closed()
+        {
+            return Err(consumer_disconnected());
+        }
         // A verified empty completion is valid and free: nothing to settle.
         if cost > 0 {
             let mut ledger = self.ledger.lock().map_err(|_| NodeError::LedgerPoisoned)?;
             ledger.settle_work(*client, *node, cost)?;
         }
-        let audit_selected = self
-            .audit
-            .is_selected(&audit_seed_for(&request_id), &response.receipt)?;
         let stage = StageOutcome {
             node: *node,
             layer_lo: 0,
@@ -943,6 +1140,8 @@ impl Coordinator {
             receipt: response.receipt,
             audit_selected,
             stages: vec![stage],
+            audit_replay,
+            audit_record,
         })
     }
 }
@@ -956,6 +1155,25 @@ fn consumer_disconnected() -> NodeError {
     NodeError::Transport(NetError::Transport(
         "stream consumer disconnected".to_owned(),
     ))
+}
+
+pub(crate) async fn guard_stream_audit<F, T>(
+    deltas: Option<&DeltaSender>,
+    audit: F,
+) -> Result<T, NodeError>
+where
+    F: Future<Output = Result<T, NodeError>>,
+{
+    match deltas {
+        Some(deltas) => {
+            tokio::select! {
+                biased;
+                () = deltas.closed() => Err(consumer_disconnected()),
+                result = audit => result,
+            }
+        }
+        None => audit.await,
+    }
 }
 
 fn forward_failure_error(failure: ForwardFailure) -> NodeError {
@@ -975,11 +1193,47 @@ fn find_unique_model(
     manifests: &[NodeManifest],
     model_id: &str,
 ) -> Result<Option<ModelProfile>, NodeError> {
+    let canonical_mock = mock_model();
+    let canonical_reference = reference_model();
+    let canonical = if model_id == canonical_mock.id {
+        Some(canonical_mock)
+    } else if model_id == canonical_reference.id {
+        Some(canonical_reference)
+    } else {
+        None
+    };
     let mut selected: Option<ModelProfile> = None;
+    let mut saw_non_canonical = false;
+    let mut conflicting_digest: Option<Digest> = None;
     for manifest in manifests {
         for model in &manifest.models {
             if model.id != model_id {
                 continue;
+            }
+            if let Some(canonical) = &canonical
+                && model != canonical
+            {
+                if model.digest == canonical.digest {
+                    saw_non_canonical = true;
+                    continue;
+                }
+                if let Some(existing) = &selected
+                    && existing.digest != model.digest
+                {
+                    return Err(NodeError::ConflictingModelDigest(model.id.clone()));
+                }
+                if let Some(existing) = conflicting_digest
+                    && existing != model.digest
+                {
+                    return Err(NodeError::ConflictingModelDigest(model.id.clone()));
+                }
+                conflicting_digest = Some(model.digest);
+                continue;
+            }
+            if let Some(existing) = conflicting_digest
+                && existing != model.digest
+            {
+                return Err(NodeError::ConflictingModelDigest(model.id.clone()));
             }
             match &selected {
                 Some(existing) if existing.digest != model.digest => {
@@ -989,6 +1243,16 @@ fn find_unique_model(
                 None => selected = Some(model.clone()),
             }
         }
+    }
+    if selected.is_none() && saw_non_canonical {
+        return Err(NodeError::InvalidRequest(format!(
+            "model profile for reserved model id {model_id} does not match the canonical profile"
+        )));
+    }
+    if selected.is_none() && conflicting_digest.is_some() {
+        return Err(NodeError::InvalidRequest(format!(
+            "model profile for reserved model id {model_id} does not match the canonical profile"
+        )));
     }
     Ok(selected)
 }

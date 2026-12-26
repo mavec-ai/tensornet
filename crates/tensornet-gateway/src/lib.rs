@@ -158,6 +158,11 @@ impl From<NodeError> for ApiError {
                 "verification_failed",
                 error.to_string(),
             ),
+            NodeError::Audit(error) => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "verification_failed",
+                error.to_string(),
+            ),
             NodeError::ReceiptMismatch(reason) => Self::new(
                 StatusCode::BAD_GATEWAY,
                 "verification_failed",

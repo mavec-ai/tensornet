@@ -15,11 +15,11 @@ use tensornet_net::shard::{
 };
 use tensornet_net::{DeltaSender, MAX_OUTPUT_BYTES, NetError, NodeTransport};
 use tensornet_sched::{RingPlan, plan_ring};
-use tensornet_trust::audit_seed_for;
 
 use crate::{
-    ChatOutcome, Coordinator, NodeError, PreparedChat, PreparedPlacement, StageOutcome,
-    consumer_disconnected,
+    AUDIT_RECORD_SCHEMA_V1, AuditRecord, AuditStage, AuditTrace, ChatOutcome, Coordinator,
+    NodeError, PreparedChat, PreparedPlacement, RingTrace, RingTraceOp, StageOutcome,
+    consumer_disconnected, guard_stream_audit,
 };
 
 /// Upper bound for one ring shard RPC from the coordinator.
@@ -259,6 +259,7 @@ impl Coordinator {
         &self,
         prepared: &PreparedChat,
         deltas: Option<DeltaSender>,
+        force_audit: bool,
     ) -> Result<ChatOutcome, NodeError> {
         let PreparedPlacement::Ring {
             candidates,
@@ -305,6 +306,7 @@ impl Coordinator {
                     *context_tokens,
                     prompt_tokens,
                     deltas.as_ref(),
+                    force_audit,
                 )
                 .await
             {
@@ -337,6 +339,7 @@ impl Coordinator {
         ring_context: u32,
         prompt_tokens: u32,
         deltas: Option<&DeltaSender>,
+        force_audit: bool,
     ) -> Result<ChatOutcome, RingAttemptError> {
         let mut guard =
             RingCleanupGuard::new(Arc::clone(&self.transport), prepared.request_id.clone());
@@ -348,6 +351,7 @@ impl Coordinator {
                 prompt_tokens,
                 deltas,
                 &mut guard,
+                force_audit,
             )
             .await;
         match result {
@@ -390,10 +394,12 @@ impl Coordinator {
         prompt_tokens: u32,
         deltas: Option<&DeltaSender>,
         guard: &mut RingCleanupGuard,
+        force_audit: bool,
     ) -> Result<ChatOutcome, RingFailure> {
         let request_id = prepared.request_id.clone();
         let messages = &prepared.request.messages;
         let model = &prepared.model;
+        let mut trace_ops: Vec<RingTraceOp> = Vec::new();
         for (index, stage) in plan.stages.iter().enumerate() {
             let request = ShardRequest::Open(ShardOpen {
                 request_id: request_id.clone(),
@@ -531,6 +537,7 @@ impl Coordinator {
                     emitted_any,
                 )
                 .await?;
+            trace_ops.push(RingTraceOp::Tokens(input_ids));
             let logits = next_output.logits.take().ok_or_else(|| {
                 stage_failure(last_node, "unexpected shard response", emitted_any)
             })?;
@@ -593,6 +600,7 @@ impl Coordinator {
                         }
                     }
                 }
+                trace_ops.push(RingTraceOp::Rollback { tokens: rollback });
             }
             emitted.extend(new_tokens);
             pending = next_pending;
@@ -633,6 +641,10 @@ impl Coordinator {
                 Err(err) => return Err(map_call_failure(stage.node, err, emitted_any)),
             }
         }
+        let trace = RingTrace {
+            ops: trace_ops,
+            tokens: emitted.clone(),
+        };
         self.finish_ring(
             prepared,
             plan,
@@ -640,7 +652,11 @@ impl Coordinator {
             &output_text,
             emitted.len() as u32,
             prompt_tokens,
+            trace,
+            force_audit,
+            deltas,
         )
+        .await
         .map_err(RingFailure::Fatal)
     }
 
@@ -749,7 +765,7 @@ impl Coordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_ring(
+    async fn finish_ring(
         &self,
         prepared: &PreparedChat,
         plan: &RingPlan,
@@ -757,6 +773,9 @@ impl Coordinator {
         output_text: &str,
         completion_tokens: u32,
         prompt_tokens: u32,
+        trace: RingTrace,
+        force_audit: bool,
+        deltas: Option<&DeltaSender>,
     ) -> Result<ChatOutcome, NodeError> {
         let request_id = &prepared.request_id;
         let model = &prepared.model;
@@ -829,16 +848,46 @@ impl Coordinator {
                 receipt: receipt.clone(),
             });
         }
+        let costs: Vec<u64> = stages.iter().map(|stage| stage.cost).collect();
+        let (audit_selected, audit_replay, audit_record) = guard_stream_audit(
+            deltas,
+            self.audit_completion(request_id, receipts, &costs, force_audit, |seed| {
+                AuditRecord {
+                    schema: AUDIT_RECORD_SCHEMA_V1,
+                    request_id: request_id.clone(),
+                    model: model.clone(),
+                    messages: prepared.request.messages.clone(),
+                    context_tokens: prepared.infer_context_tokens,
+                    max_tokens: prepared.request.max_tokens,
+                    output: output_text.to_owned(),
+                    prompt_tokens,
+                    completion_tokens,
+                    cost: total_cost,
+                    stages: stages
+                        .iter()
+                        .map(|stage| AuditStage {
+                            node: stage.node,
+                            layer_lo: stage.layer_lo,
+                            layer_hi: stage.layer_hi,
+                            cost: stage.cost,
+                            receipt: stage.receipt.clone(),
+                        })
+                        .collect(),
+                    trace: AuditTrace::Ring(trace),
+                    seed,
+                }
+            }),
+        )
+        .await?;
+        if let Some(deltas) = deltas
+            && deltas.is_closed()
+        {
+            return Err(consumer_disconnected());
+        }
         {
             let mut ledger = self.ledger.lock().map_err(|_| NodeError::LedgerPoisoned)?;
             ledger.settle_work_batch(prepared.client, &payments)?;
         }
-        let seed = audit_seed_for(request_id);
-        let audit_selected = if receipts.len() > 1 {
-            self.audit.is_selected_chain(&seed, receipts)?
-        } else {
-            self.audit.is_selected(&seed, &receipts[0])?
-        };
         let last = stages
             .last()
             .ok_or(NodeError::ReceiptMismatch("ring plan is empty"))?;
@@ -852,6 +901,8 @@ impl Coordinator {
             receipt: last.receipt.clone(),
             audit_selected,
             stages,
+            audit_replay,
+            audit_record,
         })
     }
 }
