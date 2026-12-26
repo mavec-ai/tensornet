@@ -1,4 +1,63 @@
-# Architecture (M5-A)
+# Architecture (M6-A)
+
+## Scope of M6-A
+
+M6-A closes the M5-A compute-verification foundation without changing wire v2, shard wire v1,
+directory/mesh frames, manifest/receipt schema 1, whole-model engines, ALPNs, CLI flags or HTTP
+routes. It adds:
+
+- **Audit seed source + signed local demo beacon (`tensornet-trust`)**: `AuditSeed { value,
+  beacon? }`, `AuditSeedSource`, `DemoAuditSeedSource`, `LocalBeacon` (`tensornet.beacon.v1`
+  domain + postcard `BeaconEntry {schema, round, seed, issued_unix_ms}`, Ed25519 self-signature;
+  rounds start 0 and advance only on successful publish; lock poison/round overflow/OS RNG/clock
+  errors map to `InvalidBeacon`), `AuditSeed::validate` binding proof seed == value, and
+  `AuditSelector::selects` (empty → `EmptyChain`; one receipt → single domain; >1 → chain
+  domain). `LocalBeacon` is single-operator signed OS randomness, not a public beacon; no
+  freshness/round trust anchor.
+- **Audit records + deterministic replay (`tensornet-audit`, new workspace crate)**:
+  `AuditRecord` schema 1 with universal envelope validation (schema/id/messages/context/max
+  tokens/output cap/completion≤max; contiguous non-empty stages ≤64 covering model layers; stage
+  cost = `completion_tokens * layers` and total cost; seed validation mapped to `InvalidRecord`;
+  whole trace one stage; ring trace token count == completion tokens, ops ≤8192 and ≤2*max_tokens,
+  batches 1..=17 ids, rollback 1..=16, forwarded rows ≤69,632 and ≤max_tokens*17, all overflow-safe)
+  plus canonical `audit_id` digest (`tensornet.audit-record.v1`). `DeterministicReplay`:
+  universal validate → `verify_chain` → stage signer/range/chunk → reserved-id family check
+  (`mock-tiny` / `shard-ref-tiny` full canonical profile equality; altered reserved profile is an
+  attributed `Mismatch`; only unknown ids are `Unsupported`) → replay-profile bounds before any
+  engine call (mock max_tokens≤256; reference tokenize + max_tokens≤4096 and prompt+max≤4096;
+  ring op token vocab) → whole mock/reference replay or ring forward/rollback replay (exact
+  worker transcript rules, row/col/role/prompt_tokens checks, bounded simulation tokens,
+  pending/rollback expectation state machine, single ascending stage input-then-output digest
+  loop, acceptance/greedy/output comparisons). Errors carry exact static reasons; `culprit()`
+  returns stage/node only for `Mismatch`.
+- **Coordinator gate, trace capture and slashing (`tensornet-node`)**: `Coordinator` holds
+  `AuditSeedSource` + `ReplayVerifier` (default demo + `DeterministicReplay`; builders
+  `with_audit_seed_source`/`with_replay_verifier`). `audit_completion` skips seed/record/verifier
+  at `audit_bps=0` unless forced, otherwise gets+validates seed (`NodeError::Trust`), selects,
+  skips unselected, builds+validates record, calls verifier: `Verified` / non-forced
+  `Unsupported → Unavailable` (still settles) / other errors reject; only `Mismatch` culprit
+  slashes `min(cost, locked stake)` under one ledger lock; no audit error settles. Whole and ring
+  records store effective `infer_context_tokens`; whole rejects output >2 MiB before audit; ring
+  records exact `RingTraceOp::{Tokens,Rollback}` ops and emitted tokens; `guard_stream_audit`
+  races audit against `deltas.closed()` and rechecks before settlement for whole and ring.
+  `ChatOutcome` adds `audit_replay` + `audit_record`; `NodeError::Audit(AuditError)`.
+  `prepare_chat` validates context hints 1..=MAX for all models. Reserved ids are pinned to
+  exact canonical profiles: `models()` omits non-canonical reserved entries (preserving
+  `ConflictingModelDigest` on conflicting digests); model resolution/`prepare_chat` ignores
+  same-digest altered entries and rejects only-altered reserved profiles with `InvalidRequest`
+  (differing digests keep `ConflictingModelDigest`); candidate filtering requires exact canonical
+  profiles. `canary_probe(model)` runs a fixed 11-token/8-completion/64-context prompt
+  forcing replay regardless of audit rate and returns `CanaryReport { model, audit_id, outcome }`.
+- **Gateway/CLI**: `x_tensornet.audit_replay` always alongside `audit_selected` (no audit
+  record/id exposed); `NodeError::Audit` → 502 `verification_failed`; CLI demo JSON adds
+  `audit_replay` + `audit_id`, pure `audit_status_label` drives the receipt line, dedicated
+  Audit error help. `verified: true` remains receipt-chain/binding verification.
+- **Honest residuals**: no llama.cpp/quantized replay (selected llama settles `unavailable`);
+  no public beacon/VRF/freshness anchor; no audit wire RPC/persistence/auditor pool/bonds/
+  two-auditor rule; slashing is coordinator-local attributed `Mismatch` only (audit trace is
+  coordinator-recorded, not worker-attested); untrusted record decoding needs caller size caps and
+  replay work can match a generation; zero-token selected mock completions reject without slash;
+  no speedup/WAN/LLM-quality/privacy claims.
 
 ## Scope of M5-A
 
@@ -106,9 +165,10 @@ without changing wire v2, directory/mesh frames, manifest/receipt schema 1, whol
 - **Local evidence/residuals**: localhost QUIC/LocalNetwork tests only; no speedup/WAN/LLM-quality
   claims. M5-B defers native llama.cpp layer-shard adapter (stock 1.1.0 lacks API; workspace
   forbids unsafe), mesh sharding, generic non-reference tokenizer contract, cross-token overlap/
-  direct-return routing, KV checkpoint migration, replay/audit tolerance; TTL prune is
-  call-driven (bounded slots/KV until next shard call); final-stage worker signs
-  coordinator-supplied output_text without detokenizer recomputation.
+  direct-return routing, KV checkpoint migration, llama.cpp/quantized calibrated replay
+  tolerance; TTL prune is call-driven (bounded slots/KV until next shard call); final-stage
+  worker signs coordinator-supplied output_text (M6-A replay verifies reference/mock final
+  output/tokens, while llama/quantized tolerance and worker-attested traces remain future work).
 
 ## Scope of M4-E-2
 
@@ -564,16 +624,17 @@ metrics at the iroh protocol boundary (see the M4-E-1 section below).
 tensornet-core          types, activation tensors/F16, shard I/O, postcard codec, receipt body, shared limits (no I/O)
 tensornet-crypto        Ed25519 identities, BLAKE3 digests, SignedReceipt
 tensornet-identity      TNID key files, atomic 0600 creation, NodeKey/TransportSecret (M4-A/B)
-tensornet-trust         verify_chain, AuditSelector (single + chain), audit_seed_for
+tensornet-trust         verify_chain, AuditSelector (single + chain), seed/beacon types, LocalBeacon
 tensornet-ledger        credits + stake + append-only journal, atomic batch settlement (in-memory)
 tensornet-sched         fit-first whole-model ranking + ring placement
 tensornet-engine        Engine trait + MockEngine + ShardEngine/DraftProposer + deterministic ReferenceShardEngine
+tensornet-audit         AuditRecord universal validation/audit_id, DeterministicReplay (mock whole + reference whole/ring)
 tensornet-llama         GGUF scanner, ModelManifest, Unix HTTP client (incl. incremental streaming), SSE engine, LlamaServerEngine
 tensornet-net           transport/service traits, directory/mesh/revocations, manifests, wire v2, shard RPC/frame codec, LocalNetwork
 tensornet-iroh          iroh/QUIC transport: IrohNode/IrohClient, legacy+mux ALPNs incl. public-only shard, pool, directory/mesh, tickets/revocation/mesh tokens
-tensornet-node          Worker shard sessions + receipts, ring coordinator (speculation/streaming/hot-spare), LocalSwarm builders
+tensornet-node          Worker shard sessions + receipts, ring coordinator (speculation/streaming/hot-spare/trace), audit gate + scoped slash + canary, LocalSwarm builders
 tensornet-gateway       axum router: /health, /v1/models, /v1/chat/completions (JSON + incremental SSE)
-tensornet-cli           `tensornet` binary: demo, serve (--p2p/--revocation/--mesh-invite/--mesh-revocation), bench-net, id, revoke, mesh init|invite|revoke, bench, --identity-key
+tensornet-cli           `tensornet` binary: demo (audit_replay/audit_id), serve, bench-net, id, revoke, mesh init|invite|revoke, bench, --identity-key
 ```
 
 Rules:
@@ -583,7 +644,7 @@ Rules:
   `tensornet-identity` depends only on `tensornet-crypto` (plus small syscall/file helpers);
   `tensornet-net` owns transport-agnostic signed manifests, traits, and the inference wire
   contract; `tensornet-iroh` depends on `tensornet-net` + iroh and implements the traits;
-  `tensornet-node` depends on traits, not on iroh; `tensornet-cli` wires iroh into `serve`.
+  `tensornet-audit` depends on core/crypto/trust/engine only; `tensornet-node` depends on traits + audit, not on iroh; `tensornet-cli` wires iroh into `serve`.
 - `unsafe_code = "forbid"` workspace-wide; every crate also has `#![forbid(unsafe_code)]`.
   `tensornet-llama` currently requires Unix (Unix domain sockets); other platforms fail at
   compile time with an explicit message.
@@ -1150,8 +1211,11 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
 - The manifest digest pins the file at scan time. A local writer could still change the file
   between scan and llama-server's read (TOCTOU); M6's verified model/artifact fetch must verify digests on
   fetch, and M6 adds sandboxing/provenance.
-- `llama-server`'s `usage` token counts are trusted by the worker when signing receipts, as
-  with the mock engine; replay/audits remain M5-B/M6.
+- `llama-server`'s `usage` token counts are trusted by the worker when signing receipts and are
+  not replay-verified: selected llama.cpp completions report `audit_replay: unavailable` and
+  settle without a compute-replay claim. Mock whole and reference whole/ring completions are
+  replay-verified by M6-A's deterministic verifier (selected llama/quantized tolerance remains
+  future work).
 
 ## Threading and state
 
@@ -1215,7 +1279,7 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
 
 ## Extension points (why this is reusable)
 
-| Trait / type | Current state (M5-A) | Next implementation |
+| Trait / type | Current state (M6-A) | Next implementation |
 |---|---|---|
 | `Engine`/`ShardEngine` (`tensornet-engine`) | `MockEngine`, `LlamaServerEngine` + `generate_stream`; generic `ShardEngine`/`DraftProposer` + deterministic `ReferenceShardEngine` (whole + shard) | native llama.cpp shard adapter; mesh sharding; generic non-reference tokenizer contract (M5-B) |
 | `Directory`, `DirectoryView`, `DirectoryCache` (`tensornet-net`) | `LocalNetwork` (loopback + revocations) and `IrohClient`/`IrohNode` (QUIC v2 gossip + v1 fallback, bounded freshness/revocation cache) | multi-mesh routing; persisted freshness/revocation state (M6) |
@@ -1225,8 +1289,9 @@ retries after a delta was forwarded (details in "M4-C streaming" above).
 | `Identity` store | `tensornet-identity` TNID key files + `TransportSecret`; CLI `--identity-key`/`revoke`/`id`/`mesh`; iroh key binding; public self-revocation and mesh authority invite/revocation tokens | OS keystore / device-bound identity, authority rotation/threshold (M6) |
 | Node manifest + revocation | `SignedNodeManifest`, `SignedRevocation` and `SignedMeshInvite`/`SignedMeshRevocation`/`MeshDelegation`/`MeshMember` verified at register/startup, refresh, server send, sync merge, client cache, admission, and coordinator view filtering | persisted anti-rollback/mesh floors (M6) |
 | Wire contract | framed v2 inference (non-stream + `StreamChunk`) + directory v1/v2 snapshots + version-1 mesh auth/directory frames + M5-A shard RPC frames (5 MiB cap) over QUIC on legacy and mux ALPNs (shard public-only); 64/64 caps, 8 KiB auth / 256 KiB directory caps, packing, timeouts, global/per-IP/per-peer in-flight caps (mesh keyed by invitee), per-IP/per-key token buckets, connection caps, mesh pre-auth gate (legacy close codes vs mux stream-scoped structured errors), stream cap/idle/churn limit/code 5, typed writer/terminal resets, `InferenceAccounting`, 26-field `ServerMetricsSnapshot`, pool/fallback/verification (`bench-net`) | partial billing (M6); broader WAN/scale evidence; multi-mesh routing |
-| `Ledger` | in-memory map + journal + atomic single/batch work settlement | persistent ledger, global starter pool (M6) |
-| `AuditSelector` | single receipt + multi-receipt chain selection (seed remains deterministic demo seed from request id) | public randomness beacon revealed after commitment (M6) |
+| `Ledger` | in-memory map + journal + atomic single/batch work settlement; audit gate runs before settlement with attributed `Mismatch` scoped stake slash under one ledger lock | persistent ledger, global starter pool (M6) |
+| `AuditSelector` + `AuditSeedSource` | single/chain selection via `selects`; pluggable seed sources (`DemoAuditSeedSource` default derived from request id, signed single-operator `LocalBeacon`, `with_audit_seed_source`) | public randomness beacon/VRF revealed after commitment with freshness/anchor (M6) |
+| `ReplayVerifier` (`tensornet-audit`) | `DeterministicReplay` exact mock whole + reference whole/ring replay with attributed `Mismatch`; coordinator pre-settlement gate + canary (`with_replay_verifier` pluggable) | llama.cpp/quantized calibrated tolerance replay, auditor pool/bonds/two-auditor/third-party slashing, persisted/attested audit records (M6) |
 | `Placement` (`tensornet-sched`) | whole-model fit-first + contiguous layer ring planner (`plan_ring`/`choose_placement_excluding`, exclusions, checked memory formula) | non-reference ring tokenizer/runtime + native llama.cpp shard adapter (M5-B) |
 | `Tiers` | `Public` only at the gateway | Verified / Confidential / Private (M6) |
 | `ModelManifest` (`tensornet-llama`) | local GGUF scan + BLAKE3 pin; model digests advertised in signed node manifests | artifact fetch/provenance/allowlists (M6) |
@@ -1442,11 +1507,12 @@ or `RemoteErrorCode`:
   added mux ALPNs, pooled persistent connections and stream-scoped cancellation while keeping
   the legacy single-RPC handlers), for directory, non-streaming, and streaming RPCs. Legacy
   streaming cancellation closes the connection.
-- **Tentative streaming with verification at completion**: content chunks before the finish
-  chunk are unverified; the final receipt still binds the complete output and token count, and
-  settlement/audit selection happen only after the terminal response. There is no per-token
-  proof, activation replay, or cross-node mixing (fallback only while zero deltas were
-  emitted).
+- **Tentative streaming with verification/audit at completion**: content chunks before the
+  finish chunk are unverified; the final receipt still binds the complete output and token count,
+  and the M6-A audit replay gate runs before settlement (mock/reference verified; selected
+  llama/unsupported `unavailable` settles without compute claim; mismatch rejects). There is no
+  per-token proof, llama.cpp/quantized replay tolerance, or cross-node mixing (fallback only
+  while zero deltas were emitted).
 - **Streaming requires a streaming-capable peer**: `tensornet.infer.stream.v1` is negotiated
   by ALPN; an M4-B peer's rejection is an ordinary failed attempt, never a silent downgrade to
   post-hoc non-streaming output. Non-streaming requests keep using `tensornet.infer.v2`.

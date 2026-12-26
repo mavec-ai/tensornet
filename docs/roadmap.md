@@ -627,14 +627,45 @@ across meshes; no partial multi-mesh support is implied by M4-E-2.
   points, but tokenizer/vocab/detokenizer bindings for other engines are deferred.
 - **Optimizations/research**: cross-token async pipeline overlap, coordinator-in-region/direct-
   return routing, KV checkpoint migration (hot spare only re-prefills prompt), speedup/latency
-  claims, replay/audit compute verification with calibrated tolerances (transcripts bind
-  activation exchanges; final-stage worker signs coordinator-supplied `output_text`), public
-  randomness beacon for audits/ring assignment.
+  claims. M6-A delivers deterministic mock/reference audit replay and canary probes; calibrated
+  tolerances for quantized/llama.cpp recomputation and a public randomness beacon for audits/ring
+  assignment remain M6 research.
 
 ## M6 — privacy tiers, economics, hardening
 
-- Public randomness beacon for audits/ring assignment; auditor pool, bonds, two-auditor rule,
-  replay service, canary probes, calibrated tolerance research for quantized pipelines.
+### M6-A delivered (2026-12-26): audit replay, compute verification and audit seed foundation
+
+- **Delivered**: `tensornet-trust` audit seed sources (`AuditSeed`, `AuditSeedSource`,
+  `DemoAuditSeedSource`, signed single-operator `LocalBeacon`, `InvalidBeacon`,
+  `AuditSelector::selects`); new crate `tensornet-audit` (bounded schema-1 `AuditRecord` universal
+  validation + canonical `audit_id`; `DeterministicReplay` for exact mock whole and reference
+  whole/ring including speculation/rollback trace, transcript digests and stage attribution;
+  canonical reserved-profile checks; `AuditError`/`ReplayVerifier`); `tensornet-node`
+  pre-settlement audit gate (`ChatOutcome.audit_replay`/`audit_record`, `NodeError::Audit`,
+  non-forced bps=0 skip, validated seed before selection, `Verified`/`Unavailable`/`NotSelected`, attributed
+  `Mismatch` slash only under one ledger lock, no settlement on audit errors, streaming disconnect
+  guard raced/rechecked before settle, ring trace capture, canonical reserved-profile filtering
+  across `models()`/resolution/candidates, all-model context validation, whole output size guard,
+  effective context in records, `Coordinator::canary_probe` forced replay, pluggable seed/verifier
+  builders); gateway `x_tensornet.audit_replay` + 502 audit error mapping (no audit record/id
+  exposure); CLI demo JSON `audit_replay`/`audit_id`, audit status labels/help.
+- **Evidence**: workspace 575 passed + 7 ignored; env-gated 5/5 llama + 2/2 iroh `real_llama`;
+  public two-process P2P smoke (real llama A + mock B over QUIC) returned
+  `"The capital of France is Paris."` (8 completion tokens, prompt 35, cost 240, verified,
+  `audit_replay not_selected`, exits 0, no leftover llama-server); CLI demo mock 60 runs = 54
+  `not_selected` + 6 `verified` (64-hex `audit_id`), selected real llama demo = Paris, 8 tokens,
+  cost 240, `audit_replay unavailable`, `audit_id` present; local loopback only, no speedup/WAN/
+  LLM-quality claims.
+- **Honest residuals**: llama.cpp/quantized replay tolerance (selected llama settles
+  `unavailable`), public randomness beacon/VRF + freshness/anchor, audit wire RPC/persistence,
+  auditor pool/bonds/two-auditor rule, external/third-party slashing and worker-attested traces,
+  untrusted record decode caps/replay work budgeting, zero-token selected mock rejection (free,
+  no slash), coordinator-local slashing attribution only; prior M5-B/M6 residuals remain.
+
+- Public randomness beacon/VRF with commitment/reveal for audits/ring assignment; auditor pool,
+  bonds, two-auditor rule, persisted audit service/traces, third-party slashing; calibrated
+  tolerance research for quantized pipelines (M6-A already delivers deterministic mock/reference
+  replay, pre-settlement gate, local signed demo beacon and canary API).
 - OS-level engine sandbox (Landlock/seccomp/sandbox-exec), cgroup/rlimit memory+CPU limits,
   dedicated service user where available.
 - Tiers: Verified (redundancy), Confidential (TEE), Confidential+ (masked offload),
@@ -680,3 +711,23 @@ across meshes; no partial multi-mesh support is implied by M4-E-2.
 - CI: docs commit `9d92b00` (covering feature commits `d14dedc`..`fd7377d`) pushed to
   `origin/main`; GitHub Actions run `51894449425` (`main CI`: fmt, clippy, test, docs) completed
   **success** in 2m12s; the follow-up `docs: record M5-A CI verification` commit records this run.
+
+## M6-A delivered record (2026-12-26)
+
+- Feature commits: `c806a95` (trust seed/beacon/selects), `29b4ee0` (`tensornet-audit` records +
+  deterministic replay), `5bd969d` (node pre-settlement audit gate, ring trace, scoped slashing,
+  reserved profiles, streaming guard), `71dd455` (canary probe API), `bd4a9e2` (gateway
+  `audit_replay` metadata/tests + CLI status/help), plus docs/verification commits.
+- Reviews: builder-check 2 rounds -> No High/Medium (15 Lows folded); fresh subagent review
+  before every commit. Fixes: trust selects discriminating domain seed + exact beacon error/poison
+  lock tests; audit absolute trace caps/zero-width range/reference profile variants/ring
+  receipt/signature/stray-rollback tests; node streaming disconnect guard raced/rechecked with
+  BlockingVerifier tests (whole+ring), reserved-profile filtering across all manifests +
+  mixed-manifest test, true multi-thread barrier concurrent slash, ReplayMismatch no-slash/no-
+  settle, capture rollback divergence, effective clamped context tests, deterministic custom-seed
+  fixture + nonzero-rate unselected settlement; canary exact specs; gateway all-6 error variants +
+  no audit_id/record exposure. Re-reviewed to No findings after each fix round.
+- Gates: fmt, clippy `-D warnings`, workspace tests (**575 passed + 7 ignored**), rustdoc
+  `-D warnings` clean; env real tests 5/5 llama + 2/2 iroh `real_llama`; public two-process P2P
+  smoke + CLI demo evidence as above; no leftover llama-server.
+- CI: pending Task 7 (docs commit/run `<pending>`); after pushing `origin/main`, the CI record commit fills the run id/duration/status.

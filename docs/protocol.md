@@ -1,4 +1,4 @@
-# Protocol (M5-A)
+# Protocol (M6-A)
 
 ## Canonical encoding
 
@@ -652,13 +652,19 @@ failed send) closes the connection and returns `stream consumer disconnected`. A
 rejection from an M4-B peer is an ordinary failed attempt (no silent fallback to
 non-streaming `infer`).
 
-Streaming verification and settlement: chunks are forwarded tentatively; the worker signs
+Streaming verification, audit and settlement: chunks are forwarded tentatively; the worker signs
 the same receipt as non-streaming inference over the complete assembled output and final
-token count; the coordinator verifies the final receipt and settles/selects audits only after
-the terminal response arrives. Because verification happens at completion, a worker can
-stream arbitrary wrong text before the finish chunk; if it differs from the signed output
-the request is rejected (after tentative text was shown), and if it is signed consistently it
-passes receipt verification because compute verification/replay is not implemented yet. The coordinator (and `LocalNetwork` for loopback callers)
+token count. After the terminal response arrives the coordinator verifies the final receipt
+and then runs the M6-A audit gate before settlement: selected mock/reference completions are
+replay-verified before credits move; selected unsupported engines (e.g. llama.cpp) report
+`audit_replay: unavailable` and settle without a compute-replay claim; attributed `Mismatch`
+rejects without settlement (and slashes the scoped culprit stake), and non-`Mismatch`
+audit/trust errors reject without settlement. Streaming audit is raced against consumer
+disconnect and rechecked before settlement. Because verification/audit happen at completion,
+a worker can stream arbitrary wrong text before the finish chunk; if it differs from the
+signed output the request is rejected after tentative text was shown, and if it is signed
+consistently it passes receipt binding but fails replay for mock/reference (`unavailable` for
+llama). The coordinator (and `LocalNetwork` for loopback callers)
 accumulates forwarded deltas up to `MAX_OUTPUT_BYTES` and requires them to equal the final
 `response.output`, rejecting a mismatch (`streamed chunks do not match final output`) without
 settlement. It may fall back to another candidate only while **zero** deltas have been
@@ -914,12 +920,41 @@ signature and validity window verified at current time):
 6. `body.input_digest == messages_digest(&request.messages)`;
 7. `body.output_digest == BLAKE3(response.output bytes)`;
 8. `body.accepted_tokens == response.completion_tokens <= request.max_tokens`;
-9. cost = `completion_tokens * model.layers`; when cost > 0,
-   `Ledger::settle_work(client, node, cost)` runs atomically (pre-computed overflow checks; on
-   any error nothing mutates). A verified zero-token completion is valid and free;
-10. audit selection runs on the signed receipt.
+8a. `response.output.len() <= 2 MiB` else `ReceiptMismatch("output exceeds maximum size")`
+   before audit (ring already enforces this);
+9. cost = `completion_tokens * model.layers`;
+10. audit gate runs before settlement (M6-A):
+   - if `!force && audit.rate_bps() == 0`: return `NotSelected`, no seed source/record/verifier;
+   - otherwise `seed = seed_source.seed_for(request_id)` and `seed.validate()` (failures →
+     `NodeError::Trust`), then `AuditSelector::selects(seed.value, receipts)` (empty → Trust);
+   - unselected and not forced: no record/verifier, settle as before;
+   - selected/forced: build `AuditRecord` (effective context hint, stages/costs, output/tokens,
+     seed, whole or ring trace), validate universally, call `ReplayVerifier::verify`:
+     `Ok` → `Verified`; `Unsupported` and not forced → `Unavailable` (settles); any other error or
+     forced unsupported/mismatch → reject with no settlement; only `Mismatch` culprit slashes
+     `min(stage cost, locked stake)` under one ledger lock (zero stake/bound skipped) before
+     returning `NodeError::Audit`; non-`Mismatch` errors never slash;
+   - streaming audit is raced against `deltas.closed()` and rechecked immediately before
+     settlement (`Transport("stream consumer disconnected")`, no settlement);
+11. after audit passes, when cost > 0, `Ledger::settle_work(client, node, cost)` (whole) or
+   `Ledger::settle_work_batch(client, payments)` (ring per-stage costs) runs atomically
+   (pre-computed overflow checks; on any error nothing mutates). A verified zero-token
+   completion is valid and free; selected zero-token mock receipts are a replay `Mismatch` and
+   reject without cost/slash.
 
-Any mismatch returns `NodeError::ReceiptMismatch` and no credits move.
+Receipt mismatches return `NodeError::ReceiptMismatch`, verification/seed failures return
+`NodeError::Trust`, and replay/record failures return `NodeError::Audit`; no credits move on any
+error. `ChatOutcome` carries `audit_selected`, `audit_replay` (`not_selected`/`verified`/
+`unavailable`), `audit_record` (`Some` when replay was attempted, including `Unavailable`).
+Whole/ring settlement never occurs before the audit gate.
+
+Before model selection, `prepare_chat` validates `context_tokens in 1..=16,777,216` for all
+models. Reserved ids `mock-tiny` (`mock_model()`) and `shard-ref-tiny` (`reference_model()`) are
+pinned to their exact canonical profile: `models()` omits non-canonical reserved entries
+(preserving `ConflictingModelDigest` when differing digests conflict); model resolution/
+`prepare_chat` ignores same-digest altered entries and returns `InvalidRequest` when only an
+altered reserved profile is advertised (differing digests still yield
+`ConflictingModelDigest`); candidate filtering requires the exact canonical profile.
 
 ## Cost model
 
@@ -944,9 +979,21 @@ selected  = value < threshold
 `rate_bps = 0` is never selected; `10_000` is always selected.
 
 **M4-A demo seed:** `audit_seed_for(request_id) = BLAKE3(domain || request_id)`. This lets the
-local demo exercise the exact selection code without a beacon. **Production requirement:** the
-seed must be a public randomness value whose round is committed before delivery and published
-after the receipt-logging deadline, so the worker cannot predict or grind selection.
+local demo exercise the exact selection code without a beacon. **M6-A seed abstraction
+(`tensornet-trust`):** `AuditSeed { value: [u8;32], beacon: Option<SignedBeaconEntry> }`;
+`AuditSeedSource::seed_for(&RequestId) -> Result<AuditSeed, TrustError>`; `DemoAuditSeedSource`
+returns the demo seed with no proof; `LocalBeacon` signs fresh OS-random `BeaconEntry { schema: 1,
+round (from 0, increments only on successful publish), seed, issued_unix_ms }` under domain
+`tensornet.beacon.v1` (domain raw + canonical postcard; Ed25519 signer identity) and fails closed
+on round overflow, poisoned lock, RNG failure or clock before epoch; `AuditSeed::validate`
+verifies a present beacon and requires `beacon.entry.seed == value`. `AuditSelector::selects`
+dispatches empty → `EmptyChain`, one receipt → `is_selected` (`tensornet.audit.v1`), >1 →
+`is_selected_chain` (`tensornet.audit-chain.v1`); selector math/domains unchanged.
+**Local beacon honesty:** it is single-operator, self-attested randomness with no freshness,
+round-monotonicity or trusted-signer anchor; it is not a public beacon. **Production
+requirement:** the seed must be a public randomness value whose round is committed before
+delivery and published after the receipt-logging deadline, so the worker cannot predict or grind
+selection (VRF/public beacon remains future work in M6).
 
 ## Engine sampling contract
 
@@ -998,7 +1045,7 @@ Error body: `{"error": {"message": "...", "type": "..."}}`.
 | 500 | `ledger_error` / `internal_error` | internal failure |
 
 Non-streaming response includes `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`)
-and `x_tensornet` (`node`, `cost`, `verified`, `audit_selected`).
+and `x_tensornet` (`node`, `cost`, `verified`, `audit_selected`, `audit_replay`).
 
 Streaming (`"stream": true`, M4-C): validation, placement, and credit pre-authorization run
 before the response format is chosen, so preflight failures return their normal HTTP status
@@ -1007,10 +1054,10 @@ and JSON error body (not SSE). Once streaming starts, events are:
 1. an assistant role chunk (`delta: {"role":"assistant","content":""}`);
 2. one chunk per non-empty delta as the worker engine produces it
    (`delta: {"content":"..."}`, `finish_reason: null`);
-3. only after the final signed receipt verifies, credits settle, and audit selection runs: one
+3. only after the final signed receipt verifies and the audit gate/replay passes (or a selected unsupported engine is recorded `unavailable`), credits settle: one
    finish chunk with `choices[0].delta == {}`, `choices[0].finish_reason == "stop"`, and
    top-level `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`) plus `x_tensornet`
-   (`node`, `cost`, `verified: true`, `audit_selected`);
+   (`node`, `cost`, `verified: true`, `audit_selected`, `audit_replay`);
 4. `data: [DONE]`.
 
 Content chunks emitted before the finish chunk are **tentative/unverified**. If a failure
@@ -1136,8 +1183,10 @@ mapped to 400 `invalid_request_error`. Multi-choice `n>1` streaming remains defe
 - Audit: >1 receipts use `AuditSelector::is_selected_chain` (raw domain
   `b"tensornet.audit-chain.v1"`, seed, postcard receipt slice, first 8 bytes BE, threshold
   `rate_bps * 2^64 / 10000`); single stage keeps `is_selected` (`tensornet.audit.v1`). Empty
-  chain is `EmptyChain` before rate shortcuts. Seed remains `audit_seed_for(request_id)` demo
-  seed, not a public beacon.
+  chain is `EmptyChain` before rate shortcuts. M5-A baseline used
+  `audit_seed_for(request_id)` as the demo seed; M6-A replaces direct seed use with the
+  configured `AuditSeedSource` (default `DemoAuditSeedSource`; signed `LocalBeacon` optional,
+  still not a public beacon) and gates replay before `settle_work_batch` (see M6-A section).
 
 ### Public shard transport and gateway metadata
 
@@ -1157,6 +1206,94 @@ mapped to 400 `invalid_request_error`. Multi-choice `n>1` streaming remains defe
   JSON is unchanged. `NodeError::ShardConfig`/`Draft` → HTTP 500 `internal_error` preserving the
   inner message.
 
+## M6-A — audit records, deterministic replay, gate and canary
+
+### Audit record (`tensornet-audit`, schema 1)
+
+`AuditRecord { schema, request_id, model: ModelProfile, messages, context_tokens, max_tokens,
+output, prompt_tokens, completion_tokens, cost, stages: [AuditStage { node, layer_lo, layer_hi,
+cost, receipt }], trace: AuditTrace::{Whole | Ring(RingTrace { ops: [RingTraceOp::{Tokens(ids),
+Rollback{tokens}}], tokens })}, seed: AuditSeed }`; `audit_id = BLAKE3` under domain
+`tensornet.audit-record.v1` over canonical postcard(record). Universal `validate()` (must pass
+for any legitimate coordinator completion, including unsupported engines with large fields):
+schema 1; valid request id, model id, `model.layers >= 1`, valid messages, `context_tokens >= 1`,
+`max_tokens >= 1`, `output.len() <= 2 MiB`, `completion_tokens <= max_tokens` (zero allowed),
+any `prompt_tokens`; stages 1..=64 with contiguous non-empty ranges covering `0..model.layers`,
+stage cost = `completion_tokens * (layer_hi - layer_lo)` checked u64 and sum == `record.cost`;
+`seed.validate()` errors mapped to `InvalidRecord("invalid seed: ...")`; Whole = one stage; Ring
+= `trace.tokens.len() == completion_tokens`, ops ≤ 8192 and ≤ 2*max_tokens, each Tokens batch
+1..=17 ids, Rollback 1..=16, checked forwarded rows ≤ 69,632 and ≤ max_tokens*17 (all u64/
+saturating overflow-safe). No replay-profile caps live here; no audit wire RPC exists (embedders
+decoding untrusted bytes cap input first and budget replay work, which can match a generation).
+
+### Deterministic replay (`DeterministicReplay`, `ReplayVerifier`)
+
+1. universal validate; `verify_chain(request_id, receipts, Some(model.layers))`; stage node ==
+   receipt.signer, stage range == receipt range, chunk == index; failures `Trust`/`InvalidRecord`.
+2. identify family by reserved id: `mock-tiny` requires exact `mock_model()`, `shard-ref-tiny`
+   requires exact `reference_model()` else attributed `Mismatch(stage 0, first signer,
+   "model profile does not match canonical ... profile")`; any other id → `Unsupported` before
+   any bounds/replay work.
+3. before any engine call: mock `max_tokens <= 256`; reference tokenize messages and require
+   `max_tokens <= 4096` and `prompt_len + max_tokens <= 4096` (tokenize failure or over-bound →
+   attributed `Mismatch(stage 0, "prompt is outside reference replay bounds"/"request exceeds
+   reference replay sequence bounds")`); ring ops token ids `< 16` else `ReplayMismatch("ring
+   trace contains an invalid reference token")`; mock ring trace → `InvalidRecord("mock model
+   requires a whole audit trace")`.
+4. whole: signed model/engine/accepted/layer checks and input/output digest checks attributed
+   `Mismatch`; replay `GenerateRequest` with `MockEngine` or `ReferenceShardEngine`; compare
+   prompt/completion/text order with reasons `"prompt token count does not match replay"`,
+   `"completion token count does not match replay"`, `"output does not match replay"`; report
+   `WholeMock`/`WholeReference`.
+5. ring: per-stage model/engine/accepted checks (`Mismatch`); open reference sessions with
+   effective `record.context_tokens`; replay implicit prompt forward then each `Tokens(ids)`
+   batch via every stage with role/row/col (hidden 8, logits 16)/prompt_tokens validation and
+   worker-identical transcript updates (input transcript for stage >0, output transcript for
+   non-final stage; rollback does not touch transcripts); simulate coordinator acceptance
+   exactly (`d = len-1`, mismatch rollback `d-j`, all-accepted bonus; bounded `sim_total`/
+   `sim_tokens`; pending token check; expected rollback regressions mark `acceptance_ok=false` but
+   continue so final-logits blame stays attributable). One ascending stage loop compares input
+   digest then output digest per stage (`"input digest does not match messages"/"input digest
+   does not match replayed transcript"`, `"output digest does not match output"/"output digest
+   does not match replayed transcript"`). Then prompt count, acceptance (`"replayed logits do not
+   match generated tokens"`), greedy completion/tokens/output (`"completion token count does not
+   match replay"`, `"generated tokens do not match reference greedy decode"`, `"output does not
+   match reference replay"`); report `RingReference`. Transcript/receipt/wrong-output mismatches
+   carry `Mismatch {stage,node,reason}`; trace/engine-shape failures are `ReplayMismatch`.
+   `AuditError::culprit()` returns Some only for `Mismatch`; `is_unsupported()` only for
+   `Unsupported`.
+
+### Seed, gate, slashing, canary, metadata
+
+- `NodeError::Audit(AuditError)` display `"audit failed: {0}"`; gateway maps it to HTTP 502
+  `verification_failed` with inner `AuditError` display. Only `Mismatch` culprit slashes under
+  one ledger lock: `amount = min(stage_cost, account(node).stake_locked)`, zero skipped,
+  `Ledger::slash(node, amount)` (errors propagate `Ledger`; poison `LedgerPoisoned`); no
+  settlement on error. `Unavailable` settles (not compute-verified); `NotSelected`/`Verified`
+  settle as before; non-forced audit-disabled rate 0 skips seed/record/verifier.
+- Seed errors/invalid proof at gate → `NodeError::Trust` before selection/settlement.
+- Reserved profile/context/output invariants listed under coordinator checks; `models()`
+  omits non-canonical reserved entries; canonical+same-digest altered ignored; canonical+
+  differing digest → `ConflictingModelDigest`; resolution/`prepare_chat` rejects only-altered
+  reserved profiles with `InvalidRequest`.
+- Canary: `CANARY_PROMPT` (11 reference tokens: `"tensornet canary audit probe honest peer woven
+  shard verified layer receipt"`), `CANARY_MAX_TOKENS = 8`, `CANARY_CONTEXT_TOKENS = 64`;
+  `Coordinator::canary_probe(model) -> CanaryReport { model, audit_id, outcome }` prepares the
+  fixed request, executes with forced replay (works at rate 0; `audit_selected` remains lottery
+  result, `audit_replay = verified`, record Some), settles normally on success; forced
+  `Unsupported`/`Mismatch` return `NodeError::Audit` without settlement (Mismatch slashes).
+- Gateway `x_tensornet` adds `"audit_replay": "not_selected"|"verified"|"unavailable"` always
+  alongside `audit_selected` in non-stream and SSE finish metadata; `verified: true` still means
+  receipt-chain/binding only; no `audit_id`/`audit_record` in gateway metadata.
+- CLI demo JSON adds `"audit_replay"` and `"audit_id"` (64-hex when record present, null when
+  not selected); `receipt_line` uses exact statuses `"selected for audit · replay verified"`,
+  `"selected for audit · replay unavailable"`, `"selected for audit"`, `"replay verified"`,
+  `"not selected for audit"` (selected + NotSelected; unselected + Verified/Unavailable/
+  NotSelected).
+- Compatibility: `ChatOutcome` adds two fields; `TrustError::InvalidBeacon`; new workspace crate
+  `tensornet-audit`; `tensornet-trust` deps add workspace serde/getrandom; no wire/ALPN/receipt/
+  manifest/HTTP-route/CLI-flag changes.
+
 ## Open protocol items (M5-B/M6)
 
 - WAN/scale benchmark evidence (`bench-net` supports WAN; only local loopback numbers are
@@ -1167,8 +1304,7 @@ mapped to 400 `invalid_request_error`. Multi-choice `n>1` streaming remains defe
 - Partial billing/settlement or hard engine cancellation for aborted streams; pre-handshake
   connection/rate filtering; per-IP visibility for relay-only peers; Sybil resistance beyond
   bounded tables/per-IP caps (M6/future).
-- Full-activation replay compute verification with calibrated tolerances (transcript digests already bind shard activations; no replay service yet); canary probes.
+- M6-A delivered deterministic mock/reference replay, pre-settlement gate with scoped local slashing, canary probe and gateway/CLI `audit_replay`; remaining M6 audit research: llama.cpp/quantized replay with calibrated tolerances, public randomness beacon/VRF with commitment/reveal freshness, audit record wire RPC/persistence, auditor pool/bonds/two-auditor rule and external/third-party slashing with attested traces.
 - M5-B: native llama.cpp layer-shard adapter (stock 1.1.0 lacks layer-range/hidden-state API), mesh-mode sharding, generic non-reference tokenizer/coordinator contract, cross-token overlap/direct-return routing, KV checkpoint migration.
-- Public randomness beacon for audits and ring assignment; VRF-based selection.
 - Model artifact fetch with provenance verification, hardware-bound identities.
 - Ledger persistence/replication and global starter pool.
